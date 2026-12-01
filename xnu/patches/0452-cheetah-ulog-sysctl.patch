@@ -1,0 +1,72 @@
+cheetah diagnostics: kern.sweetulog - one text line from a root process into the kernel log as "ULOG: <text>"
+
+pixelios-userland tools/sweetoslog streams the os_log of chosen daemons (mediaserverd, bluetoothd, ...) for the Bluetooth audio
+bring-up. Its writes to /dev/console stopped reaching the log after 40..1500 lines while the process kept running (runs oslog4-7,
+2026-12-01; heartbeat rows never printed, SIGTTOU ignored, non-blocking writes), whereas kernel printf output reaches the USB log
+reliably. This sysctl lets it print through the kernel: root only (CTLFLAG_WR without ANYBODY), at most 480 bytes per line, control
+characters replaced, at most 100 lines per second (the rest counted and reported). Log only: no hardware access.
+
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1524,6 +1524,60 @@
+ SYSCTL_PROC(_kern, OID_AUTO, sweetfbcount, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sweet_fbcount_sysctl, "S",
+     "sweet: swaps and distinct frames presented so far (2 x u64, patch 0312)");
+ 
++/*
++ * patch 0452 (cheetah diagnostics): kern.sweetulog, a root-only write of one text line into the kernel log as "ULOG: <text>".
++ * pixelios-userland tools/sweetoslog (the os_log streamer) could not use /dev/console: its writes stopped reaching the log after
++ * 40..1500 lines while the process ran on (runs oslog4-7, 2026-12-01), but kernel printf output is carried reliably by the USB log.
++ * At most 480 bytes per write (longer text is cut), control characters become '?', and at most 100 lines per second are
++ * printed (the rest are counted and reported in the next printed second). Log only: no hardware access, no state besides the counters.
++ */
++static uint64_t sweet_ulog_win_start, sweet_ulog_dropped;
++static uint32_t sweet_ulog_win_lines;
++
++static int
++sweet_ulog_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[481];
++	size_t n;
++
++	if (!req->newptr || req->newlen == 0) {
++		return EINVAL;
++	}
++	n = req->newlen < sizeof(buf) - 1 ? req->newlen : sizeof(buf) - 1;
++	int err = SYSCTL_IN(req, buf, n);
++	if (err) {
++		return err;
++	}
++	buf[n] = 0;
++	for (size_t i = 0; i < n; i++) {
++		if (buf[i] == 0) {
++			break;
++		}
++		if ((unsigned char)buf[i] < 0x20 || buf[i] == 0x7f) {
++			buf[i] = '?';
++		}
++	}
++	uint64_t now_ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	if (now_ns - sweet_ulog_win_start >= 1000000000ULL) {
++		if (sweet_ulog_dropped != 0) {
++			printf("ULOG: %llu lines dropped (over 100/s)\n", sweet_ulog_dropped);
++			sweet_ulog_dropped = 0;
++		}
++		sweet_ulog_win_start = now_ns;
++		sweet_ulog_win_lines = 0;
++	}
++	if (++sweet_ulog_win_lines > 100) {
++		sweet_ulog_dropped++;
++		return 0;
++	}
++	printf("ULOG: %s\n", buf);
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweetulog, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0, sweet_ulog_sysctl, "A",
++    "sweet: write one line into the kernel log as ULOG: (root, 480 bytes, 100 lines/s; patch 0452)");
++
+ #define SWEET_SCRIPT_STEPS 20
+ void
+ SweetHIDTouch::scriptFired(OSObject *owner, IOTimerEventSource *sender)
