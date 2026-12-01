@@ -4,7 +4,7 @@ User 2026-12-01: with VirtualAudio.plugin kept (root 29) the AirPods are offered
 volume keys do nothing. The HCI byte trace shows only 24 bytes per transfer and several H4 packets arrive in one rx read, so it
 cannot tell whether bluetoothd opens and starts an A2DP stream. This patch frames the H4 stream of both directions and logs, per
 ACL link: L2CAP CONNECTION_REQ/RSP (PSM, both CIDs, result) and DISCONNECTION_REQ, AVDTP signalling on PSM 0x0019 channels (the
-first channel of a link is signalling, the second media) and a running count of AVDTP media packets/bytes (first 3, then every 200).
+first channel of a link that opens with result 0 is signalling, the next media; a refused one holds no role) and a running count of AVDTP media packets/bytes (first 3, then every 200).
 Sources: Bluetooth Core 5.3 Vol 4 Part A (H4 types), Vol 3 Part A s.3-4 (L2CAP header, signalling layouts), AVDTP 1.3 s.8.4-8.5.
 
 Logging only: it parses bytes the driver already passes to sbu_trace; no register access, nothing changed or dropped. Off unless
@@ -14,7 +14,7 @@ resync after an oversized packet). Hardware: not run yet.
 diff --git a/bsd/dev/sweet_bt_uart.c b/bsd/dev/sweet_bt_uart.c
 --- a/bsd/dev/sweet_bt_uart.c
 +++ b/bsd/dev/sweet_bt_uart.c
-@@ -585,12 +585,246 @@
+@@ -585,12 +585,270 @@
  static bool sbu_trace_quiet;         /* patch 0221 (T-2ed7): set only while the sweetbtleprobe=4 sweep runs; the sweep prints one summary row per pass instead of ~100 trace rows, so the 3000-transfer cap is kept for bluetoothd */
  static uint32_t sbu_trace_quiet_n;   /* transfers not logged while sbu_trace_quiet; printed in the sweep's done row */
  
@@ -77,17 +77,25 @@ diff --git a/bsd/dev/sweet_bt_uart.c b/bsd/dev/sweet_bt_uart.c
 +	bzero(c, sizeof(*c));
 +	c->hdl = hdl;
 +	c->psm = psm;
-+	if (psm == 0x0019) {
-+		uint32_t k = 0;
-+
-+		for (uint32_t i = 0; i + 1 < sbl_nch; i++) {
-+			if (sbl_ch[i].hdl == hdl && sbl_ch[i].psm == 0x0019) {
-+				k++;
-+			}
-+		}
-+		c->role = k == 0 ? 1 : 2;
-+	}
 +	return c;
++}
++
++/* AVDTP role at CONNECTION_RSP success: the first open PSM 0x19 channel of a link is signalling, the next one media (AVDTP 1.3 s.5.4).
++ * A refused or disconnected channel holds no role, so a channel the remote asked for and we refused does not shift the order. */
++static void
++sbl_open(struct sbl_ch *c)
++{
++	if (c->psm != 0x0019) {
++		return;
++	}
++	uint32_t k = 0;
++
++	for (uint32_t i = 0; i < sbl_nch; i++) {
++		if (&sbl_ch[i] != c && sbl_ch[i].hdl == c->hdl && sbl_ch[i].role != 0) {
++			k++;
++		}
++	}
++	c->role = k == 0 ? 1 : 2;
 +}
 +
 +static const char *
@@ -135,11 +143,27 @@ diff --git a/bsd/dev/sweet_bt_uart.c b/bsd/dev/sweet_bt_uart.c
 +				} else {
 +					c->lcid = dcid;
 +				}
++				if (res == 0) {
++					sbl_open(c);
++				} else if (res != 1) {          /* 1 = pending, a final answer follows */
++					c->psm = 0;
++					c->role = 0;
++				}
 +			}
 +			SBL_ROW("%s hdl %#x CONN_RSP dcid %#x scid %#x result %u psm %#x%s\n", d, hdl, dcid, scid, res, c != NULL ? c->psm : 0,
 +			    c != NULL && c->role != 0 ? (c->role == 1 ? " (AVDTP signalling)" : " (AVDTP media)") : "");
-+		} else if (code == 0x06 && cl >= 4) {          /* DISCONNECTION_REQ */
-+			SBL_ROW("%s hdl %#x DISCONN_REQ dcid %#x scid %#x\n", d, hdl, sbl_le16(q), sbl_le16(q + 2));
++		} else if (code == 0x06 && cl >= 4) {          /* DISCONNECTION_REQ: dcid = the receiver's cid, scid = the sender's */
++			uint16_t dcid = sbl_le16(q), scid = sbl_le16(q + 2);
++			struct sbl_ch *c = rx ? sbl_find(hdl, 1, dcid) : sbl_find(hdl, 1, scid);
++
++			if (c != NULL) {
++				SBL_ROW("%s hdl %#x DISCONN_REQ dcid %#x scid %#x psm %#x role %u (tx %u pkts %u B, rx %u pkts %u B)\n", d, hdl, dcid, scid, c->psm, c->role,
++				    c->pkts[0], c->bytes[0], c->pkts[1], c->bytes[1]);
++				c->psm = 0;
++				c->role = 0;
++			} else {
++				SBL_ROW("%s hdl %#x DISCONN_REQ dcid %#x scid %#x\n", d, hdl, dcid, scid);
++			}
 +		}
 +		p += 4 + cl;
 +		len -= 4 + (uint32_t)cl;
