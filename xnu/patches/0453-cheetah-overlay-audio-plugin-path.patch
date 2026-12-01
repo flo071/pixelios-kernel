@@ -1,0 +1,25 @@
+cheetah dev overlay: allow /System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/ (write and whiteout)
+
+The Bluetooth/speaker audio bring-up needs an AudioServerPlugIn of our own (pixelios-userland tools/pixosaudio): the oslog stream
+(runs ulog1, 2026-12-01) shows mediaserverd's default virtual device without any active port ("Could not get active ports for
+audioDeviceID 0x41", "Error -1 getting output port ID"), so a ringtone starts IO into nothing. mediaserverd loads AudioServerPlugIn
+drivers only from /System/Library/Audio/Plug-Ins/HAL, which the dev overlay (patch 0117) could not write, so every plug-in change
+would need a userdata flash. This adds exactly that one bundle directory to the write allowlist and to the whiteout allowlist
+(so a run can remove it again). Nothing else of /System changes; same checks as every other allowed path.
+
+diff --git a/bsd/dev/sweet_devoverlay.c b/bsd/dev/sweet_devoverlay.c
+--- a/bsd/dev/sweet_devoverlay.c
++++ b/bsd/dev/sweet_devoverlay.c
+@@ -85,10 +85,12 @@
+ 	{ "/Applications/BTApp.app/BTApp", K_EXACT },                                          /* patch 0280 */
+ 	{ "/private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist", K_EXACT },
+ 	{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist", K_EXACT },   /* patch 0317 */
++	{ "/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/", K_DIR },   /* patch 0453: the cheetah audio plug-in (pixelios-userland tools/pixosaudio) */
+ };
+ /* patch 0280: the only paths a whiteout may remove (a subset of sd_allow[]) */
+ static const struct { const char *pfx; int kind; } sd_wh_allow[] = {
+ 	{ "/usr/local/", K_DIR }, { "/private/var/dev/", K_DIR }, { "/usr/lib/libsweetgl.dylib", K_EXACT },
++	{ "/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/", K_DIR },   /* patch 0453: a run can take the plug-in out again */
+ };
+ 
+ struct sd_ent {
