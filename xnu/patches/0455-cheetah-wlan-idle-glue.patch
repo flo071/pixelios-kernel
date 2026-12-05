@@ -92,6 +92,15 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  		sw_jreq.taken++;
  		printf("SWEET WLAN: keep switch: join request %u taken (key kind %d, rsne %u B, group %s): re-join machine started\n", sw_jreq.taken, sw_jreq.kind, sw_jreq.rlen, tkip ? "TKIP" : "CCMP");
  		printf("SWEET WLAN: keep switch: join target bssid %02x:%02x:%02x:%02x:%02x:%02x (patch 0442; ff = wildcard)\n", sw_jreq.bssid[0], sw_jreq.bssid[1], sw_jreq.bssid[2], sw_jreq.bssid[3], sw_jreq.bssid[4], sw_jreq.bssid[5]);
+@@ -3012,7 +3029,7 @@ sw_keep_precheck(void)
+ {
+ 	unsigned k;
+ 
+-	if (en0l_precheck(&sw_gx, &swl25_H) != 0) {
++	if ((sw_gx.idle ? en0l_precheck_idle(&sw_gx, &swl25_H) : en0l_precheck(&sw_gx, &swl25_H)) != 0) {      /* patch 0455: an idle boot has no keys and no flow ring yet (run idle-1, 2026-12-05: the plain check refused it) */
+ 		return -1;
+ 	}
+ 	for (k = 0; k < 6u; k++) {
 @@ -3122,6 +3139,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  	uint32_t kr2_0;                                 /* patch 0350: ring-2 items consumed before this pass */
  	struct swi_ro irq_ro;
