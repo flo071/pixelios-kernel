@@ -135,6 +135,15 @@ def scanrec_rows(mod):
     return _shim_hdr_rows(mod, [(n, h, o) for _c, n, h, o, _w in mod.MUTANTS], "shim/sweet_wlan_radio.h, sweet_wlan_sta.h")
 
 
+def idle_rows(mod):
+    """tools/test_wlan_idle_mutants.py MUTANTS = (clause, name, hdr, old, new): exactly once in the STACKED bsd/dev/<hdr> (tools/wlan-stack-hdrs; patches 0454/0455 are hunks on frozen bytes)."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="lmn-idle-") as d:
+        srcs = mod.stacked(d)
+    for _c, name, hdr, old, _new in mod.MUTANTS:
+        yield "stacked bsd/dev/" + hdr, name, old, srcs[hdr].count(old)
+
+
 def dma_rows(mod):
     """tools/test_wlan_dma_mutants.py MUTANTS = (label, [(regex, repl)...], equiv): re.sub(rx, rep, flags=re.S) in order on header() (test_every_mutant_is_killed)."""
     for label, subs, _eq in mod.MUTANTS:
@@ -248,6 +257,7 @@ ADAPTERS = {
     ("test_wlan_l25_mutants.py", "MUTANTS"): l25_rows,
     ("test_wlan_rsne_mutants.py", "MUTANTS"): rsne_rows,
     ("test_wlan_scanrec_mutants.py", "MUTANTS"): scanrec_rows,
+    ("test_wlan_idle_mutants.py", "MUTANTS"): idle_rows,
     ("test_wlan_mutants_cache.py", "GATE_WIRING_MUTANTS"): wlan_wiring_rows,
     ("test_wlan_fw_gap_mutants.py", "MUTANTS"): fw_gap_rows,
     ("test_sweet_bt_uart_mutants.py", "MUTANTS"): bt_uart_rows,

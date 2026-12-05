@@ -1,0 +1,686 @@
+Cheetah (2026-12-05, user request): Wi-Fi keep mode "powered, not associated" - engine side. Boot-arg sweetwlanidle=1 (gated in patch 0455:
+only with sweetwlan=26, sweetwlankeep=1 and no WLANCRED; without it nothing below runs and every path is the one of patches 0174..0453).
+Why [obs, user report 2026-12-05]: the boot join engine has a fixed event budget (ring 0 does not wrap there, cheetah cap 42); a dense L23
+scan used it up, the engine stopped, the undo ran and Wi-Fi stayed off for the boot. Now, with the flag:
+- swg_e (sweet_wlan_g2.h): after L22 (firmware up, CLM, WLC_UP) no L23 scan and no L24 join; swl25_idle_run (sweet_wlan_l25_hs.h) reads the
+  station MAC (cur_etheraddr), builds the DATA envelope (swl25_env), sets the join event mask (swg_j_mask, the 8 events of the L24 call 0),
+  posts the rx buffers (swl25_rxposts), records level 26 (so swg_go keeps the dongle) and leaves the re-join state at the new SWG_RJ_IDLE.
+- New pure header sweet_wlan_idle.h (= shim/sweet_wlan_idle.h, host test shim/wlan_idle_host_test.c, mutants tools/test_wlan_idle_mutants.py):
+  the boot-arg gate, the judge's expected event-mask bytes, the IDLE state rules, the join-from-IDLE bound (SWI_IDLE_TRIES 2).
+- Store judge (sweet_wlan_l25_wl.h): row 24 SET event_msgs_ext (45 B), content bound byte for byte to swi_evmask_want and live only when the
+  glue armed the idle variant (w->idle); the SET join row also accepts the BSSID of the Settings request (w->jbssid, set by the glue in idle
+  mode only: patch 0442 joins the strongest AP of the SSID, which the judge refused unless it was the boot AP). No other row changes.
+- swl25g_wl_arm_idle (sweet_wlan_l25_glue.h): the judge layout and the DATA block without credentials (no cfg, no PMK, no scan hook).
+- Keep phase: the scan runs in UP or IDLE (swi_scan_ok); a link-loss class event in IDLE is noted, never a DOWN edge (swg_ke_note);
+  the re-join machine is armed empty (swl25_rj_arm_idle: wpa_auth PSK, wsec AES, auth 0, mfp 0); the first join from IDLE creates the flow
+  ring after SET_SSID 0 + LINK up and before the host 4-way (swl25_kflow: DP1 as swl25_flow, the wait decodes the join's events);
+  a join from IDLE gives up after 2 attempts and goes back to IDLE (swl25_rj_fail, rj->idle_fail_new for the glue).
+- en0 (sweet_wlan_en0_bus.h): en0l_precheck_idle (no keys, no flow ring yet), en0 starts link off, en0l_flow_take hands the new flow books to en0.
+New firmware command use: event_msgs_ext SET in L25 (the same payload L24 sends), the flow create in the keep phase. Unreviewed: local wip only
+(AGENTS rule 8; the user waived review for unattended Wi-Fi join tests, 2026-11-27). Not run on hardware.
+
+diff --git a/bsd/dev/sweet_wlan_en0_bus.h b/bsd/dev/sweet_wlan_en0_bus.h
+--- a/bsd/dev/sweet_wlan_en0_bus.h
++++ b/bsd/dev/sweet_wlan_en0_bus.h
+@@ -303,6 +303,25 @@ static inline int en0l_precheck(struct swg_wx *x, const struct swl25h *h)
+ 	return 0;
+ }
+ 
++/* patch 0454 (sweetwlanidle=1, x->idle): the hand-over of an idle boot (swl25_idle_run). No 4-way and no flow ring yet (the first Settings join creates it, swl25_kflow): the engine must be live and
++ * the rx side built (the envelope and the posted rx buffers); the shadow sizes are the same checks as en0l_precheck. 0 = en0_live_up will not refuse */
++static inline int en0l_precheck_idle(struct swg_wx *x, const struct swl25h *h)
++{
++	if (x->stopped || x->d4dstop) {
++		SWDP_GAP("WIFI GAP: EN-L idle hand-over refused: the engine is stopped");
++		return -1;
++	}
++	if (h->l.env.depth1 == 0u || h->l.r1.wr == 0u || h->l.env.flow_open || h->hs_done) {
++		SWDP_GAP("WIFI GAP: EN-L idle hand-over refused: no rx posts, or a flow ring / keys exist (not an idle boot)");
++		return -1;
++	}
++	if (h->l.env.depth1 > EN0L_R1_MAX || h->l.env.depth_flow > EN0L_FLOW_MAX || h->l.env.flow_isz > SWDP_ISZ_TX_EXT) {
++		SWDP_GAP("WIFI GAP: EN-L idle hand-over refused: ring 1 or the flow ring is deeper than the bus shadow arrays");
++		return -1;
++	}
++	return 0;
++}
++
+ /* take over the books of L25 (copies: L25 never runs again), install the full-ring shadows, release the tx slots whose status L25 consumed */
+ static inline void en0l_take(struct en0 *e, struct en0_live *b, struct swg_wx *x, struct swl25h *h)
+ {
+@@ -333,7 +352,7 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
+ {
+ 	char lb[160];
+ 
+-	if (en0l_precheck(x, h))
++	if (x->idle ? en0l_precheck_idle(x, h) : en0l_precheck(x, h))      /* patch 0454 */
+ 		return -1;
+ 	memset(b, 0, sizeof *b);
+ 	memset(e, 0, sizeof *e);
+@@ -358,7 +377,11 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
+ 	EN0_LOCK();
+ 	en0l_h2d_sync(b);                       /* the dongle's read indexes as of now, before the first post */
+ 	EN0_UNLOCK();
+-	en0_set_link(e, 1u);                    /* outside the lock: the boot address (SIOCAIFADDR) may make the stack transmit (ARP) through en0_output, which takes the lock itself */
++	if (x->idle) {                          /* patch 0454: not associated: en0 starts link off (no IFF_RUNNING, KEV_DL_LINK_OFF); the first join's UP sets the link and the boot address (en0_set_link) */
++		en0_set_link(e, 0u);
++	} else {
++		en0_set_link(e, 1u);            /* outside the lock: the boot address (SIOCAIFADDR) may make the stack transmit (ARP) through en0_output, which takes the lock itself */
++	}
+ 	EN0_LOCK();
+ 	en0_rx_fill(e);
+ 	EN0_UNLOCK();
+@@ -368,6 +391,15 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
+ 	return 0;
+ }
+ 
++/* patch 0454: the flow ring of an idle boot was created by the first join (swl25_kflow, under the en0 lock): its books go to en0 (the flow ring has no items yet; the shadow stays the
++ * one en0l_take installed). en0_sync recomputes env.flow_open from the books. Lock held by the caller. */
++static inline void en0l_flow_take(struct en0 *e, struct swl25h *h)
++{
++	e->flow = h->l.flow;
++	e->env.flow_open = h->l.env.flow_open;
++	en0_sync(e);
++}
++
+ /* one poll pass with the engine watched: when the engine or the bus has died the link goes down once (GAP) and the flow ring is marked failed so en0_output drops loudly without
+  * touching the bus. Returns the D2H items handled. */
+ static inline uint32_t en0_live_poll(struct en0 *e, struct en0_live *b)
+diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
+--- a/bsd/dev/sweet_wlan_g2.h
++++ b/bsd/dev/sweet_wlan_g2.h
+@@ -22,6 +22,7 @@
+ #include "sweet_wlan_wr.h"
+ #include "sweet_wlan_dma.h"
+ #include "sweet_wlan_d4b.h"
++#include "sweet_wlan_idle.h"       /* patch 0454: the idle keep mode (sweetwlanidle=1): its state rules */
+ 
+ #define SWG_FLAGS2_OLD   0x40943041u    /* R89 s.1 [obs] F3, R94 step 1: the firmware's flags2 */
+ #define SWG_FLAGS2_BIT   0x80000000u    /* PCIE_SHARED2_H2D_D11_TX_STATUS, R94 step 1 (dhd_pcie.c:15380-15402) */
+@@ -276,6 +277,8 @@ struct swg_wx {
+ 	uint8_t kl_new;                 /* set by the detector on the UP -> DOWN edge, cleared by the keep thread once it has told iOS (radio, en0) */
+ 	uint32_t kl_cause, kl_status, kl_reason;        /* the event that made the link DOWN */
+ 	uint32_t kl_up_n;               /* link-up events seen while DOWN outside a re-join attempt (a GAP each, not acted on) */
++	uint8_t idle;                   /* patch 0454 (sweetwlanidle=1, set by the glue before swg_go): after L22 the engine runs swl25_idle_run (no scan, no join) and the keep thread starts with rj_state IDLE */
++	uint8_t rj_idle;                /* patch 0454: the join being tried started from IDLE (sw_jreq_step): SWI_IDLE_TRIES attempts, then back to IDLE (swl25_rj_fail) */
+ 	uint8_t kl_switch;              /* patch 0441: a Settings join switch (sw_jreq_step) is running: the old association's own DISASSOC (11) during attempt 1 is expected, noted once */
+ 	uint8_t kl_tail;                /* T-32: the trailing LINK down (reason SWG_E_LINK_R_DISASSOC) of a DEAUTH/DISASSOC loss was seen in this DOWN episode (1 also when the cause itself was a LINK down: no tail to wait for) */
+ 	/* patch 0282 (W-D6 boot B): the re-join state machine, driven by the keep thread (sweet_wlan_l25_hs.h swl25_rj_step); the events set the flags here */
+@@ -2370,8 +2373,10 @@ swg_j_ev(struct swg_wx *x, const struct swg_ev *ev)
+ #define SWG_E_EV_DISASSOC     11u
+ #define SWG_E_EV_DISASSOC_IND 12u
+ enum { SWG_KL_NONE = 0, SWG_KL_DOWN = 1, SWG_KL_UP = 2 };
+-/* patch 0282: the re-join states. UP -> DOWN (the 0281 detector) -> JOINING (join sent) -> KEYING (SET_SSID 0 + LINK up seen, the host 4-way runs) -> UP. */
+-enum { SWG_RJ_UP = 0, SWG_RJ_DOWN = 1, SWG_RJ_JOINING = 2, SWG_RJ_KEYING = 3 };
++/* patch 0282: the re-join states. UP -> DOWN (the 0281 detector) -> JOINING (join sent) -> KEYING (SET_SSID 0 + LINK up seen, the host 4-way runs) -> UP.
++ * Patch 0454: IDLE = the radio is up and not associated (sweetwlanidle=1); a Settings join (sw_jreq_step) goes IDLE -> DOWN -> JOINING -> KEYING -> UP, or back to IDLE after SWI_IDLE_TRIES attempts. */
++enum { SWG_RJ_UP = 0, SWG_RJ_DOWN = 1, SWG_RJ_JOINING = 2, SWG_RJ_KEYING = 3, SWG_RJ_IDLE = 4 };
++_Static_assert(SWG_RJ_UP == SWI_RJ_UP && SWG_RJ_IDLE == SWI_RJ_IDLE, "sweet_wlan_idle.h state numbers != the engine's");
+ #define SWG_RJ_BACKOFF_MAX_MS 30000u
+ 
+ /* patch 0282: the wait after attempt n (1-based) failed, ms: 2 s, 4 s, 8 s, 16 s, then 30 s for ever [decision: the user's 2026-11-10 brief; no vendor value exists, OpenBSD has none (docs/research/W-D6-rejoin-dhcp.md s.6 step 5)]. Pure. */
+@@ -2445,7 +2450,10 @@ swg_ke_note(struct swg_wx *x, const struct swg_ev *ev)
+ {
+ 	const int c = swg_ke_class(ev->type, ev->flags, ev->status);
+ 
+-	if (c == SWG_KL_DOWN && x->klink == 0u) {
++	if (c == SWG_KL_DOWN && x->klink == 0u && !swi_loss_counts(x->klink, x->rj_state)) {
++		/* patch 0454: IDLE has no association to lose (a stale event of the firmware, or our own scan): noted, not a DOWN edge, no re-join */
++		printf("SWEET WLAN: keep idle: link-loss class event type %u status %u reason %u noted, no association to lose\n", ev->type, ev->status, ev->reason);
++	} else if (c == SWG_KL_DOWN && x->klink == 0u) {
+ 		x->klink = 1u;
+ 		x->kl_new = 1u;
+ 		x->rj_state = SWG_RJ_DOWN;
+@@ -3256,6 +3264,7 @@ swg_e_l24(struct swg_wx *x, unsigned lv)
+ 
+ #if defined(SWEET_WLAN_DATA_H) && defined(SWEET_WLAN_JOIN_H)
+ static int swl25_run(struct swg_wx *x, unsigned lv);        /* sweet_wlan_l25_hs.h: the includer of data.h + join.h includes l25.h and l25_hs.h after this file */
++static int swl25_idle_run(struct swg_wx *x, unsigned lv);   /* patch 0454: sweet_wlan_l25_hs.h, the idle boot after L22 */
+ #endif
+ 
+ /* W-D4e, called by swg_d4d after the L20 end. 0 = done or soft stop; negative = stopped */
+@@ -3310,6 +3319,12 @@ swg_e(struct swg_wx *x, unsigned lv)
+ 	if (lv == 22u) {
+ 		return 0;
+ 	}
++#if defined(SWEET_WLAN_DATA_H) && defined(SWEET_WLAN_JOIN_H)
++	if (x->idle) {          /* patch 0454 (sweetwlanidle=1): no L23 scan, no L24 join; the L25 store judge takes every store from here on (the glue armed its idle variant) */
++		x->elv = 25u;
++		return swl25_idle_run(x, lv);
++	}
++#endif
+ 	x->elv = 23u;
+ 	ex = swg_e_l23(x, lv);
+ 	if (ex != 0 || x->d4dstop || lv <= 23u || x->d4dlv != 23u) {
+diff --git a/bsd/dev/sweet_wlan_idle.h b/bsd/dev/sweet_wlan_idle.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_wlan_idle.h
+@@ -0,0 +1,130 @@
++/*
++ * sweet_wlan_idle.h - the keep mode "powered, not associated" (xnu patches 0454/0455, boot-arg sweetwlanidle=1; cheetah 2026-12-05, user request:
++ * no scan and no join at boot, iOS joins through the Settings/wifid path of patch 0434).
++ *
++ * Why [obs, user report 2026-12-05]: the boot join engine has a fixed event budget (ring 0 has no wrap there; cheetah cap 42, sweet_wlan_g2.h
++ * SWG_E_MAX_CLM); a dense L23 scan used it up, the engine stopped, the undo ran and Wi-Fi stayed off for the boot. With sweetwlanidle=1 the boot
++ * runs L20-L22 (firmware up, CLM, WLC_UP), then sets the join event mask, reads the station MAC and posts the rx buffers, and hands the radio to
++ * the keep thread (sweet_wlan.c) with no association. The keep-phase scan has no such budget (ring-0 wrap, events re-posted: patches 0281/0292).
++ *
++ * PURE: no bus, no engine header, nothing but <stdint.h>. Included by sweet_wlan_l25_wl.h (the judge's event-mask row), sweet_wlan_g2.h and
++ * sweet_wlan_l25_hs.h (the state rules), sweet_wlan_radio.h (the Set 20 route) and sweet_wlan.c (the boot-arg gate).
++ * Host test: shim/wlan_idle_host_test.c (built by shim/build.sh on the headers as patched by 0454/0455, tools/wlan-idle-hdrs);
++ * mutants: tools/test_wlan_idle_mutants.py. Tags: [src] read from the cited file, [obs] seen on hardware, [guess], [decision].
++ */
++#ifndef SWEET_WLAN_IDLE_H
++#define SWEET_WLAN_IDLE_H
++
++#include <stdint.h>
++
++/* ---- the boot-arg gate (sweet_wlan.c sw_idle_pick). sweetwlanidle=1 is honoured only with sweetwlan=26, sweetwlankeep=1 and NO /chosen/memory-map
++ * WLANCRED property: with a credential blob the boot join of today runs and a WIFI GAP line names the ignored knob [decision, user 2026-12-05].
++ * Absent = today's path, silently. Any other value = today's path with a GAP. */
++enum { SWI_OFF = 0, SWI_ON = 1, SWI_ARG_BAD = 2, SWI_NO_LEVEL = 3, SWI_NO_KEEP = 4, SWI_CRED = 5 };
++
++static inline int
++swi_gate(int arg_set, uint32_t arg, uint32_t level, int keep_set, uint32_t keep, int cred)
++{
++	if (!arg_set) {
++		return SWI_OFF;
++	}
++	if (arg != 1u) {
++		return SWI_ARG_BAD;
++	}
++	if (level != 26u) {
++		return SWI_NO_LEVEL;
++	}
++	if (!keep_set || keep != 1u) {
++		return SWI_NO_KEEP;
++	}
++	if (cred) {
++		return SWI_CRED;
++	}
++	return SWI_ON;
++}
++
++/* the GAP text of a refused gate (<= 63 chars, swl_gap keeps 63); 0 for SWI_OFF / SWI_ON */
++static inline const char *
++swi_gate_why(int g)
++{
++	switch (g) {
++	case SWI_ARG_BAD: return "sweetwlanidle ignored: only the value 1 is known";
++	case SWI_NO_LEVEL: return "sweetwlanidle ignored: it needs sweetwlan=26";
++	case SWI_NO_KEEP: return "sweetwlanidle ignored: it needs sweetwlankeep=1";
++	case SWI_CRED: return "sweetwlanidle ignored: WLANCRED present, boot join runs";
++	default: return 0;
++	}
++}
++
++/* ---- the join event mask the idle boot sets (the store judge's exact-content row, sweet_wlan_l25_wl.h swl25w_chk_evmask). The same eight events the
++ * L24 call 0 sets at sweetwlan >= 25 (sweet_wlan_g2.h swg_j_mask; the glue's L24 list sw_g2_d4j), written down here a second time on purpose: the judge
++ * must not take its expectation from the engine (R107 #5). eventmsgs_ext_t: u8 ver = 1 (EVENTMSGS_VER), u8 command = 3 (EVENTMSGS_SET_MASK),
++ * u8 len = 26 (mask bytes), u8 maxgetsize = 0, u8 mask[26] [src the glue constants of sw_g2_d4j "ver 1, command 3, len 26" and swg_j_mask arg[0..2];
++ * bcmdhd wlioctl.h eventmsgs_ext_t]. Events [src bcmevent.h.new via swg_j_mask / T-924f]: SET_SSID 0, DEAUTH 5, DEAUTH_IND 6, DISASSOC 11,
++ * DISASSOC_IND 12, LINK 16, PSK_SUP 46, ESCAN_RESULT 69. The ioctl is WLC_SET_VAR "event_msgs_ext" + these 30 bytes = 15 + 30 = 45 bytes. */
++#define SWI_EVMASK_LEN   30u
++#define SWI_EVMASK_IOLEN 45u
++#define SWI_EVMASK_N     8u
++
++static inline void
++swi_evmask_want(uint8_t out[SWI_EVMASK_LEN])
++{
++	static const uint8_t ev[SWI_EVMASK_N] = { 0u, 5u, 6u, 11u, 12u, 16u, 46u, 69u };
++	uint32_t i;
++
++	for (i = 0; i < SWI_EVMASK_LEN; i++) {
++		out[i] = 0u;
++	}
++	out[0] = 1u;
++	out[1] = 3u;
++	out[2] = 26u;
++	for (i = 0; i < SWI_EVMASK_N; i++) {
++		out[4u + ev[i] / 8u] |= (uint8_t)(1u << (ev[i] % 8u));
++	}
++}
++
++/* ---- the keep-phase state rules. SWI_RJ_UP / SWI_RJ_IDLE are the values of sweet_wlan_g2.h SWG_RJ_UP / SWG_RJ_IDLE (_Static_assert there).
++ * IDLE = the radio is up and not associated, nobody is joining: a scan may run (as in UP), the keep-alive and the RSSI refresh may not (they need an AP),
++ * a link-loss event is no loss (there is no link), the re-join machine does not run. */
++#define SWI_RJ_UP   0u
++#define SWI_RJ_IDLE 4u
++
++/* the keep-phase scan may be requested / started / kept running: no re-join owns the engine and the link is UP or IDLE */
++static inline int
++swi_scan_ok(uint32_t klink, uint32_t rj_state)
++{
++	return klink == 0u && (rj_state == SWI_RJ_UP || rj_state == SWI_RJ_IDLE);
++}
++
++/* a DOWN-class event (sweet_wlan_g2.h swg_ke_class) takes the detector UP -> DOWN only from UP; in IDLE there is no association to lose */
++static inline int
++swi_loss_counts(uint32_t klink, uint32_t rj_state)
++{
++	return klink == 0u && rj_state != SWI_RJ_IDLE;
++}
++
++/* A join that started from IDLE (Settings or wifid auto-join, the radio never associated or gave up before) is tried SWI_IDLE_TRIES times, then the machine
++ * goes back to IDLE and iOS is told the join failed (ASSOC_DONE with SWI_ASSOC_FAIL). [decision] 2: one retry; one attempt is at most SWG_J_BUDGET_MS (10 s)
++ * for SET_SSID + LINK plus 10 s for the 4-way, the backoff after attempt 1 is 2 s (swg_rj_backoff_ms), so a wrong passphrase is reported within ~42 s.
++ * A join that started from UP (a switch of patch 0434) keeps the endless backoff of patch 0282. */
++#define SWI_IDLE_TRIES 2u
++
++static inline int
++swi_give_up(uint32_t from_idle, uint32_t attempts)
++{
++	return from_idle != 0u && attempts >= SWI_IDLE_TRIES;
++}
++
++/* ---- the Apple80211 side (sweet_wlan_radio.h). Set 20 in idle mode: 1 = hand it to the keep thread through the patch 0434 switch path (as a join of "another"
++ * network: a key and a scan record whose RSN IE has the PSK AKM are required there). Only while the radio is idle, never joined, and no join is pending. */
++static inline int
++swi_join_route(int idle, int have_req, uint32_t kept_ssid_len, int kept_joined, int kept_down)
++{
++	return idle && have_req && kept_ssid_len == 0u && !kept_joined && !kept_down;
++}
++
++/* the ASSOC_DONE result for a join from IDLE that gave up: Get 21 then answers 36 = the generic failure 0xfffff0c2 [src sweet_wlan_sta.h swsta_assoc_code,
++ * RE-B s.3]; which Apple code means "wrong password" is open [guess] */
++#define SWI_ASSOC_FAIL 36
++
++#endif /* SWEET_WLAN_IDLE_H */
+diff --git a/bsd/dev/sweet_wlan_l25_glue.h b/bsd/dev/sweet_wlan_l25_glue.h
+--- a/bsd/dev/sweet_wlan_l25_glue.h
++++ b/bsd/dev/sweet_wlan_l25_glue.h
+@@ -280,6 +280,38 @@ swl25g_wl_arm(struct swg_wx *x, struct swl25g *g, struct swl25w *w, const struct
+ 	return armed;
+ }
+ 
++/* patch 0454 (sweetwlanidle=1): the arm step of an idle boot. No credentials exist, so no cfg (no PMK, no target, no scan hook, x->l25c stays NULL: swl25_go is never reached); what the judge needs is
++ * the same as for swl25g_wl_arm: the layout from the glue's own G1 plan and the DATA block (swl25g_wl_layout) and the DATA block for the engine (swl25g_data). w->idle = 1 makes the judge's
++ * event-mask row live (sweet_wlan_l25_wl.h swl25w_chk_evmask). Every missing input prints its gap; 1 = armed, 0 = refused (nothing armed, g zero). */
++static int
++swl25g_wl_arm_idle(struct swg_wx *x, struct swl25g *g, struct swl25w *w, const struct swd_plan *p, uint64_t g1_pa, uint64_t data_pa, uint32_t data_len, uint32_t alias_lo, uint32_t alias_hi,
++    int (*rd)(void *ctx, int space, uint32_t off, uint32_t *v), void *ctx)
++{
++	const int lb = data_pa == 0u ? -1 : swl25g_wl_layout(w, p, g1_pa, data_pa, data_len, rd, ctx);
++	int armed;
++
++	x->l25c = NULL;
++	x->bssn = NULL;
++	x->bssget = NULL;
++	x->bssc = NULL;
++	swc_wipe(g, (uint32_t)sizeof *g);
++	armed = swl25g_data(&x->in, data_pa, data_len, alias_lo, alias_hi) == 0 && lb == 0;
++	if (lb > 0) {
++		swl_gap("l25", "glue: L25 store judge layout invalid, idle not armed", "high");
++		printf("SWEET WLAN: L25 glue: store judge layout clause %d invalid, idle not armed\n", lb);
++	}
++	if (!armed) {
++		x->in.data = 0;
++		x->in.data_len = 0;
++		swl25g_disarm(x, g);
++		return 0;
++	}
++	w->idle = 1u;
++	w->escan_sync = &x->escan_sync;       /* review 0292 F2: the keep scans' sync ids (judge row 19) */
++	printf("SWEET WLAN: L25 glue: idle armed (judge layout and DATA block; no credentials, no join target)\n");
++	return 1;
++}
++
+ /* The AP MAC of the flow-create item: the BSSID the scan hook put in the cfg (a wildcard join learns it from the scan record, T-fc10 H2). All zero = not known: the judge then leaves those 6 bytes free (bssid_set 0). The MAC stays free
+  * (cur_etheraddr arrives in the response buffer, after the first judged store). */
+ static void
+diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
+--- a/bsd/dev/sweet_wlan_l25_hs.h
++++ b/bsd/dev/sweet_wlan_l25_hs.h
+@@ -1476,6 +1476,9 @@ struct swl25_rj {
+ 	uint32_t chan, ok;               /* the values for iOS after UP: swl25h.live_chan / live_ok */
+ 	int32_t rssi;
+ 	uint32_t eapol_rx, eapol_tx;
++	uint8_t idle;                    /* patch 0454: armed by swl25_rj_arm_idle (sweetwlanidle=1): no boot join, the payload and PMK come only from a Settings request (sw_jreq_step) */
++	uint8_t flow_new;                /* patch 0454: swl25_kflow opened the flow ring in this pass; the keep thread hands its books to en0 (en0l_flow_take) and clears it */
++	uint8_t idle_fail_new;           /* patch 0454: a join from IDLE gave up (SWI_IDLE_TRIES attempts); the keep thread tells iOS (ASSOC_DONE failure) and clears it */
+ };
+ 
+ static inline void
+@@ -1541,6 +1544,24 @@ swl25_rj_arm(struct swl25_rj *rj, struct swl25h *h, const uint8_t pmk[32], const
+ 	return 0;
+ }
+ 
++/* patch 0454 (sweetwlanidle=1): no boot join, so nothing to copy: the machine is armed EMPTY (no PMK, no join payload, no RSNE) with the security values a join needs, the ones swj_join_cmds
++ * sets for WPA2-PSK with an AES group (wpa_auth SWJ_WPA2_AUTH_PSK, wsec SWJ_WSEC_AES, auth 0, mfp 0 [src sweet_wlan_join_fw.h swj_join_cmds vals[1..4]]); swl25_rj_vars reads them back and re-sends
++ * what the firmware holds otherwise. The PMK, payload and RSNE come from a Settings request (sweet_wlan.c sw_jreq_step), which also sets rj->bssid's AP. Always 0. */
++static inline int
++swl25_rj_arm_idle(struct swl25_rj *rj, struct swl25h *h)
++{
++	swl25_wipe(rj, sizeof *rj);
++	rj->v_wpa_auth = SWJ_WPA2_AUTH_PSK;
++	rj->v_wsec = SWJ_WSEC_AES;
++	rj->v_auth = 0u;
++	rj->v_mfp = 0u;
++	rj->h = h;
++	rj->idle = 1u;
++	rj->armed = 1u;
++	printf("SWEET WLAN: keep rejoin: armed for Settings joins only (idle: no boot join, no PMK kept)\n");
++	return 0;
++}
++
+ /* one attempt failed (or the 4-way timed out): back to DOWN, keys of the half-done 4-way wiped, the next attempt after the backoff for the attempt just made */
+ static inline int
+ swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
+@@ -1561,6 +1582,19 @@ swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
+ 	rj->n_fail++;
+ 	snprintf(gb, sizeof gb, "re-join attempt %u failed: %.30s", rj->n, why);
+ 	swl_gap("keep", gb, "medium");
++	if (swi_give_up(x->rj_idle, rj->n)) {      /* patch 0454: a join from IDLE ends after SWI_IDLE_TRIES attempts: back to IDLE (scan allowed again), the request's PMK and payload wiped, iOS told by the keep thread */
++		x->rj_state = SWG_RJ_IDLE;
++		x->klink = 0u;
++		x->rj_idle = 0u;
++		x->kl_switch = 0u;
++		rj->down_seen = 0u;
++		rj->n = 0u;
++		swl25_wipe(rj->pmk, sizeof rj->pmk);
++		swl25_wipe(rj->join, sizeof rj->join);
++		rj->idle_fail_new = 1u;
++		printf("WIFI GAP: keep idle: the join failed after %u attempts (%s): back to IDLE, iOS is told\n", SWI_IDLE_TRIES, why);
++		return 0;
++	}
+ 	printf("WIFI GAP: keep rejoin attempt %u failed (%s), next attempt in %u ms\n", rj->n, why, wait);
+ 	return 0;
+ }
+@@ -1674,6 +1708,98 @@ swl25_rj_attempt(struct swg_wx *x, struct swl25_rj *rj)
+ 	return 0;
+ }
+ 
++/* patch 0454 (sweetwlanidle=1): the flow ring was not created at boot (no AP was known then); the first join from IDLE that reached SET_SSID 0 + LINK up creates it here, once, BEFORE the host 4-way
++ * (M2 leaves on the flow ring). DP1 as swl25_flow (the same item builder, plan and DP15 executor; the L25 judge allows ONE flow create, class L1), but the wait for FLOW_CREATE_CMPLT is the keep thread's:
++ * ring 2 carries WL_EVENT items now (the join's own events), which are decoded and queued for their buffer re-post as swg_keep_r2 does (swg_ke_event, swg_ke_flush); any other item is a GAP and
++ * consumed. The judge's AP MAC follows the firmware's BSSID first (x->aa, patch 0421 sw_l25w_aa), so the item's DA is judged exactly. At most SWL25_CREATE_MS of waiting and 64 passes.
++ * 0 = done (l->env.flow_open says whether the dongle answered with status 0; a refusal or no answer is a GAP and a soft stop), negative = the bus stopped. */
++static inline int
++swl25_kflow(struct swg_wx *x, struct swl25_rj *rj)
++{
++	struct swl25 *l = &rj->h->l;
++	struct swdp_store s[SWDP_MAX_STORES];
++	struct swdp_cmpl c;
++	uint8_t it[SWDP_ISZ_CTRL_SUB], in[SWD4B_D2H_LEN], type = 0u;
++	uint32_t v = 0u, pend, k, n, waited = 0u, pass, got = 0u;
++	int ex;
++
++	memcpy(x->aa, rj->bssid, 6);
++	x->aa_set = 1u;
++	if (swdp_flow_begin(&l->flow, l->env.flowid, l->env.max_sub, l->env.depth_flow, l->env.flow_isz) != 0 ||
++	    swdp_build_flow_create(it, swg_ep0(x), 0u, l->env.flowid, 0u, rj->bssid, l->mac, l->env.flow.pa, l->env.depth_flow, l->env.flow_isz) != 0) {
++		swl_gap("keep", "idle: flow create refused by the books", "high");
++		printf("WIFI GAP: keep idle: flow create refused by the books or not buildable\n");
++		x->d4dstop = 1u;
++		return 0;
++	}
++	l->env.wr0 = x->d4wr;
++	n = swdp_plan_flow_create(&l->env, x->d4wr, swg_r0_next(x), it, s);
++	ex = swg_dp_exec(x, &l->env, s, n, "flow create (idle)", 0);
++	if (ex != 0 || x->d4dstop) {
++		return ex;
++	}
++	for (pass = 0u; pass < 64u && !got && waited <= SWL25_CREATE_MS; pass++) {
++		x->fail = "a ring-2 write-index read failed while waiting for the idle flow create";
++		if (swg_hrd(x, x->in.idx[SWG_IDX(SWD_IDX_D2H_W)], &v) || v == 0xFFFFFFFFu) {
++			return swg_stop(x, SWG_E_DEAD);
++		}
++		pend = ((v & 0xFFFFu) + SWG_R2_DEPTH - x->d4rd % SWG_R2_DEPTH) % SWG_R2_DEPTH;
++		if (pend >= SWG_R2_DEPTH / 2u) {
++			SWG_E_STOP(x, "keep idle: ring-2 write slot %u far behind %u", v & 0xFFFFu, x->d4rd);
++			return 0;
++		}
++		for (k = x->d4rd, n = 0u; n < pend && n < SWG_E_BATCH && !got; k++, n++) {
++			ex = swg_d4d_r2(x, k, in);
++			if (ex != 0) {
++				return ex;
++			}
++			if (swd4b_d2h_check(in, swg_ep(k), &type) != 0) {
++				SWG_E_STOP(x, "keep idle: ring-2 item %u epoch/xor check failed", k);
++				return 0;
++			}
++			if (type == SWD4B_MSG_WL_EVENT) {
++				ex = swg_ke_event(x, in, k);
++				if (ex != 0 || x->d4dstop) {
++					return ex;
++				}
++			} else if (swdp_parse_flow_cmpl(in, &c) == 0) {
++				got = 1u;
++			} else {
++				printf("WIFI GAP: keep idle: ring-2 item %u type 0x%x while waiting for the flow create, consumed without an answer\n", k, type);
++				swl_gap("keep", "idle: ring-2 item consumed during the flow create", "medium");
++			}
++		}
++		if (n != 0u) {
++			ex = swg_d4d_consume(x, x->d4rd, x->d4rd + n);
++			if (ex == 0 && x->kevq > 0u) {
++				ex = swg_ke_flush(x);
++			}
++			if (ex != 0 || x->d4dstop) {
++				return ex;
++			}
++			continue;
++		}
++		x->b->delay_ms(x->b->ctx, SWG_POLL_MS);
++		waited += SWG_POLL_MS;
++	}
++	if (!got) {
++		printf("WIFI GAP: keep idle: no FLOW_CREATE_CMPLT in %u ms (%u passes)\n", waited, pass);
++		swl_gap("keep", "idle: flow create not answered", "high");
++		x->d4dstop = 1u;
++		return 0;
++	}
++	if (swdp_flow_on_create_cmpl(&l->flow, &c) != 0) {
++		printf("WIFI GAP: keep idle: flow create refused by the dongle (status %d)\n", (int)(int16_t)c.status);
++		swl_gap("keep", "idle: flow create refused", "high");
++		x->d4dstop = 1u;
++		return 0;
++	}
++	l->env.flow_open = 1u;
++	rj->flow_new = 1u;
++	printf("SWEET WLAN: keep idle: flow ring %u created for the first join (after %u ms)\n", (unsigned)l->env.flowid, waited);
++	return 0;
++}
++
+ /* SET_SSID 0 and LINK up were seen: the AP of the join (WLC_GET_BSSID) and the RSNE of the association request the firmware sent are read, the supplicant is set up with the kept PMK and the EAPOL divert is switched on. 0 = done, negative = stopped */
+ static inline int
+ swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1700,6 +1826,13 @@ swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
+ 		return swl25_rj_fail(x, rj, "BSSID not read");
+ 	}
+ 	memcpy(rj->bssid, rsp, 6);
++	if (rj->idle && !h->l.env.flow_open) {     /* patch 0454: the first join of an idle boot: the flow ring for M2/M4 and the data path, once */
++		ex = swl25_kflow(x, rj);
++		if (ex != 0 || x->d4dstop) {
++			x->krefresh = 0u;
++			return ex < 0 ? ex : 0;
++		}
++	}
+ 	ex = swl25_assoc_rsne_read(x, h);
+ 	x->krefresh = 0u;
+ 	if (ex != 0 || x->d4dstop) {
+@@ -1822,6 +1955,7 @@ swl25_rj_finish(struct swg_wx *x, struct swl25_rj *rj)
+ 	rj->n_up++;
+ 	x->klink = 0u;
+ 	x->kl_new = 0u;
++	x->rj_idle = 0u;        /* patch 0454: an associated link: a later loss re-joins with the endless backoff of patch 0282 */
+ 	x->rj_state = SWG_RJ_UP;
+ 	x->rj_ssid = x->rj_link = 0u;
+ 	printf("SWEET WLAN: keep rejoin UP after %u attempts, %llu ms\n", rj->n, (unsigned long long)(rj->now - rj->t_down));
+@@ -2027,7 +2161,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
+ 	if (__atomic_load_n(&sc->off, __ATOMIC_ACQUIRE)) {
+ 		return (int)SWL25_SC_ENXIO;
+ 	}
+-	if (x->klink != 0u || x->rj_state != SWG_RJ_UP) {
++	if (!swi_scan_ok(x->klink, x->rj_state)) {       /* patch 0454: UP or IDLE */
+ 		return (int)SWL25_SC_ENETDOWN;
+ 	}
+ 	if (__atomic_load_n(&sc->state, __ATOMIC_ACQUIRE) != SWL25_SC_IDLE || __atomic_load_n(&sc->req, __ATOMIC_ACQUIRE) != 0u || sc->res_new) {
+@@ -2108,7 +2242,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+ 		}
+ 	}
+ 	if (sc->state == SWL25_SC_RUN) {
+-		if (x->klink != 0u || x->rj_state != SWG_RJ_UP) {
++		if (!swi_scan_ok(x->klink, x->rj_state)) {       /* patch 0454: UP or IDLE */
+ 			swl25_sc_end(x, sc, now, SWL25_SCR_LINKLOST, "the link went down during the scan; the escan is not aborted (no abort command is sent), the re-join waits for its end status or a short bound");
+ 		} else if (x->sc_termd) {       /* review 0292 F5: the firmware ended our scan with a status other than SUCCESS */
+ 			snprintf(why, sizeof why, "the firmware ended the scan with status %u (abort 4, new scan 9, new assoc 10, ...), not SUCCESS", x->sc_term);
+@@ -2127,7 +2261,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+ 		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "the scan is off for this boot");
+ 		return 0;
+ 	}
+-	if (x->klink != 0u || x->rj_state != SWG_RJ_UP) {
++	if (!swi_scan_ok(x->klink, x->rj_state)) {       /* patch 0454: UP or IDLE */
+ 		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "requested while the link is not UP (the re-join owns the engine)");
+ 		return 0;
+ 	}
+@@ -2384,4 +2518,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
+ 	return swl25_probe_unreached(swl25_run_inner(x, lv));       /* review 0363 finding 4: on every exit path of the run */
+ }
+ 
++/* patch 0454 (sweetwlanidle=1, called by swg_e after L22 instead of L23/L24/L25): the radio is up (WLC_UP done) and is handed to the keep thread NOT associated. Every store from here is judged by the
++ * L25 judge (x->elv 25; the glue armed it with swl25g_wl_arm_idle). Steps, each the one the boot L25 makes (swl25_go): the station MAC (cur_etheraddr GET), the DATA block envelope (swl25_env), the join
++ * event mask (swg_j_mask at level 25: the eight events of the L24 call 0, judged byte for byte by the idle row of sweet_wlan_l25_wl.h), the rx buffer posts (swl25_rxposts). NOT made: the flow ring
++ * create (it needs the AP's MAC: swl25_kflow at the first join), the 4-way, L26. Then level 26 is recorded so swg_go keeps the dongle running (sweetwlankeep=1) and the re-join state is IDLE.
++ * 0 = done or soft stop (d4dstop: keep is not taken, the undo runs); negative = stopped */
++static int
++swl25_idle_run(struct swg_wx *x, unsigned lv)
++{
++	static const uint8_t any[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
++	struct swl25h *h = &swl25_H;
++	int ex;
++
++	memset(h, 0, sizeof *h);
++	printf("SWEET WLAN: idle: L23 scan and L24 join skipped (sweetwlanidle=1), radio up, not associated\n");
++	ex = swl25_getmac(x, any, h->l.mac);
++	if (ex != 0 || x->d4dstop) {
++		return ex;
++	}
++	if (swd_rings[3].isz != SWDP_ISZ_TX_CMPLT || swd_rings[4].isz != SWDP_ISZ_RX_CMPLT) {
++		return swl25_gap(x, "idle not run: ring 3/4 item sizes differ from the tx status / rx complete sizes");
++	}
++	ex = swl25_env(x, &h->l);
++	if (ex != 0 || x->d4dstop) {
++		return ex;
++	}
++	swdp_ring_init(&h->r3, h->l.env.depth_d2h[1]);
++	swdp_ring_init(&h->r4, h->l.env.depth_d2h[2]);
++	swdp_book_init(&h->txb, SWDP_TX_RID);
++	ex = swg_j_mask(x, 25u);
++	if (ex != 0 || x->d4dstop) {
++		return ex;
++	}
++	ex = swl25_rxposts(x, &h->l);
++	if (ex != 0 || x->d4dstop) {
++		return ex;
++	}
++	x->klink = 0u;
++	x->rj_state = SWG_RJ_IDLE;
++	swg_d4d_done(x, 26u, lv, x->d4wr, x->d4rd);
++	printf("SWEET WLAN: idle: ready for the keep thread (rx posts %u, flow ring deferred to the first join, ring-0 WR %u, ring-2 RD %u)\n", SWL25_RXPOSTS, x->d4wr, x->d4rd);
++	return 0;
++}
++
+ #endif /* SWEET_WLAN_L25_HS_H */
+diff --git a/bsd/dev/sweet_wlan_l25_wl.h b/bsd/dev/sweet_wlan_l25_wl.h
+--- a/bsd/dev/sweet_wlan_l25_wl.h
++++ b/bsd/dev/sweet_wlan_l25_wl.h
+@@ -24,6 +24,7 @@
+ #define SWEET_WLAN_L25_WL_H
+ 
+ #include <stdint.h>
++#include "sweet_wlan_idle.h"       /* patch 0454: the idle join event mask (swl25w_chk_evmask), written down independently of the engine */
+ 
+ enum { SWL25W_SP_PCIE = 1, SWL25W_SP_HOST = 2, SWL25W_SP_DATA = 3 };
+ enum { SWL25W_L1 = 1, SWL25W_L2, SWL25W_L3, SWL25W_L4, SWL25W_L5, SWL25W_L6, SWL25W_L7, SWL25W_L8, SWL25W_L9, SWL25W_NCLASS = 9 };
+@@ -86,6 +87,9 @@ struct swl25w {
+ 	uint32_t wrap0;                         /* sprint 2026-11-08: ring-0 laps completed (an accepted ring-0 index store depth-1 -> 0); the ring-0 epoch counts wrap0 * depth + slot. Set ONLY by swl25w_done() */
+ 	int (*rd)(void *ctx, int space, uint32_t off, uint32_t *v);     /* 0 = ok; the glue's flushing read */
+ 	void *ctx;
++	uint8_t idle;                           /* patch 0454 (sweetwlanidle=1, set ONLY by the glue's swl25g_wl_arm_idle): the event-mask row (swl25w_chk_evmask) is live; 0 = refused as before 0454 */
++	uint8_t jbssid[6], jbssid_set;          /* patch 0454: the AP a Settings join names (patch 0442 picks the strongest scan record of the SSID), set ONLY by the glue (sw_jreq_step, idle mode) from
++	                                         * the request it takes; the SET join row then accepts that BSSID too (swl25w_chk_join). 0 = only the wildcard or the known AP, as before 0454 */
+ 	const volatile uint16_t *escan_sync;    /* review 0292 F2: the sync_id of the escan START that is being sent (the engine's x->escan_sync, set by swl25g_wl_arm); NULL = only the boot scan's SWL25W_ESCAN_SYNC0 */
+ };
+ 
+@@ -312,13 +316,14 @@ swl25w_tx_word(const struct swl25w *w, uint32_t slot, uint32_t k, uint32_t v)
+  * and SET wpa_auth / auth / mfp with ONE value each (chk 2-4: the values the boot join set, so a re-send can only restore them). The SET wsec row is the boot one (4 value bytes free). Lengths: name + NUL + value [src sweet_wlan_join_fw.h swj_var_u32, swj_var_buf]. */
+ #define SWL25W_ESCAN_SYNC0 0x1234u      /* the boot scan's sync_id [src SWG_E_SYNC]; the keep scans use SWL25W_ESCAN_SYNC0 + 1 .. + 0xFF (one per scan), never more */
+ #define SWL25W_ESCAN_SYNCN 0xFFu
+-#define SWL25W_NIOVARS 23u
++#define SWL25W_NIOVARS 24u      /* patch 0454: + the idle join event mask (row 24) */
+ #define SWL25W_CHK_NONE 0u
+ #define SWL25W_CHK_JOIN 1u      /* SET join: the 76 B ext-join v1 payload, see swl25w_chk_join */
+ #define SWL25W_CHK_WPA  2u      /* SET wpa_auth: value 0x0080 (WPA2-PSK, SWJ_WPA2_AUTH_PSK, sweet_wlan_join.h:97), the other three bytes 0 */
+ #define SWL25W_CHK_BSSINFO 4u   /* GET_BSS_INFO: word 0 = 1024 (the length of the answer buffer the firmware may fill), every other payload byte 0 */
+ #define SWL25W_CHK_ESCAN 5u     /* SET escan: the 80 B passive all-channel escan START of swg_e_escan_arg (chans 0), byte for byte (version 2 or 3), see swl25w_chk_escan */
+ #define SWL25W_CHK_MKEEP 6u     /* SET mkeep_alive: the 11 B null-frame keep-alive header, 30000 ms, id 0, see swl25w_chk_mkeep */
++#define SWL25W_CHK_EVMASK 7u    /* patch 0454: SET event_msgs_ext: the 30 B join mask of sweet_wlan_idle.h swi_evmask_want byte for byte, and only when w->idle (sweetwlanidle=1), see swl25w_chk_evmask */
+ #define SWL25W_CHK_ZERO 3u      /* SET auth / mfp: value 0 (open system, no MFP: swj_join_cmds vals[3], vals[4]) */
+ static const struct { const char *name; uint32_t cmd, len, chk; } swl25w_iovars[SWL25W_NIOVARS] = {
+ 	{ "cur_etheraddr", SWL25W_WLC_GET_VAR, 20u, 0u },   /* name 14 + 6 */
+@@ -343,7 +348,8 @@ static const struct { const char *name; uint32_t cmd, len, chk; } swl25w_iovars[
+ 	{ "", SWL25W_WLC_GET_PM, 4u, 0u },                 /* 0363 (LOWCLK B3): no name, 4 zero bytes in = out; the firmware's power-save mode (0 OFF, 1 MAX, 2 FAST), read-only; SET_PM (86) has no row */
+ 	{ "country", SWL25W_WLC_GET_VAR, 20u, 0u },        /* 0363: name 8 + 12 zeros (brcmf_fil_country_le: abbrev[4], rev, ccode[4]), read-only; the SET and WLC_SET_COUNTRY (84) have no row */
+ 	{ "chanspecs", SWL25W_WLC_GET_VAR, 1200u, 0u },    /* 0363: name 10 + zeros, reply room 1200 B (299 entries; brcmf_chanspec_list: count + u32 elements), read-only; a GET: every byte after the name is zero, so no per-band input form */
+-	{ "mkeep_alive", SWL25W_WLC_SET_VAR, 23u, SWL25W_CHK_MKEEP },   /* ALL-ON T-32: name 12 + the 11 B wl_mkeep_alive_pkt_v1_t header, content bound by chk 6; the firmware NULL-frame keep-alive (research 138) */
++	{ "mkeep_alive", SWL25W_WLC_SET_VAR, 23u, SWL25W_CHK_MKEEP },
++	{ "event_msgs_ext", SWL25W_WLC_SET_VAR, SWI_EVMASK_IOLEN, SWL25W_CHK_EVMASK },    /* patch 0454: name 15 + the 30 B eventmsgs_ext_t SET_MASK; the idle boot's join events (swl25_idle_run), content bound by chk 7 */   /* ALL-ON T-32: name 12 + the 11 B wl_mkeep_alive_pkt_v1_t header, content bound by chk 6; the firmware NULL-frame keep-alive (research 138) */
+ };
+ 
+ /* byte `off` of the ioctl payload buffer, read back through the judge's accessor; 0 = ok */
+@@ -366,7 +372,7 @@ static inline const char *
+ swl25w_chk_join(const struct swl25w *w)
+ {
+ 	static const uint32_t jv = 5u;       /* value offset: "join" + NUL */
+-	uint32_t i, b, sl, wild = 1u, known = w->bssid_set;
++	uint32_t i, b, sl, wild = 1u, known = w->bssid_set, req = w->jbssid_set;      /* patch 0454: req = the BSSID of the Settings request (idle mode only) */
+ 
+ 	for (i = 0; i < 4u; i++) {
+ 		if (swl25w_pbyte(w, jv + i, &b)) { return "L2 join payload: unreadable"; }
+@@ -395,8 +401,9 @@ swl25w_chk_join(const struct swl25w *w)
+ 		if (swl25w_pbyte(w, jv + 64u + i, &b)) { return "L2 join payload: unreadable"; }
+ 		wild &= b == 0xFFu;
+ 		known &= b == w->bssid[i];
++		req &= b == w->jbssid[i];
+ 	}
+-	if (!wild && !known) {
++	if (!wild && !known && !req) {
+ 		return "L2 join payload: BSSID is neither the wildcard nor the known AP";
+ 	}
+ 	for (i = 0; i < 6u; i++) {
+@@ -476,6 +483,25 @@ swl25w_chk_mkeep(const struct swl25w *w)
+ 	return 0;
+ }
+ 
++/* patch 0454: SET event_msgs_ext (value offset 15 = "event_msgs_ext" + NUL): exactly the 30 bytes of swi_evmask_want (ver 1, SET_MASK 3, 26 mask bytes, the eight join events), and only in an idle boot
++ * (w->idle). NULL = ok */
++static inline const char *
++swl25w_chk_evmask(const struct swl25w *w)
++{
++	uint8_t want[SWI_EVMASK_LEN];
++	uint32_t i, b;
++
++	if (!w->idle) {
++		return "L2 event_msgs_ext: only the idle boot (sweetwlanidle=1) sets the event mask in L25";
++	}
++	swi_evmask_want(want);
++	for (i = 0; i < SWI_EVMASK_LEN; i++) {
++		if (swl25w_pbyte(w, 15u + i, &b)) { return "L2 event_msgs_ext payload: unreadable"; }
++		if (b != want[i]) { return "L2 event_msgs_ext payload: not the idle join mask (ver 1, SET_MASK, 26 B, events 0 5 6 11 12 16 46 69)"; }
++	}
++	return 0;
++}
++
+ /* the 4 value bytes of a SET wpa_auth / auth / mfp at value offset nl + 1: chk WPA = 0x80 0 0 0, chk ZERO = 0 0 0 0. NULL = ok */
+ static inline const char *
+ swl25w_chk_val4(const struct swl25w *w, uint32_t vo, uint32_t want)
+@@ -533,6 +559,7 @@ swl25w_ioct_ok(const struct swl25w *w, uint32_t slot)
+ 			case SWL25W_CHK_BSSINFO: return swl25w_chk_bssinfo(w);
+ 			case SWL25W_CHK_ESCAN: return swl25w_chk_escan(w);
+ 			case SWL25W_CHK_MKEEP: return swl25w_chk_mkeep(w);
++			case SWL25W_CHK_EVMASK: return swl25w_chk_evmask(w);
+ 			default: return 0;
+ 			}
+ 		}

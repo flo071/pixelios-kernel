@@ -635,6 +635,7 @@ sweetwifiirq	patch:0347
 sweetwlan	patch:0124
 sweetwlancaps	patch:0433
 sweetwlanflow	patch:0424
+sweetwlanidle	patch:0455
 sweetwlanidx	patch:0429
 sweetwlanka	patch:0313
 sweetwlankeep	patch:0268

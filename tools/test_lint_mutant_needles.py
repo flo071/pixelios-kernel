@@ -41,7 +41,7 @@ class Presence(unittest.TestCase):
         rc, out = run()
         self.assertEqual(rc, 0, out[-600:])
         last = out.strip().splitlines()[-1]
-        self.assertRegex(last, r"^RESULT: PASS mutant-needles tables=31 needles=\d+ missing=0 multi=\d+$")
+        self.assertRegex(last, r"^RESULT: PASS mutant-needles tables=32 needles=\d+ missing=0 multi=\d+$")
         self.assertNotIn("MUTANT NEEDLE MISSING", out)
 
     def test_el2_bad_needle_fails_naming_the_mutant(self):

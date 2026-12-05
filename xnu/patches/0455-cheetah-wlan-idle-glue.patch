@@ -1,0 +1,362 @@
+Cheetah (2026-12-05): Wi-Fi keep mode "powered, not associated" - glue and Apple80211 side of patch 0454. Boot-arg sweetwlanidle=1.
+- sw_idle_pick (sweet_wlan.c): the gate (sweet_wlan_idle.h swi_gate): honoured only with sweetwlan=26, sweetwlankeep=1 and no WLANCRED
+  property in /chosen/memory-map (read-only lookup; the blob is still read and wiped by sweet_wlan_creds); any refusal is a WIFI GAP line
+  naming the knob, absence is silent. Without the flag every path is the one of patches 0174..0454.
+- W17 hook: sw_gx.idle, the judge armed with swl25g_wl_arm_idle, after swg_go the re-join machine armed empty (swl25_rj_arm_idle) instead of
+  the boot-join capture (sw_keep_capture / sw_rj_capture).
+- Keep thread: the Apple80211 radio attached idle (sweet_wlan_a80211_radio_attach_idle: power on, not joined, live scan, Set 20 to the keep
+  thread); en0 takes the flow ring the first join creates (en0l_flow_take) before the next poll sends M2; the first UP sets en0 link on with
+  the boot address (en0_set_link); a join from IDLE that gave up is told to iOS (sweet_wlan_a80211_idle_fail: ASSOC_DONE result 36, the radio
+  idle again); no RSSI refresh while a join from IDLE is DOWN between attempts.
+- sw_jreq_step: x->rj_idle for a join that started from IDLE; from IDLE no old association's DISASSOC/LINK-down tail is excused; a keyless
+  request is refused while no PMK was ever taken; in idle mode the judge's join row learns the request's BSSID (patch 0442).
+- sweet_wlan_radio.h: idle flag, swr_idle_set, the Set 20 route (swi_join_route -> swr_join_switch as another network, WPA2-PSK only, a scan
+  record with a PSK RSN IE and a key required), swr_idle_fail.
+Unreviewed: local wip only (AGENTS rule 8; review waived by the user for unattended Wi-Fi join tests, 2026-11-27). Not run on hardware.
+
+diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
+--- a/bsd/dev/sweet_wlan.c
++++ b/bsd/dev/sweet_wlan.c
+@@ -112,6 +112,7 @@ static uint32_t sw_plan_n, sw_plan_nolink;
+ #include "sweet_wlan_l25.h"
+ #include "sweet_wlan_l25_rsne.h"
+ #include "sweet_wlan_l25_hs.h"
++#include "sweet_wlan_idle.h"       /* patch 0455: the boot-arg gate of the idle keep mode (swi_gate) */
+ #define SWC_LOG(str) printf("%s\n", (str))
+ #define SWC_GAP(str) do { printf("%s\n", (str)); swl_gap("creds", "credentials missing or invalid (text printed above)", "high"); } while (0)
+ #include "sweet_wlan_cred.h"
+@@ -755,17 +756,21 @@ sw_l25w_live(struct sw_hw *h)
+ /* patch 0421 (cheetah): the judge arms on the first L25 store, which is the engine's WLC_GET_BSSID read, so it starts
+  * with the join cfg's BSSID (the scan record); the firmware may have associated to a second BSSID of the same SSID.
+  * Once the engine has the firmware's answer, the judge follows it, or the flow create is refused (L1 da/sa). */
++static const struct swg_wx *sw_idle_gx;        /* patch 0455: the kept engine of an idle boot (set by the W17 hook): its first join's firmware BSSID (x->aa, swl25_kflow) is followed in the keep phase too */
++
+ static void
+ sw_l25w_aa(struct sw_hw *h)
+ {
+-	if (h->l25aa != 0u || h->g2x == NULL || h->g2x->aa_set == 0u) {
++	const struct swg_wx *gx = h->g2x != NULL ? h->g2x : sw_idle_gx;      /* patch 0455: h->g2x is NULL after the hook; an idle boot learns its AP only in the keep phase */
++
++	if (h->l25aa != 0u || gx == NULL || gx->aa_set == 0u) {
+ 		return;
+ 	}
+ 	h->l25aa = 1;
+-	memcpy(h->l25w.bssid, h->g2x->aa, 6);
++	memcpy(h->l25w.bssid, gx->aa, 6);
+ 	h->l25w.bssid_set = 1;
+ 	printf("SWEET WLAN: L25 judge BSSID follows the firmware %02x:%02x:%02x:%02x:%02x:%02x\n",
+-	    h->g2x->aa[0], h->g2x->aa[1], h->g2x->aa[2], h->g2x->aa[3], h->g2x->aa[4], h->g2x->aa[5]);
++	    gx->aa[0], gx->aa[1], gx->aa[2], gx->aa[3], gx->aa[4], gx->aa[5]);
+ }
+ 
+ /* the judge for one store of L25: SW_G2_L25 + class when accepted (h->l25sp/old/cls kept for sw3_wr), -1 when refused (loud; the value is never printed: an ioctl payload word may be key material) */
+@@ -2410,6 +2415,9 @@ extern int sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid,
+ extern int sweet_wlan_a80211_kept_rssi(int32_t rssi);                                                                          /* bsd/dev/sweet_wlan_a80211.c (patch 0201, Part A) */
+ extern int sweet_wlan_a80211_kept_up(const uint8_t *bssid, uint32_t channel, int32_t rssi, uint32_t ok);                        /* bsd/dev/sweet_wlan_a80211.c (patch 0201, 0282): the re-join is done, tell wifid */
+ extern int sweet_wlan_a80211_selftest_join(void);       /* bsd/dev/sweet_wlan_a80211.c (patch 0434) */
++extern int sweet_wlan_a80211_radio_attach_idle(ifnet_t ifp);    /* bsd/dev/sweet_wlan_a80211.c (patch 0455): powered, not joined */
++extern int sweet_wlan_a80211_idle_fail(void);                   /* bsd/dev/sweet_wlan_a80211.c (patch 0455): a join from IDLE gave up, ASSOC_DONE failure */
++static uint32_t sw_idle_on;             /* patch 0455: sweetwlanidle=1 accepted by sw_idle_pick (sweetwlan=26, sweetwlankeep=1, no WLANCRED); read by the W17 hook */
+ extern int sweet_wlan_a80211_kept_link(int up);                                                                              /* bsd/dev/sweet_wlan_a80211.c (patch 0201, 0281): the AP link is lost; up != 0 not built */
+ extern int sweet_wlan_registry_set_bsd_name(const char *name);                                                                 /* iokit/Kernel/arm/SweetWlanRegistry.cpp (patch 0200) */
+ extern void sweet_wlan_a80211_scan_event(uint32_t status, const uint8_t *res, uint32_t len);                                    /* bsd/dev/sweet_wlan_a80211.c (patch 0201, 0292): one ESCAN_RESULT event of the live scan */
+@@ -2507,6 +2515,7 @@ sw_jreq_step(struct swg_wx *x)
+ 		memcpy(pmk, sw_jreq.key, 32);
+ 	} else if (sw_jreq.kind == SW_JK_NONE && sw_rj.armed) {
+ 		memcpy(pmk, sw_rj.pmk, 32);     /* same network (the radio allows no key only for the kept SSID) */
++		bad = swl25_zero(pmk, 32u);     /* patch 0455: an idle boot keeps no PMK until a join with a key was taken */
+ 	} else {
+ 		bad = 1;        /* e.g. a 64-digit hex key: not built */
+ 	}
+@@ -2539,13 +2548,21 @@ sw_jreq_step(struct swg_wx *x)
+ 		}
+ 		sw_rj.down_seen = 0u;
+ 		sw_rj.n = 0u;
++		x->rj_idle = x->rj_state == SWG_RJ_IDLE ? 1u : x->rj_state == SWG_RJ_DOWN ? x->rj_idle : 0u;     /* patch 0455: a join from IDLE (or a new request between its attempts) gives up after SWI_IDLE_TRIES attempts (swl25_rj_fail); always 0 outside an idle boot */
+ 		x->klink = 1u;
+ 		x->rj_state = SWG_RJ_DOWN;
+ 		x->rj_ssid = x->rj_link = 0u;
+ 		x->rj_lost = 0u;
+-		x->kl_cause = SWG_E_EV_DISASSOC;        /* the old association's LINK down (reason 2) after the new join is the expected tail (swg_ke_tail), not a verdict */
++		x->kl_cause = x->rj_idle ? 0u : SWG_E_EV_DISASSOC;     /* the old association's LINK down (reason 2) after the new join is the expected tail (swg_ke_tail), not a verdict; patch 0455: from IDLE there is no old association, no tail is excused */
+ 		x->kl_tail = 0u;
+-		x->kl_switch = 1u;                      /* patch 0441: and its DISASSOC (11) while attempt 1 joins, once */
++		x->kl_switch = x->rj_idle ? 0u : 1u;    /* patch 0441: and its DISASSOC (11) while attempt 1 joins, once (patch 0455: not from IDLE) */
++		if (sw_gx.idle) {                       /* patch 0455 (sweetwlanidle=1): the L25 judge's SET join row accepts the AP this request names (patch 0442: the strongest scan record of the SSID); idle boots only */
++			struct sw_hw *hh = sw_gb.ctx;
++			static const uint8_t wild6[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
++			memcpy(hh->l25w.jbssid, sw_jreq.bssid, 6);
++			hh->l25w.jbssid_set = sw_jreq.rlen != 0u && memcmp(sw_jreq.bssid, wild6, 6) != 0 ? 1u : 0u;
++		}
+ 		sw_jreq.taken++;
+ 		printf("SWEET WLAN: keep switch: join request %u taken (key kind %d, rsne %u B, group %s): re-join machine started\n", sw_jreq.taken, sw_jreq.kind, sw_jreq.rlen, tkip ? "TKIP" : "CCMP");
+ 		printf("SWEET WLAN: keep switch: join target bssid %02x:%02x:%02x:%02x:%02x:%02x (patch 0442; ff = wildcard)\n", sw_jreq.bssid[0], sw_jreq.bssid[1], sw_jreq.bssid[2], sw_jreq.bssid[3], sw_jreq.bssid[4], sw_jreq.bssid[5]);
+@@ -3122,6 +3139,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+ 	uint32_t kr2_0;                                 /* patch 0350: ring-2 items consumed before this pass */
+ 	struct swi_ro irq_ro;
+ 	uint32_t swoff = 0, swtest = 0, swtest_done = 0;       /* patch 0434 */
++	uint32_t idlefail = 0;                                  /* patch 0455 */
+ 	uint64_t t_sw0 = 0;
+ 	int irq_ro_have = 0, irq_on_pass = 0;
+ 
+@@ -3189,7 +3207,8 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+ 	 * that answers "joined" with the captured join; its own install line is printed by the glue. A failure is a GAP, never silent. Then the registry interface object gets its BSD Name (patch 0200). */
+ 	{
+ 		char nm[IFNAMSIZ];
+-		int ra = sw_keep_join.ok ? sweet_wlan_a80211_radio_attach_kept(e->ifp, sw_keep_join.ssid, sw_keep_join.ssid_len, sw_keep_join.bssid, sw_keep_join.chan, sw_keep_join.rssi, sw_keep_join.live) : EINVAL;
++		int ra = x->idle ? sweet_wlan_a80211_radio_attach_idle(e->ifp) :       /* patch 0455: powered, not joined */
++		    sw_keep_join.ok ? sweet_wlan_a80211_radio_attach_kept(e->ifp, sw_keep_join.ssid, sw_keep_join.ssid_len, sw_keep_join.bssid, sw_keep_join.chan, sw_keep_join.rssi, sw_keep_join.live) : EINVAL;
+ 
+ 		swc_wipe(&sw_keep_join, (uint32_t)sizeof sw_keep_join);
+ 		if (ra != 0) {
+@@ -3259,7 +3278,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+ 		items += got;
+ 		busy = got != 0u || e->tx_blocked != 0u;
+ 		rr = 1;
+-		if (!rssi_off && !x->stopped && !x->d4dstop && !b->dead && (x->rj_state == SWG_RJ_UP || x->rj_state == SWG_RJ_DOWN) && swl25_sc_idle(&sw_sc) && mach_absolute_time() - t_rssi >= iv_rssi) {    /* patch 0273 (Part A): the firmware's RSSI every 5 s (read-only WLC_GET_RSSI, judged, under the lock) */
++		if (!rssi_off && !x->stopped && !x->d4dstop && !b->dead && (x->rj_state == SWG_RJ_UP || (x->rj_state == SWG_RJ_DOWN && !x->rj_idle)) && swl25_sc_idle(&sw_sc) && mach_absolute_time() - t_rssi >= iv_rssi) {    /* patch 0273 (Part A): the firmware's RSSI every 5 s (read-only WLC_GET_RSSI, judged, under the lock) */
+ 			t_rssi = mach_absolute_time();
+ 			if (swl25_rssi_drain(x) == 0) {         /* patch 0281: ring 2 carries events now; drain it (decode, consume, re-post) so the idle check of the refresh is not failed for ever. A stop in the drain is the data path's stop, not the refresh's: the loop below ends on it */
+ 				rr = swl25_live_rssi(x, &swl25_H, &rssi_now);
+@@ -3288,6 +3307,15 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+ 			rjx = swl25_rj_step(x, &sw_rj, ns_now / 1000000ull, SWL25_RJ_BUSY_ARG(&sw_rj, en0_tx_busy(e, e->eapol_slot)), (int)e->eapol_last_ok);
+ 			(void)rjx;      /* a negative value is a stopped bus: x->stopped ends the loop below. A SOFT stop inside the re-join is cleared by swl25_rj_step itself (re-join off, secrets wiped, one GAP; review 0282 F1): the keep loop goes on */
+ 		}
++		if (sw_rj.flow_new) {    /* patch 0455: the first join of an idle boot created the flow ring (swl25_kflow): en0 takes its books before the next en0 poll sends M2 */
++			sw_rj.flow_new = 0u;
++			en0l_flow_take(e, &swl25_H);
++			printf("SWEET WLAN: keep idle: en0 took the new flow ring (open %u)\n", (unsigned)e->env.flow_open);
++		}
++		if (sw_rj.idle_fail_new) {      /* patch 0455: a join from IDLE gave up: iOS is told below, outside the lock */
++			sw_rj.idle_fail_new = 0u;
++			idlefail = 1u;
++		}
+ 		if (swl25_rj_take_up(&sw_rj, ubssid, &uchan, &urssi, &uok)) {
+ 			rjup = 1u;
+ 		}
+@@ -3327,10 +3355,20 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+ 			swl25_ka_arm(&sw_ka);   /* ALL-ON T-32: a new association: send the keep-alive again (the next pass) */
+ 			rc = sweet_wlan_a80211_kept_up(ubssid, uchan, urssi, uok);
+ 			if (rc != 0) swl_gap("keep", "link UP not delivered to Apple80211 (see the GAP line above)", "high");
+-			en0_link_only(e, 1u);
++			if (x->idle && !e->addr_done) {
++				en0_set_link(e, 1u);    /* patch 0455: the first UP of an idle boot: link on and the boot address (pixos_en0_ip), once, as the hand-over does after a boot join */
++			} else {
++				en0_link_only(e, 1u);
++			}
+ 			memset(ubssid, 0, sizeof ubssid);
+ 			printf("SWEET WLAN: keep rejoin UP told to iOS: radio rc %d, en0 link on (KEV_DL_LINK_ON)\n", rc);
+ 		}
++		if (idlefail) {         /* patch 0455: outside the en0 lock (the radio takes its own lock): ASSOC_DONE failure, the radio is idle again, en0 stays link off */
++			idlefail = 0u;
++			rc = sweet_wlan_a80211_idle_fail();
++			if (rc != 0) swl_gap("keep", "idle join failure not delivered to Apple80211 (see the GAP line above)", "high");
++			printf("SWEET WLAN: keep idle: join failure told to iOS: radio rc %d\n", rc);
++		}
+ 		if (swl25_sc_take(&sw_sc, &sk, &sms, &sev, &spart)) {   /* patch 0292: the live scan ended; iOS is told outside the en0 lock (the radio swaps the list in and posts SCAN_DONE) */
+ 			rc = sweet_wlan_a80211_scan_done(sk, sms, sev);
+ 			if (rc != 0) swl_gap("keep", "live scan result not delivered to Apple80211 (see the GAP line above)", "high");
+@@ -3501,15 +3539,26 @@ sw_g2_hook(struct swl_wx *x, uint32_t sh)
+ 				printf("SWEET WLAN: sweetwlankeep=1 ignored: it needs sweetwlan=26 (d4b %d)\n", h->d4b);
+ 			}
+ 		}
++		sw_gx.idle = sw_gx.keep && sw_idle_on ? 1u : 0u;      /* patch 0455: the engine's idle branch (swg_e -> swl25_idle_run) only together with keep (sw_idle_pick already demanded sweetwlankeep=1) */
+ 		h->l25arm = 0;
+ 		h->l25on = 0;
+-		if (h->d4b >= 12) {     /* T-d84f (L25/L26): the DATA block, the cfg from the credentials, the RSNE hook and the store judge's layout BEFORE the L23 scan, one pure step (swl25g_wl_arm prints every missing input and takes the hook down again on any refusal; T-3784); disarmed below on the only exit of swg_go */
++		if (h->d4b >= 12 && sw_gx.idle) {       /* patch 0455: no credentials: the judge's layout and the DATA block only (swl25g_wl_arm_idle), the event-mask row live */
++			h->l25arm = swl25g_wl_arm_idle(&sw_gx, &sw_l25g, &h->l25w, &h->g2plan, h->g2pa, h->dpa, h->dlen, SW_G2_ALIAS_LO, SW_G2_ALIAS_HI, sw_l25w_rd, h) == 1;
++		} else if (h->d4b >= 12) {     /* T-d84f (L25/L26): the DATA block, the cfg from the credentials, the RSNE hook and the store judge's layout BEFORE the L23 scan, one pure step (swl25g_wl_arm prints every missing input and takes the hook down again on any refusal; T-3784); disarmed below on the only exit of swg_go */
+ 			h->l25arm = swl25g_wl_arm(&sw_gx, &sw_l25g, &h->l25w, &h->g2plan, h->g2pa, &sw_cred, NULL, h->dpa, h->dlen, SW_G2_ALIAS_LO, SW_G2_ALIAS_HI, sw_l25w_rd, h) == 1;
+ 		}
++		if (sw_gx.idle && !h->l25arm) {        /* patch 0455: without the judge the idle run's stores would be refused: today's no-credential path runs instead (scan, no join, undo) */
++			sw_gx.idle = 0u;
++			swl_gap("idle", "sweetwlanidle not run: the L25 judge was not armed", "high");
++			printf("WIFI GAP: sweetwlanidle not run: the L25 store judge was not armed (DATA block or layout refused, see above)\n");
++		}
+ 		h->g2x = &sw_gx;
+ 		rc = swg_go(&sw_gx);
+ 		h->g2x = NULL;
+-		if (sw_gx.kept) {
++		if (sw_gx.kept && sw_gx.idle) {
++			(void)swl25_rj_arm_idle(&sw_rj, &swl25_H);     /* patch 0455: no boot join to capture: the re-join machine armed empty, for Settings joins */
++			sw_idle_gx = &sw_gx;
++		} else if (sw_gx.kept) {
+ 			sw_keep_capture();      /* W-UI: before the disarm wipes the cfg */
+ 			sw_rj_capture(h);       /* patch 0282: the PMK and the join payload for the re-join, before the disarm and the init scrub wipe them */
+ 		}
+@@ -3640,6 +3689,35 @@ sweet_wlan_creds(struct sw_hw *h, uint32_t level)
+ 	printf("SWEET WLAN: L24 join commands ready: %u commands, wildcard BSSID%s\n", (unsigned)h->njc, have_mac ? ", station MAC knob (sweetwlanmac)" : "");
+ }
+ 
++/* patch 0455 (cheetah 2026-12-05, user request): boot-arg sweetwlanidle=1 = no L23 scan, no L24 join: the radio goes to the keep thread powered and NOT associated, iOS joins from Settings (patch 0434 path).
++ * Honoured only with sweetwlan=26, sweetwlankeep=1 and no WLANCRED property in /chosen/memory-map (sweet_wlan_idle.h swi_gate): a credential blob keeps today's boot join, with a GAP naming the ignored knob.
++ * Absent = today's path, no line. The property is only looked up (read-only DT); the blob itself is read and wiped by sweet_wlan_creds as before. Sets sw_idle_on. */
++static void
++sw_idle_pick(uint32_t level)
++{
++	DTEntry mm;
++	void const *p = NULL;
++	unsigned int psize = 0;
++	uint32_t arg = 0, keep = 0;
++	int arg_set, keep_set, cred, g;
++	const char *why;
++
++	sw_idle_on = 0u;
++	arg_set = PE_parse_boot_argn("sweetwlanidle", &arg, sizeof arg);
++	keep_set = PE_parse_boot_argn("sweetwlankeep", &keep, sizeof keep);
++	cred = SecureDTLookupEntry(NULL, "/chosen/memory-map", &mm) == kSuccess && SecureDTGetProperty(mm, "WLANCRED", &p, &psize) == kSuccess;
++	g = swi_gate(arg_set, arg, level, keep_set, keep, cred);
++	why = swi_gate_why(g);
++	if (why != NULL) {
++		swl_gap("idle", why, "medium");
++		printf("WIFI GAP: %s (sweetwlanidle=%u sweetwlan=%u sweetwlankeep=%u WLANCRED %s)\n", why, arg, level, keep, cred ? "present" : "absent");
++	}
++	if (g == SWI_ON) {
++		sw_idle_on = 1u;
++		printf("SWEET WLAN: sweetwlanidle=1: no boot scan, no boot join; the radio is kept powered and not associated, iOS joins from Settings\n");
++	}
++}
++
+ /* review T-48a0 r1 F3/F9: whatever sweet_wlan_creds left (join payloads with the SSID, ip, gw, a PMK) is zeroed when sweet_wlan_init is left, on EVERY return path (cleanup attribute: a guard variable at the top of the function; an L25 child that needs the PMK later moves this) */
+ static void
+ sweet_wlan_creds_scrub(int *guard)
+@@ -3677,6 +3755,7 @@ sweet_wlan_init(void)
+ 	swl25_probe_set(sweet_probe_on() ? 1u : 0u);    /* patch 0363 (lowclk B3): boot-arg sweetprobe=1 arms the read-only GET round (P2 only) (WLC_GET_PM, country, chanspecs) of swl25_probe_wifi; 0 / absent = no call, no line */
+ 	if (level >= 24) {      /* T-48a0 / review r1 F3: the credentials are taken FIRST, so swc_load wipes the RAM region on every path below (a refusal, a stage-1 failure, a rev downgrade); they reach the L24 list through hw.jc */
+ 		sweet_wlan_creds(&hw, level);
++		sw_idle_pick(level);       /* patch 0455: after the blob was taken (and wiped); only the property's presence is read */
+ 	}
+ 	if (level > 26 || SecureDTLookupEntry(NULL, "/sweet-wlan", &node) != kSuccess ||
+ 	    SecureDTGetProperty(node, "compatible", (void const **)&compat, &csize) != kSuccess ||
+diff --git a/bsd/dev/sweet_wlan_a80211.c b/bsd/dev/sweet_wlan_a80211.c
+--- a/bsd/dev/sweet_wlan_a80211.c
++++ b/bsd/dev/sweet_wlan_a80211.c
+@@ -310,6 +310,50 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
+ 	return rc;
+ }
+ 
++/* patch 0455 (sweetwlanidle=1): the attach of an idle boot: the same radio as sweet_wlan_a80211_radio_attach_kept (live scan, Settings join through the keep thread) but no kept link: the radio answers
++ * powered and not joined (swr_idle_set), nothing is announced. Returns 0 or a positive errno (GAP line, nothing installed). */
++int sweet_wlan_a80211_radio_attach_idle(ifnet_t ifp);
++int
++sweet_wlan_a80211_radio_attach_idle(ifnet_t ifp)
++{
++	static const struct swr_link link = SWR_REPLAY_LINK(&sw_radio_replay);
++	static const struct swr_cb cb = { sw_a80211_log, sw_a80211_gap, NULL };
++	int rc;
++
++	if (sw_a80211_mtx != NULL) {
++		printf("WIFI GAP: A80211 radio attach refused: already attached\n");
++		return EBUSY;
++	}
++	swr_init(&sw_radio, &link, &cb);
++	swr_init(&sw_scan_tab, NULL, &cb);
++	swr_ascan_set(&sw_radio, sw_scan_req, NULL);
++	swr_switch_set(&sw_radio, sw_join_req, NULL);
++	swr_idle_set(&sw_radio);        /* before the handler: swsta_init reads the power flag (on) */
++	memset(&sw_kept_tgt, 0, sizeof sw_kept_tgt);
++	rc = sweet_wlan_a80211_attach(ifp, &sw_radio.radio, NULL);
++	if (rc == 0) {
++		printf("SWEET WLAN: A80211 idle radio on %s (powered, not joined; Set 10 scans live, Set 20 joins through the keep thread)\n", if_name(ifp));
++	}
++	return rc;
++}
++
++/* patch 0455: the keep thread gave up a join from IDLE (outside the en0 lock): the radio is idle again and iOS gets ASSOC_DONE with a failure code. 0 = posted, EINVAL = refused (GAP printed) */
++int sweet_wlan_a80211_idle_fail(void);
++int
++sweet_wlan_a80211_idle_fail(void)
++{
++	int r;
++
++	if (sw_a80211_mtx == NULL) {
++		printf("WIFI GAP: A80211 idle join failure: no radio attached, iOS is not told\n");
++		return EINVAL;
++	}
++	lck_mtx_lock(sw_a80211_mtx);
++	r = swr_idle_fail(&sw_radio);
++	lck_mtx_unlock(sw_a80211_mtx);
++	return r ? 0 : EINVAL;
++}
++
+ /* The sink of the keep thread's ESCAN_RESULT events (sweet_wlan_g2.h swg_ke_escan): called with the en0 lock held, never with the handler's lock, from the keep thread only. status, the 12 B wl_escan_result header and the first record bytes, as swr_event wants them. */
+ void
+ sweet_wlan_a80211_scan_event(uint32_t status, const uint8_t *res, uint32_t len)
+diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
+--- a/bsd/dev/sweet_wlan_radio.h
++++ b/bsd/dev/sweet_wlan_radio.h
+@@ -20,6 +20,7 @@
+ #define SWEET_WLAN_RADIO_H
+ 
+ #include <stdint.h>
++#include "sweet_wlan_idle.h"       /* patch 0455: the idle keep mode (sweetwlanidle=1): the Set 20 route */
+ 
+ #define SWR_EBUSY 16u			/* scan already running */
+ #define SWR_MAX_BSS 64u			/* list capacity; more distinct BSSIDs are dropped with a gap [decision] */
+@@ -147,6 +148,9 @@ struct swr {
+ 	/* patch 0434 (Settings join): the keep thread's switch request (sweet_wlan.c sweet_wlan_keep_join_request, set by swr_switch_set). sw_active = a switch was handed over and its re-join is not UP yet; left = wifid sent Set 22 (leave) */
+ 	int (*swreq)(void *cx, const struct swsta_join *j, const uint8_t *rsne, uint32_t rsne_len); void *swreq_cx;
+ 	uint8_t sw_active, left; uint32_t sw_reqs, sw_refused, sw_leaves;
++	/* patch 0455 (sweetwlanidle=1): idle = the radio is up and was never joined by the boot run (swr_idle_set); a Set 20 then goes to the keep thread as a join of another network (swi_join_route), a join
++	 * that gave up comes back through swr_idle_fail (ASSOC_DONE failure); idle_joins / idle_fails count them */
++	uint8_t idle; uint32_t idle_joins, idle_fails;
+ };
+ 
+ static inline void swr_gap(struct swr *s, const char *text)
+@@ -524,6 +528,15 @@ static inline int swr_join(void *c, const struct swsta_join *j)
+ {
+ 	struct swr *s = c;
+ 
++	if (j != NULL && swi_join_route(s->idle, s->swreq != NULL, s->kept.ssid_len, s->kept.joined, s->kept_down)) {	/* patch 0455: idle, never joined: the patch 0434 path as another network (key + PSK RSN IE needed) */
++		const int rc = swr_join_switch(s, j, 0);
++
++		if (rc == 0) {
++			s->kept.sec = SWSTA_SEC_WPA2_PSK;	/* the only security swr_join_switch hands over (PSK AKM checked); Get 2 / Get 103 report it once joined */
++			s->idle_joins++;
++		}
++		return rc;
++	}
+ 	if (s->swreq != NULL && j != NULL && s->kept.ssid_len != 0) {	/* patch 0434 */
+ 		const int same = j->ssid_len == s->kept.ssid_len && swr_eqn(j->ssid, s->kept.ssid, j->ssid_len);
+ 		if (!same || s->left || s->sw_active) return swr_join_switch(s, j, same);
+@@ -618,6 +631,38 @@ static inline int swr_kept_rssi(struct swr *s, int32_t rssi)
+ 	return 1;
+ }
+ 
++/* patch 0455 (sweetwlanidle=1): the radio is up and NOT associated (no boot join). Power on, every status answer "not joined" (swr_status zeros), scans live (patch 0292), Set 20 handed to the keep
++ * thread (swr_join, swi_join_route). Call before swsta_init so the power flag is read as ON. No bus access. One log line. */
++static inline void swr_idle_set(struct swr *s)
++{
++	SWSTA_MEMSET(&s->kept, 0, sizeof s->kept);
++	s->kept_down = 0;
++	s->idle = 1;
++	s->on = 1;
++	if (s->cb.log) s->cb.log(s->cb.cx, "radio idle: powered, not associated (sweetwlanidle=1): Set 20 joins through the keep thread");
++}
++
++/* patch 0455: a join from IDLE gave up (the keep thread, swl25_rj_fail after SWI_IDLE_TRIES attempts): the radio is idle again (no SSID kept, no join pending), and the station is told the join FAILED
++ * (ASSOC_DONE with SWI_ASSOC_FAIL: Get 21 then answers that code). The caller holds the radio mutex. 1 = posted, 0 = not an idle join in progress (a GAP). */
++static inline int swr_idle_fail(struct swr *s)
++{
++	struct swsta_rev ev;
++
++	if (!s->idle || !s->kept_down || s->kept.joined) {
++		swr_gap(s, "idle join failure refused: no join from idle is in progress");
++		return 0;
++	}
++	SWSTA_MEMSET(&s->kept, 0, sizeof s->kept);
++	s->kept_down = 0;
++	s->sw_active = 0;
++	s->left = 0;
++	s->idle_fails++;
++	if (s->cb.log) s->cb.log(s->cb.cx, "radio idle: the join failed (keep thread gave up), ASSOC_DONE failure posted, idle again");
++	if (s->radio.up) { ev.kind = SWSTA_REV_ASSOC_DONE; ev.result = SWI_ASSOC_FAIL; ev.reason = 0; s->radio.up(s->radio.up_ctx, &ev); }
++	else swr_gap(s, "idle join failure: ASSOC_DONE not posted, no event callback set (swsta_init not run)");
++	return 1;
++}
++
+ /* patch 0281 (W-D6): the AP link is gone (the keep thread's detector saw a link-loss event). Clears kept.joined (swr_status then reports not joined, so the LINK_CHANGED payload byte 0 is isLinkDown = 1), remembers it (kept_down: swr_join answers failure), and,
+  * when `post` is non-zero, fires SWSTA_REV_LINK_DOWN so wifid gets LINK_CHANGED. The caller holds the radio mutex (sweet_wlan_a80211_kept_link). No firmware command, no bus access. 1 = cleared and posted/ready, 0 = nothing to clear (not kept-joined, or already down). */
+ static inline int swr_kept_clear(struct swr *s, int post)
