@@ -353,7 +353,39 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  };
  
  static inline void swr_gap(struct swr *s, const char *text)
-@@ -524,6 +528,15 @@ static inline int swr_join(void *c, const struct swsta_join *j)
+@@ -485,11 +489,21 @@ static inline int swr_join_switch(struct swr *s, const struct swsta_join *j, int
+ {
+ 	uint8_t rsne[64], tb[6];
+ 	uint32_t rl = 0, i, n;
+-	int ok_akm = 0, rc;
++	int ok_akm = 0, rc, fb = 0;
+ 	struct swsta_join jj;
+ 
+ 	s->sw_reqs++;
+-	if (!swr_join_rsne(s, j, rsne, sizeof rsne, &rl, tb)) {
++	if (!swr_join_rsne(s, j, rsne, sizeof rsne, &rl, tb) && s->idle && j->has_bssid) {
++		/* patch 0455 (run idle-4, 2026-12-05): after a leave iOS asked for the joined SSID with a BSSID that no scan record carried, and the join was refused here; in idle
++		 * mode the strongest record of the same SSID is taken instead (the firmware's own pick, as the wildcard join of 0434 does) */
++		jj = *j;
++		jj.has_bssid = 0;
++		if (swr_join_rsne(s, &jj, rsne, sizeof rsne, &rl, tb)) {
++			fb = 1;
++			swr_gap(s, "join switch: the requested BSSID is not in the scan list, the strongest record of the SSID is used (idle mode)");
++		}
++	}
++	if (rl == 0u) {
+ 		if (!same) { s->sw_refused++; swr_gap(s, "join switch refused: no RSN IE for this SSID in the scan list (scan first)"); return SWSTA_EOPNOTSUPP; }
+ 		rl = 0;
+ 	} else {
+@@ -502,6 +516,7 @@ static inline int swr_join_switch(struct swr *s, const struct swsta_join *j, int
+ 	if (j->key_kind == SWSTA_KEY_NONE && !same) { s->sw_refused++; swr_gap(s, "join switch refused: no key for another network (open networks not built)"); return SWSTA_EOPNOTSUPP; }
+ 	jj = *j;
+ 	if (rl && !jj.has_bssid) { jj.has_bssid = 1; SWSTA_MEMCPY(jj.bssid, tb, 6); }   /* patch 0442: join the AP whose RSN IE the 4-way will compare */
++	if (fb) { SWSTA_MEMCPY(jj.bssid, tb, 6); }      /* patch 0455: the fallback record's AP, not the BSSID no scan record carried */
+ 	rc = s->swreq(s->swreq_cx, &jj, rl ? rsne : NULL, rl);
+ 	if (rc != 0) { s->sw_refused++; swr_gap(s, "join switch refused by the keep thread (busy or not armed, see the line above)"); return SWSTA_EIO; }
+ 	s->kept.joined = 0;
+@@ -524,6 +539,15 @@ static inline int swr_join(void *c, const struct swsta_join *j)
  {
  	struct swr *s = c;
  
@@ -369,7 +401,7 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  	if (s->swreq != NULL && j != NULL && s->kept.ssid_len != 0) {	/* patch 0434 */
  		const int same = j->ssid_len == s->kept.ssid_len && swr_eqn(j->ssid, s->kept.ssid, j->ssid_len);
  		if (!same || s->left || s->sw_active) return swr_join_switch(s, j, same);
-@@ -618,6 +631,38 @@ static inline int swr_kept_rssi(struct swr *s, int32_t rssi)
+@@ -618,6 +642,38 @@ static inline int swr_kept_rssi(struct swr *s, int32_t rssi)
  	return 1;
  }
  
