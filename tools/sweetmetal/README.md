@@ -10,6 +10,12 @@ answers the queries a registration needs, logs every selector Metal sends that i
 **refuses to create queues, buffers or pixels**. The reasoning, citations and the stages after M0 are in
 `docs/research/46-metal-ios16-cheetah.md`.
 
+**Observed on the phone 2026-12-06 (run `m0b-20261205T233100Z`):** Metal loaded the bundle, registered
+the class in every Metal-using process, called `-initWithAcceleratorPort:`, and `_MTLAddDevice` called
+`initLimits`/`initFeatureQueries`. The allow-listed `sweetprobe` got a device from
+`MTLCreateSystemDefaultDevice()` (`device 0x104807f20`); all other processes were refused and the UI kept
+running on GLES. No queue or buffer was created (by design).
+
 ## What is here
 
 | File | What |
@@ -57,8 +63,10 @@ Needs `~/pixelios-artifacts/localbuild` (theos iPhoneOS 16.5 SDK + ld64 + ldid),
    `/System/Library/LaunchDaemons/org.pixelios.*` without a kernel change.
 
 3. Read the result: `/private/var/dev/sweetmetal.log` over USB (the console drops lines under load).
+   For the full M0 check add `sweetprobe` to `/usr/local/etc/sweetmetal-clients` and use the existing
+   `com.pixos.sweetprobe` job: it calls `MTLCreateSystemDefaultDevice()` at boot.
 
-Expected, in order:
+Expected, in order (the first two lines are from the 2026-12-06 run):
 
 ```
 SWEET MTL: [pid backboardd] refusing: backboardd is not in /usr/local/etc/sweetmetal-clients ...
@@ -70,8 +78,8 @@ SWEET MTL: ... newCommandQueue refused (M0 has no queue implementation)
 ```
 
 If `registered` appears but no `initWithAcceleratorPort`, Metal said no to the bundle/class: the log then
-also shows nothing between, so check the bundle path (`sweetmetalplugin`) and whether
-`MetalPluginClassName` resolution needs the principalClass fallback (research 46 section 7.1).
+also shows nothing between, so check the bundle path (`sweetmetalplugin`). On 20H392 the class-property
+and the `../../../` bundle path both work (observed 2026-12-06, research 46 section 4a).
 
 ## Safety
 

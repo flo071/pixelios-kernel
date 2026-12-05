@@ -31,9 +31,13 @@ a-d3), and the iOS UI is GPU-composited through Mesa/panthor + `libsweetgl` **[r
    [src: hakios `docs/metal-plan.md`, QEMU 2026-10-27]. So the kernel advertisement is **opt-in**
    (`sweetmetal=1`), and the M0 plugin gives a device **only to an allow-listed process**
    (`sweetmetaltest` by default). `backboardd` keeps getting nil and keeps the working GLES path.
-4. **Stage M0 is in this branch.** Kernel patch 0456 sets the two registry properties only with
-   `sweetmetal=1`; `tools/sweetmetal/` builds a runtime-subclass `SweetMTLDevice` bundle and a smoke test
-   that proves discovery on the phone. It deliberately implements no queue and no resources.
+4. **Stage M0 is in this branch and observed on the phone (2026-12-06).** Kernel patch 0456 sets the two
+   registry properties only with `sweetmetal=1`; `tools/sweetmetal/` builds a runtime-subclass
+   `SweetMTLDevice` bundle. In run `m0b-20261205T233100Z` Metal loaded the bundle, registered the class
+   in every Metal-using process, and `_MTLAddDevice` called `initLimits`/`initFeatureQueries`. The
+   allow-listed `sweetprobe` got a device from `MTLCreateSystemDefaultDevice()`
+   (`device 0x104807f20`); all other processes got nil and the UI kept rendering on GLES. The stage
+   deliberately implements no queue and no resources (section 4a).
 5. **The long pole is not discovery, it is the Metal object graph and shader translation.** A complete
    `MTLDevice` needs queues, command buffers, encoders, resources, pipeline states and libraries (53
    classes, ~1200 methods in Apple's own [src: hakios]); and QuartzCore's Metal renderer wants
@@ -104,7 +108,7 @@ without both is not done. M0 is this branch.
 
 | Stage | What | Seen on the phone | Host check |
 |---|---|---|---|
-| **M0 discovery** (this branch) | patch 0456 (opt-in properties) + `SweetMetal.bundle` runtime class + `sweetmetaltest` | `SWEET MTL: registered SweetMTLDevice ...`; `SweetMTLDevice ... device up: registryID N`; test prints the device and refuses queue/buffer | `tools/sweetmetal/build.sh`, `tools/test_sweetmetal.py`, `tools/mkdevoverlay.py` accepts the overlay |
+| **M0 discovery** (this branch, **observed 2026-12-06**) | patch 0456 (opt-in properties) + `SweetMetal.bundle` runtime class + `sweetmetaltest` | `SWEET MTL: registered SweetMTLDevice ...`; `SweetMTLDevice ... device up: registryID N`; test prints the device and refuses queue/buffer | `tools/sweetmetal/build.sh`, `tools/test_sweetmetal.py`, `tools/mkdevoverlay.py` accepts the overlay |
 | M1 Vulkan in the plugin | build PanVK (panthor, v10) for iOS + `libsweetvk` over `sweet_drm_csf`; open a `VkInstance`/`VkDevice` inside `SweetMTLDevice` for allow-listed clients | `SWEET MTL: VkDevice Mali-G710, queue family N, memory ...` | Mesa cross build (userland side), loader-less static link |
 | M2 transfer-only Metal | `MTLBuffer`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLBlitCommandEncoder` fill/copy over `VkBuffer`; `MTLCreateSystemDefaultDevice` + a read-back | compute-free pattern is read back through the CPU mapping | unit test on the plugin's Metal-level logic where it is pure |
 | M3 compute | AIR -> SPIR-V in process (metal2vulkan or an own subset) + `MTLComputePipelineState` | `buf[i]=i*3+7` on the G710 shader cores, checked by the CPU | translator corpus over the cache's CA metallibs (doc 18 s.6(a)) |
@@ -115,6 +119,31 @@ without both is not done. M0 is this branch.
 M1 is deliberately before any Metal object: if PanVK cannot open a G710 device on our emulated panthor
 ABI, the whole route is wrong and no amount of `MTLDevice` code helps. M2 is deliberately transfer-only:
 it gives a working queue and memory model without a shader compiler, the same cut fuxi used.
+
+### 4a. M0 observed on hardware (2026-12-06)
+
+Run `m0b-20261205T233100Z` (USB log `logs/m0b-20261205T233100Z.log`, logs are not in git). Image: the standard
+cheetah command line, `--wdt 300`, `--kernel` = the `xnu-local-build` kernel of this branch (sha256
+`d0be52c3...`), and a dev overlay with **only** `/usr/local/lib/SweetMetal.bundle` and
+`/usr/local/etc/sweetmetal-clients` (no `launchd.plist`: the standard root's job list stays untouched).
+Extra boot args: `sweetmetal=1 sweetmetalplugin=../../../usr/local/lib/SweetMetal`. The standard root
+already boots with `rootrw=1 sweetdev=1`; `fastboot boot` only, no partition was flashed.
+
+Observed, in this order:
+
+* kernel: `SWEET METAL: IOAcceleratorES advertises MetalPluginName ../../../usr/local/lib/SweetMetal class SweetMTLDevice (sweetmetal=1, patch 0456)`
+* overlay: `4 written, 0 skipped, 0 refused/failed`
+* every Metal-using process registers the class: `registered SweetMTLDevice on _MTLDevice (instance size 528)`
+  (backboardd, SpringBoard, chronod, FitnessWidget, CollectionsPoster, MapKit.SnapshotService, sweetprobe)
+* Metal calls `-initWithAcceleratorPort:` in each of them; all names not in the allow-list are refused
+  (`refusing: <name> is not in /usr/local/etc/sweetmetal-clients (default client only: sweetmetaltest)`)
+* the allow-listed `sweetprobe` gets the device: `device up: registryID 4294967616`, then
+  `initLimits` and `initFeatureQueries`, and the probe's public call logs
+  `SWEETPROBE: MTLCreateSystemDefaultDevice fn 0x1bc6b7760 device 0x104807f20`
+* no queue/buffer was requested, the UI kept running (SWEET FPS after the device-up, Wi-Fi up, no panic)
+
+This answers open questions 1 and 2 for 20H392 and meets M0's acceptance. It does **not** prove a queue, a
+buffer or any GPU work; that starts at M1.
 
 ## 5. Safety and defaults
 
@@ -145,13 +174,13 @@ it gives a working queue and memory model without a shader compiler, the same cu
 
 ## 7. Open questions
 
-1. **Does `MetalPluginClassName` + `NSPrincipalClass` behave as fuxi describes on our 20H392 cache?**
-   M0's first phone log answers it (constructor line, then `initWithAcceleratorPort:`). If not, drop the
-   class property and rely on the principalClass fallback.
-2. **Does Metal on iOS 16 accept a bundle from `/usr/local` through a `../../../` plugin name?** The
-   string construction is `/System/Library/Extensions/<name>.bundle` and the filesystem resolves the
-   `..` components (NVMTL uses this on macOS). If iOS standardises the path differently, install the
-   bundle under `/System/Library/Extensions` instead (root image build, not the overlay).
+1. ~~**Does `MetalPluginClassName` + `NSPrincipalClass` behave as fuxi describes on our 20H392 cache?**~~
+   **Answered 2026-12-06 (m0b): yes.** The runtime class is found, Metal calls
+   `-initWithAcceleratorPort:` in every process, and `_MTLAddDevice` calls the two registration hooks.
+2. ~~**Does Metal on iOS 16 accept a bundle from `/usr/local` through a `../../../` plugin name?**~~
+   **Answered 2026-12-06 (m0b): yes.** `../../../usr/local/lib/SweetMetal` resolved and the bundle loaded
+   (`registered SweetMTLDevice ...`). The no-override default (`SweetMetal` under
+   `/System/Library/Extensions`) is still untested, but no longer needed for development.
 3. **What does CA's Metal renderer require beyond a device?** fuxi's next wall was
    `metallib_url != nil` in `ogl-metal.mm` and then a library from `AppleMetalGLRenderer.bundle`
    [src fuxi]. Our CA may pick a different first requirement; log it.
