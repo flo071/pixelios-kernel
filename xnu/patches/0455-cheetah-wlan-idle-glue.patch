@@ -282,7 +282,29 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 diff --git a/bsd/dev/sweet_wlan_a80211.c b/bsd/dev/sweet_wlan_a80211.c
 --- a/bsd/dev/sweet_wlan_a80211.c
 +++ b/bsd/dev/sweet_wlan_a80211.c
-@@ -310,6 +310,51 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
+@@ -47,6 +47,8 @@ static int sweet_a80211_rssi_mode(void)
+ 	return mode;
+ }
+ #define SWSTA_RSSI_MODE() sweet_a80211_rssi_mode()
++static int sw_a80211_bounds_rc(void);      /* patch 0455: Get 106 refused in an idle boot (defined below, after sw_radio) */
++#define SWSTA_RSSI_BOUNDS_RC() sw_a80211_bounds_rc()
+ #include "sweet_wlan_sta.h"
+ #include "sweet_wlan_a80211.h"
+ #include "sweet_wlan_radio.h"
+@@ -154,6 +156,12 @@ sweet_wlan_a80211_attach(ifnet_t ifp, struct swsta_radio *radio, const struct sw
+ }
+ 
+ static struct swr sw_radio;
++
++static int
++sw_a80211_bounds_rc(void)
++{
++	return sw_radio.idle ? (int)SWSTA_EOPNOTSUPP : 0;
++}
+ static struct swr sw_scan_tab;         /* patch 0292: the scratch table of the live scan; written ONLY by the keep thread (events, under the en0 lock) after sw_scan_req reset it, read by swr_scan_finish (the same thread, under the radio lock) */
+ 
+ /* The escan link of the radio (T-08fd): the chip scan ran once inside the boot run (G2 L23, patch 0174), which recorded every ESCAN_RESULT event of our sync id; this replays them to the sink.
+@@ -310,6 +318,51 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
  	return rc;
  }
  
@@ -456,3 +478,28 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  /* patch 0281 (W-D6): the AP link is gone (the keep thread's detector saw a link-loss event). Clears kept.joined (swr_status then reports not joined, so the LINK_CHANGED payload byte 0 is isLinkDown = 1), remembers it (kept_down: swr_join answers failure), and,
   * when `post` is non-zero, fires SWSTA_REV_LINK_DOWN so wifid gets LINK_CHANGED. The caller holds the radio mutex (sweet_wlan_a80211_kept_link). No firmware command, no bus access. 1 = cleared and posted/ready, 0 = nothing to clear (not kept-joined, or already down). */
  static inline int swr_kept_clear(struct swr *s, int post)
+diff --git a/bsd/dev/sweet_wlan_sta.h b/bsd/dev/sweet_wlan_sta.h
+--- a/bsd/dev/sweet_wlan_sta.h
++++ b/bsd/dev/sweet_wlan_sta.h
+@@ -277,6 +277,12 @@ static inline const char *swsta_cd_gap(uint32_t type, const struct swsta_view *v
+ #ifndef SWSTA_CAPS_MODE
+ #define SWSTA_CAPS_MODE() 0
+ #endif
++/* patch 0455 (run idle-7, 2026-12-05): the includer may answer Get 106 RSSI_BOUNDS with an error instead of the zeros below (0 = as before). wifid's
++ * auto-join refused a -53 dBm known AP as "Below minimum RSSI threshold" while 106 answered zeros [guess: the zero bounds became its threshold];
++ * itlwm has no RSSI_BOUNDS handler at all and answers kIOReturnError [src github.com/OpenIntelWireless/itlwm AirportItlwm/AirportSTAIOCTL.cpp] */
++#ifndef SWSTA_RSSI_BOUNDS_RC
++#define SWSTA_RSSI_BOUNDS_RC() 0
++#endif
+ /* WPA2-PSK capability bits, numbers from itlwm apple80211_var.h:545-566 (macOS public reverse engineering, not iOS-verified):
+  * TKIP 1, AES_CCM 3, PMGT 6, SHSLOT 9, SHPREAMBLE 10, TKIPMIC 12, WPA1 13, WPA2 14, WPA 15, WME 17. Mode 1: bit n at byte n/8 of the
+  * 13-byte buffer (RE-A L6 layout); mode 2: u32 version 1 at +0 and the bitmap from +4 (itlwm apple80211_ioctl.h:434-443 layout). */
+@@ -302,7 +308,7 @@ static inline int swsta_cd_get(void *cx, uint32_t type, const struct swsta_view
+ 		return 0;
+ 	case SWSTA_T_POWER:						/* 24 B {version 1, N radios 1, state} [RE-A L8] */
+ 		swsta_p32(b, 0, 1); swsta_p32(b, 4, 1); swsta_p32(b, 8, v->power_on ? 1u : 0u); return 0;
+-	case SWSTA_T_RSSI_BOUNDS: return 0;				/* 16 B, words +4/+8/+0xc published [RE-A L12]; values open */
++	case SWSTA_T_RSSI_BOUNDS: return SWSTA_RSSI_BOUNDS_RC();	/* 16 B, words +4/+8/+0xc published [RE-A L12]; values open (patch 0455: the includer may refuse it) */
+ 	case SWSTA_T_CHANNEL:						/* 16 B, library reads +8 and +0xc, word0 pre-set to 1 [RE-A L3] */
+ 		swsta_p32(b, 0, 1); swsta_p32(b, 8, v->st.channel); return 0;
+ 	case SWSTA_T_AUTH_TYPE:						/* 16 B (+4 always, +8/+0xc if non-zero) [RE-A L2]. Joined with WPA2-PSK: lower 1, upper 8, the values IO80211 stores itself at the join [W-D3-weak-security s.6, obs-RE]; else zeros (gap) */
