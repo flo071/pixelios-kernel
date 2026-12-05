@@ -154,18 +154,21 @@ test_judge(void)
 	static const uint8_t boot[6] = { 0x02, 0x99, 0x22, 0x33, 0x44, 0x55 };
 	struct swl25w w;
 	uint8_t b[96];
-	uint32_t n, i, r, found = 0u, old = 0u;
+	uint32_t n, i, r, found = 0u, old = 0u, dis = 0u;
 	const char *why;
 
 	for (r = 0; r < SWL25W_NIOVARS; r++) {
 		if (swl25w_iovars[r].chk == SWL25W_CHK_EVMASK) {
 			found++;
 			CHECK(strcmp(swl25w_iovars[r].name, "event_msgs_ext") == 0 && swl25w_iovars[r].cmd == SWL25W_WLC_SET_VAR && swl25w_iovars[r].len == 45u, "row 24 is SET event_msgs_ext 45 B");
+		} else if (swl25w_iovars[r].chk == SWL25W_CHK_IDLE) {
+			dis++;
+			CHECK(swl25w_iovars[r].name[0] == '\0' && swl25w_iovars[r].cmd == SWL25W_WLC_DISASSOC && SWL25W_WLC_DISASSOC == 52u && swl25w_iovars[r].len == 12u, "row 25 is WLC_DISASSOC (52), no name, 12 B");
 		} else {
 			old++;
 		}
 	}
-	CHECK(found == 1u && old == 23u && SWL25W_NIOVARS == 24u, "one new row (%u) next to the 23 of before (%u)", found, old);
+	CHECK(found == 1u && dis == 1u && old == 23u && SWL25W_NIOVARS == 25u, "two new rows (%u, %u) next to the 23 of before (%u)", found, dis, old);
 
 	wl_reset(&w);
 	n = mk_evmask(b, SWI_EVMASK_LEN);
