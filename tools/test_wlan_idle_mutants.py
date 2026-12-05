@@ -51,7 +51,7 @@ MUTANTS = [
     ("state", "loss-in-idle", I, "return klink == 0u && rj_state != SWI_RJ_IDLE;", "return klink == 0u && rj_state != 99u;"),
     ("state", "give-up-late", I, "attempts >= SWI_IDLE_TRIES", "attempts > SWI_IDLE_TRIES"),
     ("state", "give-up-from-up", I, "return from_idle != 0u && attempts", "return from_idle <= 1u && attempts"),
-    ("state", "tries-3", I, "#define SWI_IDLE_TRIES 2u", "#define SWI_IDLE_TRIES 3u"),
+    ("state", "tries-2", I, "#define SWI_IDLE_TRIES 1u", "#define SWI_IDLE_TRIES 2u"),
     ("route", "route-with-ssid", I, "return idle && have_req && kept_ssid_len == 0u &&", "return idle && have_req && kept_ssid_len < 64u &&"),
     ("route", "route-while-pending", I, "&& !kept_joined && !kept_down;", "&& !kept_joined && kept_down <= 1;"),
     ("route", "route-when-joined", I, "&& !kept_joined && !kept_down;", "&& kept_joined <= 1 && !kept_down;"),

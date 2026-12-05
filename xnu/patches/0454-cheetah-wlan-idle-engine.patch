@@ -165,7 +165,7 @@ diff --git a/bsd/dev/sweet_wlan_idle.h b/bsd/dev/sweet_wlan_idle.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan_idle.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,131 @@
 +/*
 + * sweet_wlan_idle.h - the keep mode "powered, not associated" (xnu patches 0454/0455, boot-arg sweetwlanidle=1; cheetah 2026-12-05, user request:
 + * no scan and no join at boot, iOS joins through the Settings/wifid path of patch 0434).
@@ -272,10 +272,11 @@ new file mode 100644
 +}
 +
 +/* A join that started from IDLE (Settings or wifid auto-join, the radio never associated or gave up before) is tried SWI_IDLE_TRIES times, then the machine
-+ * goes back to IDLE and iOS is told the join failed (ASSOC_DONE with SWI_ASSOC_FAIL). [decision] 2: one retry; one attempt is at most SWG_J_BUDGET_MS (10 s)
-+ * for SET_SSID + LINK plus 10 s for the 4-way, the backoff after attempt 1 is 2 s (swg_rj_backoff_ms), so a wrong passphrase is reported within ~42 s.
-+ * A join that started from UP (a switch of patch 0434) keeps the endless backoff of patch 0282. */
-+#define SWI_IDLE_TRIES 2u
++ * goes back to IDLE and iOS is told the join failed (ASSOC_DONE with SWI_ASSOC_FAIL). [decision] 1 (run idle-5, 2026-12-05: the second attempt after a wrong
++ * passphrase got no ioctl answer from the firmware and stopped the re-join): one attempt is at most SWG_J_BUDGET_MS (10 s) for SET_SSID + LINK plus 10 s for the
++ * 4-way, so a wrong passphrase is reported within ~20 s. In an idle boot every Settings join is bounded this way (swl25_rj.req_bound); an AP loss keeps the
++ * endless backoff of patch 0282. */
++#define SWI_IDLE_TRIES 1u
 +
 +static inline int
 +swi_give_up(uint32_t from_idle, uint32_t attempts)
@@ -341,17 +342,18 @@ diff --git a/bsd/dev/sweet_wlan_l25_glue.h b/bsd/dev/sweet_wlan_l25_glue.h
 diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
 --- a/bsd/dev/sweet_wlan_l25_hs.h
 +++ b/bsd/dev/sweet_wlan_l25_hs.h
-@@ -1476,6 +1476,9 @@ struct swl25_rj {
+@@ -1476,6 +1476,10 @@ struct swl25_rj {
  	uint32_t chan, ok;               /* the values for iOS after UP: swl25h.live_chan / live_ok */
  	int32_t rssi;
  	uint32_t eapol_rx, eapol_tx;
 +	uint8_t idle;                    /* patch 0454: armed by swl25_rj_arm_idle (sweetwlanidle=1): no boot join, the payload and PMK come only from a Settings request (sw_jreq_step) */
 +	uint8_t flow_new;                /* patch 0454: swl25_kflow opened the flow ring in this pass; the keep thread hands its books to en0 (en0l_flow_take) and clears it */
++	uint8_t req_bound;               /* patch 0454 (run idle-5): the attempts in progress come from a Settings request of an idle boot (sw_jreq_step); cleared at UP and at a give-up */
 +	uint8_t idle_fail_new;           /* patch 0454: a join from IDLE gave up (SWI_IDLE_TRIES attempts); the keep thread tells iOS (ASSOC_DONE failure) and clears it */
  };
  
  static inline void
-@@ -1541,6 +1544,24 @@ swl25_rj_arm(struct swl25_rj *rj, struct swl25h *h, const uint8_t pmk[32], const
+@@ -1541,6 +1545,24 @@ swl25_rj_arm(struct swl25_rj *rj, struct swl25h *h, const uint8_t pmk[32], const
  	return 0;
  }
  
@@ -376,15 +378,16 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  /* one attempt failed (or the 4-way timed out): back to DOWN, keys of the half-done 4-way wiped, the next attempt after the backoff for the attempt just made */
  static inline int
  swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
-@@ -1561,6 +1582,19 @@ swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
+@@ -1561,6 +1583,20 @@ swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
  	rj->n_fail++;
  	snprintf(gb, sizeof gb, "re-join attempt %u failed: %.30s", rj->n, why);
  	swl_gap("keep", gb, "medium");
-+	if (swi_give_up(x->rj_idle, rj->n)) {      /* patch 0454: a join from IDLE ends after SWI_IDLE_TRIES attempts: back to IDLE (scan allowed again), the request's PMK and payload wiped, iOS told by the keep thread */
++	if (swi_give_up(x->rj_idle || rj->req_bound, rj->n)) {      /* run idle-5: every Settings join of an idle boot is bounded, also one made from UP (a wrong password otherwise looped); an AP loss keeps the 0282 backoff */      /* patch 0454: a join from IDLE ends after SWI_IDLE_TRIES attempts: back to IDLE (scan allowed again), the request's PMK and payload wiped, iOS told by the keep thread */
 +		x->rj_state = SWG_RJ_IDLE;
 +		x->klink = 0u;
 +		x->rj_idle = 0u;
 +		x->kl_switch = 0u;
++		rj->req_bound = 0u;
 +		rj->down_seen = 0u;
 +		rj->n = 0u;
 +		swl25_wipe(rj->pmk, sizeof rj->pmk);
@@ -396,7 +399,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  	printf("WIFI GAP: keep rejoin attempt %u failed (%s), next attempt in %u ms\n", rj->n, why, wait);
  	return 0;
  }
-@@ -1674,6 +1708,98 @@ swl25_rj_attempt(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1674,6 +1710,98 @@ swl25_rj_attempt(struct swg_wx *x, struct swl25_rj *rj)
  	return 0;
  }
  
@@ -495,7 +498,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  /* SET_SSID 0 and LINK up were seen: the AP of the join (WLC_GET_BSSID) and the RSNE of the association request the firmware sent are read, the supplicant is set up with the kept PMK and the EAPOL divert is switched on. 0 = done, negative = stopped */
  static inline int
  swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
-@@ -1700,6 +1826,13 @@ swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1700,6 +1828,13 @@ swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
  		return swl25_rj_fail(x, rj, "BSSID not read");
  	}
  	memcpy(rj->bssid, rsp, 6);
@@ -509,15 +512,40 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  	ex = swl25_assoc_rsne_read(x, h);
  	x->krefresh = 0u;
  	if (ex != 0 || x->d4dstop) {
-@@ -1822,6 +1955,7 @@ swl25_rj_finish(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1822,6 +1957,8 @@ swl25_rj_finish(struct swg_wx *x, struct swl25_rj *rj)
  	rj->n_up++;
  	x->klink = 0u;
  	x->kl_new = 0u;
 +	x->rj_idle = 0u;        /* patch 0454: an associated link: a later loss re-joins with the endless backoff of patch 0282 */
++	rj->req_bound = 0u;
  	x->rj_state = SWG_RJ_UP;
  	x->rj_ssid = x->rj_link = 0u;
  	printf("SWEET WLAN: keep rejoin UP after %u attempts, %llu ms\n", rj->n, (unsigned long long)(rj->now - rj->t_down));
-@@ -2027,7 +2161,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
+@@ -1923,7 +2060,22 @@ swl25_rj_step(struct swg_wx *x, struct swl25_rj *rj, uint64_t now, int m4_busy,
+ 		x->rj_state = SWG_RJ_DOWN;
+ 		x->rj_ssid = x->rj_link = 0u;
+ 		swg_e_wipe_b();
+-		swl25_rj_wipe(rj, "soft stop in re-join");
++		{
++			struct swl25h *rh = rj->h;
++			const uint8_t ridle = rj->idle;
++
++			swl25_rj_wipe(rj, "soft stop in re-join");
++			if (ridle && rh != NULL) {      /* patch 0454 (run idle-5, 2026-12-05: no ioctl answer in attempt 2 left the radio "re-joining" and every scan refused): an idle boot goes back to IDLE */
++				(void)swl25_rj_arm_idle(rj, rh);
++				rj->idle_fail_new = 1u;
++				x->rj_off = 0u;
++				x->rj_state = SWG_RJ_IDLE;
++				x->klink = 0u;
++				x->rj_idle = 0u;
++				swl_gap("keep", "idle: soft stop in a join, back to IDLE (re-armed empty)", "high");
++				printf("WIFI GAP: keep idle: soft stop in the join (%s): back to IDLE, the machine re-armed empty, iOS is told\n", where);
++			}
++		}
+ 		snprintf(gb, sizeof gb, "re-join off: soft stop in %.30s", where);
+ 		swl_gap("keep", gb, "high");
+ 		printf("WIFI GAP: keep rejoin disabled: soft stop in %s\n", where);
+@@ -2027,7 +2179,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
  	if (__atomic_load_n(&sc->off, __ATOMIC_ACQUIRE)) {
  		return (int)SWL25_SC_ENXIO;
  	}
@@ -526,7 +554,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		return (int)SWL25_SC_ENETDOWN;
  	}
  	if (__atomic_load_n(&sc->state, __ATOMIC_ACQUIRE) != SWL25_SC_IDLE || __atomic_load_n(&sc->req, __ATOMIC_ACQUIRE) != 0u || sc->res_new) {
-@@ -2108,7 +2242,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2108,7 +2260,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  		}
  	}
  	if (sc->state == SWL25_SC_RUN) {
@@ -535,7 +563,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  			swl25_sc_end(x, sc, now, SWL25_SCR_LINKLOST, "the link went down during the scan; the escan is not aborted (no abort command is sent), the re-join waits for its end status or a short bound");
  		} else if (x->sc_termd) {       /* review 0292 F5: the firmware ended our scan with a status other than SUCCESS */
  			snprintf(why, sizeof why, "the firmware ended the scan with status %u (abort 4, new scan 9, new assoc 10, ...), not SUCCESS", x->sc_term);
-@@ -2127,7 +2261,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2127,7 +2279,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "the scan is off for this boot");
  		return 0;
  	}
@@ -544,7 +572,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "requested while the link is not UP (the re-join owns the engine)");
  		return 0;
  	}
-@@ -2384,4 +2518,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
+@@ -2384,4 +2536,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
  	return swl25_probe_unreached(swl25_run_inner(x, lv));       /* review 0363 finding 4: on every exit path of the run */
  }
  

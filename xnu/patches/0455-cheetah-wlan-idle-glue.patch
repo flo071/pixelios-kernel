@@ -96,11 +96,12 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  	} else {
  		bad = 1;        /* e.g. a 64-digit hex key: not built */
  	}
-@@ -2539,13 +2564,21 @@ sw_jreq_step(struct swg_wx *x)
+@@ -2539,13 +2564,22 @@ sw_jreq_step(struct swg_wx *x)
  		}
  		sw_rj.down_seen = 0u;
  		sw_rj.n = 0u;
 +		x->rj_idle = x->rj_state == SWG_RJ_IDLE ? 1u : x->rj_state == SWG_RJ_DOWN ? x->rj_idle : 0u;     /* patch 0455: a join from IDLE (or a new request between its attempts) gives up after SWI_IDLE_TRIES attempts (swl25_rj_fail); always 0 outside an idle boot */
++		sw_rj.req_bound = x->idle ? 1u : 0u;      /* patch 0455 (run idle-5): every Settings join of an idle boot gives up after SWI_IDLE_TRIES attempts (swl25_rj_fail) */
  		x->klink = 1u;
  		x->rj_state = SWG_RJ_DOWN;
  		x->rj_ssid = x->rj_link = 0u;
@@ -120,7 +121,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  		sw_jreq.taken++;
  		printf("SWEET WLAN: keep switch: join request %u taken (key kind %d, rsne %u B, group %s): re-join machine started\n", sw_jreq.taken, sw_jreq.kind, sw_jreq.rlen, tkip ? "TKIP" : "CCMP");
  		printf("SWEET WLAN: keep switch: join target bssid %02x:%02x:%02x:%02x:%02x:%02x (patch 0442; ff = wildcard)\n", sw_jreq.bssid[0], sw_jreq.bssid[1], sw_jreq.bssid[2], sw_jreq.bssid[3], sw_jreq.bssid[4], sw_jreq.bssid[5]);
-@@ -3012,7 +3045,7 @@ sw_keep_precheck(void)
+@@ -3012,7 +3046,7 @@ sw_keep_precheck(void)
  {
  	unsigned k;
  
@@ -129,7 +130,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  		return -1;
  	}
  	for (k = 0; k < 6u; k++) {
-@@ -3122,6 +3155,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3122,6 +3156,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  	uint32_t kr2_0;                                 /* patch 0350: ring-2 items consumed before this pass */
  	struct swi_ro irq_ro;
  	uint32_t swoff = 0, swtest = 0, swtest_done = 0;       /* patch 0434 */
@@ -137,7 +138,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  	uint64_t t_sw0 = 0;
  	int irq_ro_have = 0, irq_on_pass = 0;
  
-@@ -3189,7 +3223,8 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3189,7 +3224,8 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  	 * that answers "joined" with the captured join; its own install line is printed by the glue. A failure is a GAP, never silent. Then the registry interface object gets its BSD Name (patch 0200). */
  	{
  		char nm[IFNAMSIZ];
@@ -147,7 +148,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  
  		swc_wipe(&sw_keep_join, (uint32_t)sizeof sw_keep_join);
  		if (ra != 0) {
-@@ -3259,7 +3294,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3259,7 +3295,7 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  		items += got;
  		busy = got != 0u || e->tx_blocked != 0u;
  		rr = 1;
@@ -156,7 +157,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  			t_rssi = mach_absolute_time();
  			if (swl25_rssi_drain(x) == 0) {         /* patch 0281: ring 2 carries events now; drain it (decode, consume, re-post) so the idle check of the refresh is not failed for ever. A stop in the drain is the data path's stop, not the refresh's: the loop below ends on it */
  				rr = swl25_live_rssi(x, &swl25_H, &rssi_now);
-@@ -3288,6 +3323,15 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3288,6 +3324,15 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  			rjx = swl25_rj_step(x, &sw_rj, ns_now / 1000000ull, SWL25_RJ_BUSY_ARG(&sw_rj, en0_tx_busy(e, e->eapol_slot)), (int)e->eapol_last_ok);
  			(void)rjx;      /* a negative value is a stopped bus: x->stopped ends the loop below. A SOFT stop inside the re-join is cleared by swl25_rj_step itself (re-join off, secrets wiped, one GAP; review 0282 F1): the keep loop goes on */
  		}
@@ -172,7 +173,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  		if (swl25_rj_take_up(&sw_rj, ubssid, &uchan, &urssi, &uok)) {
  			rjup = 1u;
  		}
-@@ -3327,10 +3371,20 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3327,10 +3372,20 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  			swl25_ka_arm(&sw_ka);   /* ALL-ON T-32: a new association: send the keep-alive again (the next pass) */
  			rc = sweet_wlan_a80211_kept_up(ubssid, uchan, urssi, uok);
  			if (rc != 0) swl_gap("keep", "link UP not delivered to Apple80211 (see the GAP line above)", "high");
@@ -194,7 +195,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  		if (swl25_sc_take(&sw_sc, &sk, &sms, &sev, &spart)) {   /* patch 0292: the live scan ended; iOS is told outside the en0 lock (the radio swaps the list in and posts SCAN_DONE) */
  			rc = sweet_wlan_a80211_scan_done(sk, sms, sev);
  			if (rc != 0) swl_gap("keep", "live scan result not delivered to Apple80211 (see the GAP line above)", "high");
-@@ -3388,6 +3442,10 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -3388,6 +3443,10 @@ sw_keep_thread(void *arg __unused, wait_result_t wr __unused)
  		}
  		thread_block(THREAD_CONTINUE_NULL);
  	}
@@ -205,7 +206,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  	printf("SWEET WLAN: en0 poll thread ends after %u polls: stopped=%d code=%d d4dstop=%u bus_dead=%u rx=%u tx=%u nquiet=%u gaps=%u: no further poll\n", polls, x->stopped, x->code, (unsigned)x->d4dstop,
  	       (unsigned)b->dead, e->rx_frames, e->tx_frames, x->nquiet, swl_gap_tot + swl_gap_over);
  	absolutetime_to_nanoseconds(mach_absolute_time(), &ns_now);
-@@ -3501,15 +3559,26 @@ sw_g2_hook(struct swl_wx *x, uint32_t sh)
+@@ -3501,15 +3560,26 @@ sw_g2_hook(struct swl_wx *x, uint32_t sh)
  				printf("SWEET WLAN: sweetwlankeep=1 ignored: it needs sweetwlan=26 (d4b %d)\n", h->d4b);
  			}
  		}
@@ -234,7 +235,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  			sw_keep_capture();      /* W-UI: before the disarm wipes the cfg */
  			sw_rj_capture(h);       /* patch 0282: the PMK and the join payload for the re-join, before the disarm and the init scrub wipe them */
  		}
-@@ -3640,6 +3709,35 @@ sweet_wlan_creds(struct sw_hw *h, uint32_t level)
+@@ -3640,6 +3710,35 @@ sweet_wlan_creds(struct sw_hw *h, uint32_t level)
  	printf("SWEET WLAN: L24 join commands ready: %u commands, wildcard BSSID%s\n", (unsigned)h->njc, have_mac ? ", station MAC knob (sweetwlanmac)" : "");
  }
  
@@ -270,7 +271,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
  /* review T-48a0 r1 F3/F9: whatever sweet_wlan_creds left (join payloads with the SSID, ip, gw, a PMK) is zeroed when sweet_wlan_init is left, on EVERY return path (cleanup attribute: a guard variable at the top of the function; an L25 child that needs the PMK later moves this) */
  static void
  sweet_wlan_creds_scrub(int *guard)
-@@ -3677,6 +3775,7 @@ sweet_wlan_init(void)
+@@ -3677,6 +3776,7 @@ sweet_wlan_init(void)
  	swl25_probe_set(sweet_probe_on() ? 1u : 0u);    /* patch 0363 (lowclk B3): boot-arg sweetprobe=1 arms the read-only GET round (P2 only) (WLC_GET_PM, country, chanspecs) of swl25_probe_wifi; 0 / absent = no call, no line */
  	if (level >= 24) {      /* T-48a0 / review r1 F3: the credentials are taken FIRST, so swc_load wipes the RAM region on every path below (a refusal, a stage-1 failure, a rev downgrade); they reach the L24 list through hw.jc */
  		sweet_wlan_creds(&hw, level);

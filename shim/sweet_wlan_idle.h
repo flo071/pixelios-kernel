@@ -104,10 +104,11 @@ swi_loss_counts(uint32_t klink, uint32_t rj_state)
 }
 
 /* A join that started from IDLE (Settings or wifid auto-join, the radio never associated or gave up before) is tried SWI_IDLE_TRIES times, then the machine
- * goes back to IDLE and iOS is told the join failed (ASSOC_DONE with SWI_ASSOC_FAIL). [decision] 2: one retry; one attempt is at most SWG_J_BUDGET_MS (10 s)
- * for SET_SSID + LINK plus 10 s for the 4-way, the backoff after attempt 1 is 2 s (swg_rj_backoff_ms), so a wrong passphrase is reported within ~42 s.
- * A join that started from UP (a switch of patch 0434) keeps the endless backoff of patch 0282. */
-#define SWI_IDLE_TRIES 2u
+ * goes back to IDLE and iOS is told the join failed (ASSOC_DONE with SWI_ASSOC_FAIL). [decision] 1 (run idle-5, 2026-12-05: the second attempt after a wrong
+ * passphrase got no ioctl answer from the firmware and stopped the re-join): one attempt is at most SWG_J_BUDGET_MS (10 s) for SET_SSID + LINK plus 10 s for the
+ * 4-way, so a wrong passphrase is reported within ~20 s. In an idle boot every Settings join is bounded this way (swl25_rj.req_bound); an AP loss keeps the
+ * endless backoff of patch 0282. */
+#define SWI_IDLE_TRIES 1u
 
 static inline int
 swi_give_up(uint32_t from_idle, uint32_t attempts)

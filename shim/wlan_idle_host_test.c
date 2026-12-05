@@ -57,7 +57,7 @@ test_pure(void)
 	CHECK(swi_loss_counts(0u, SWI_RJ_UP) && !swi_loss_counts(0u, SWI_RJ_IDLE) && !swi_loss_counts(1u, 1u), "a loss counts only from UP");
 	CHECK(!swi_give_up(0u, 1u) && !swi_give_up(0u, 100u), "a join from UP never gives up");
 	CHECK(!swi_give_up(1u, 0u) && !swi_give_up(1u, SWI_IDLE_TRIES - 1u) && swi_give_up(1u, SWI_IDLE_TRIES) && swi_give_up(1u, SWI_IDLE_TRIES + 1u), "a join from IDLE gives up after SWI_IDLE_TRIES");
-	CHECK(SWI_IDLE_TRIES == 2u, "two attempts (the decision in the header)");
+	CHECK(SWI_IDLE_TRIES == 1u, "one attempt (the decision in the header, run idle-5)");
 	CHECK(swi_join_route(1, 1, 0u, 0, 0), "idle, never joined: routed");
 	CHECK(!swi_join_route(0, 1, 0u, 0, 0) && !swi_join_route(1, 0, 0u, 0, 0) && !swi_join_route(1, 1, 3u, 0, 0) && !swi_join_route(1, 1, 0u, 1, 0) && !swi_join_route(1, 1, 0u, 0, 1),
 	      "not routed: not idle, no keep thread, an SSID kept, joined, or a join pending");
