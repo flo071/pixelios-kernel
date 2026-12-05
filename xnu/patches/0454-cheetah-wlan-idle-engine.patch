@@ -22,7 +22,16 @@ New firmware command use: event_msgs_ext SET in L25 (the same payload L24 sends)
 diff --git a/bsd/dev/sweet_wlan_en0_bus.h b/bsd/dev/sweet_wlan_en0_bus.h
 --- a/bsd/dev/sweet_wlan_en0_bus.h
 +++ b/bsd/dev/sweet_wlan_en0_bus.h
-@@ -303,6 +303,25 @@ static inline int en0l_precheck(struct swg_wx *x, const struct swl25h *h)
+@@ -94,6 +94,8 @@ static inline void en0l_h2d_sync(struct en0_live *b)
+ 		en0l_dead(b, "WIFI GAP: EN-L H2D read index of ring 1 unreadable, all ones or outside the ring, value", v);
+ 		return;
+ 	}
++	if (x->idle && !e->env.flow_open)      /* patch 0454 (run idle-3, 2026-12-05: depth 0 made index 0 "outside the ring", bus dead after one poll): an idle boot has no flow ring until the first join */
++		return;
+ 	if (swg_hrd(x, x->in.idx[SWG_IDX(SWD_IDX_H2D_R)] + 4ull * swdp_h2d_slot(swdp_ringid(e->env.flowid)), &v) ||
+ 	    (v == EN0L_ONES) || swdp_h2d_rd_set(&e->flow.ring, v))
+ 		en0l_dead(b, "WIFI GAP: EN-L H2D read index of the flow ring unreadable, all ones or outside the ring, value", v);
+@@ -303,6 +305,25 @@ static inline int en0l_precheck(struct swg_wx *x, const struct swl25h *h)
  	return 0;
  }
  
@@ -48,7 +57,7 @@ diff --git a/bsd/dev/sweet_wlan_en0_bus.h b/bsd/dev/sweet_wlan_en0_bus.h
  /* take over the books of L25 (copies: L25 never runs again), install the full-ring shadows, release the tx slots whose status L25 consumed */
  static inline void en0l_take(struct en0 *e, struct en0_live *b, struct swg_wx *x, struct swl25h *h)
  {
-@@ -333,7 +352,7 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
+@@ -333,7 +354,7 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
  {
  	char lb[160];
  
@@ -57,7 +66,7 @@ diff --git a/bsd/dev/sweet_wlan_en0_bus.h b/bsd/dev/sweet_wlan_en0_bus.h
  		return -1;
  	memset(b, 0, sizeof *b);
  	memset(e, 0, sizeof *e);
-@@ -358,7 +377,11 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
+@@ -358,7 +379,11 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
  	EN0_LOCK();
  	en0l_h2d_sync(b);                       /* the dongle's read indexes as of now, before the first post */
  	EN0_UNLOCK();
@@ -70,7 +79,7 @@ diff --git a/bsd/dev/sweet_wlan_en0_bus.h b/bsd/dev/sweet_wlan_en0_bus.h
  	EN0_LOCK();
  	en0_rx_fill(e);
  	EN0_UNLOCK();
-@@ -368,6 +391,15 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
+@@ -368,6 +393,15 @@ static inline int en0_live_up(struct en0 *e, struct en0_live *b, struct swg_wx *
  	return 0;
  }
  
