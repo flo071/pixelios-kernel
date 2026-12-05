@@ -1,7 +1,7 @@
 #!/bin/bash
 # cheetah (Pixel 7 Pro) STANDARD boot image in one command (user 2026-11-28: today's working state becomes the default).
 #
-#   tools/cheetah-standard-image --out DIR [--wdt SECONDS] [--extra "TOKENS"] [--no-wifi] [--overlay OVERLAY.bin] [--kernel KERNEL]
+#   tools/cheetah-standard-image --out DIR [--wdt SECONDS] [--extra "TOKENS"] [--no-wifi | --wifi-idle] [--overlay OVERLAY.bin] [--kernel KERNEL]
 #
 # Command line: device/google/cheetah/standard/boot-args.txt (one token per line, '#' comments).
 #   --wdt N      unattended cycle image: WDT_ARMED=1 and sweetwdt_stop=N (tools/cheetah-cycle needs both); without it the image is for the
@@ -9,6 +9,8 @@
 #   --extra      more tokens appended last (a knob for one run; a token that is already in the file wins, XNU takes the first).
 #   --sweetenv-add "A=1,B=2"   extra assignments for backboardd's sweetenv entry (e.g. SWEETGL_STALL=1 for the stutter witness).
 #   --no-wifi    no credentials and no Wi-Fi firmware in the payload, the sweetwlan* tokens are dropped.
+#   --wifi-idle  TEST VARIANT (xnu 0454/0455, not the standard): the Wi-Fi firmware but NO credentials (no .env needed), and the tokens of
+#                device/google/cheetah/standard/wifi-idle-args.txt (sweetwlanidle=1) appended: no boot scan/join, iOS joins from Settings.
 #   --overlay    a dev overlay as ramdisk (not needed with the standard root: an overlay carrying launchd.plist REPLACES the root's job list).
 #   --kernel     use this kernel instead of building the local hcd kernel.
 #   --panel-log  the shim writes its log on the panel (default: it draws nothing, the bootloader splash stays until iOS draws).
@@ -28,13 +30,15 @@ GPUFW=${GPUFW:-$A/cheetah-fw/gpu/mali_csffw-legacy-r56p0.bin}
 WLANFW=${WLANFW:-$A/cheetah-fw/wlanfw-cheetah-s.bin}
 ARGS_FILE=$REPO/device/google/cheetah/standard/boot-args.txt
 DVFS="MIF:3172000,G3DL2:470000,G3D:400000,CPUCL1:1836000,CPUCL2:2048000"   # the DVFS201_REQ every run of 2026-11-27/28 used
-out="" wdt="" extra="" wifi=1 overlay="" kernel="" envadd="" panel_log=0
+out="" wdt="" extra="" wifi=1 overlay="" kernel="" envadd="" panel_log=0 idle=0
+IDLE_ARGS=$REPO/device/google/cheetah/standard/wifi-idle-args.txt
 fail() { echo "RESULT: FAIL cheetah-standard-image: $*"; exit 1; }
 while [ $# -gt 0 ]; do case "$1" in
 	--out) out=${2:-}; shift ;;
 	--wdt) wdt=${2:-}; shift ;;
 	--extra) extra=${2:-}; shift ;;
 	--no-wifi) wifi=0 ;;
+	--wifi-idle) idle=1 ;;
 	--overlay) overlay=${2:-}; shift ;;
 	--kernel) kernel=${2:-}; shift ;;
 	--sweetenv-add) envadd=${2:-}; shift ;;
@@ -45,6 +49,8 @@ esac; shift; done
 [ -n "$out" ] || fail "--out DIR is required"
 [ -z "$wdt" ] || [[ $wdt =~ ^[0-9]+$ && $wdt -ge 120 ]] || fail "--wdt wants seconds >= 120"
 for f in "$ARGS_FILE" "$GPUFW"; do [ -f "$f" ] || fail "missing $f"; done
+[ "$idle" = 0 ] || [ "$wifi" = 1 ] || fail "--wifi-idle and --no-wifi exclude each other"
+[ "$idle" = 0 ] || [ -f "$IDLE_ARGS" ] || fail "missing $IDLE_ARGS"
 [ -z "$overlay" ] || [ -f "$overlay" ] || fail "missing overlay $overlay"
 
 # command line
@@ -52,6 +58,7 @@ cmd=$(grep -v '^[[:space:]]*#' "$ARGS_FILE" | tr -s ' \n' '\n' | grep -v '^$')
 [ "$wifi" = 1 ] || cmd=$(printf '%s\n' "$cmd" | grep -v '^sweetwlan')
 [ -z "$envadd" ] || { [[ $envadd =~ ^[A-Za-z0-9_]+=[^\ \;]*(,[A-Za-z0-9_]+=[^\ \;]*)*$ ]] || fail "--sweetenv-add wants VAR=value[,VAR=value]"; cmd=$(printf '%s\n' "$cmd" | sed "s#^\(sweetenv=backboardd:[^;]*\)#\1,$envadd#"); }
 [ -z "$wdt" ] || cmd=$(printf '%s\nsweetwdt_stop=%s\n' "$cmd" "$wdt")
+[ "$idle" = 0 ] || cmd=$(printf '%s\n%s\n' "$cmd" "$(grep -v '^[[:space:]]*#' "$IDLE_ARGS" | tr -s ' \n' '\n' | grep -v '^$')")
 [ -z "$extra" ] || cmd=$(printf '%s\n%s\n' "$cmd" "$(printf '%s' "$extra" | tr -s ' ' '\n')")
 cmdline=$(printf '%s\n' "$cmd" | grep -v '^$' | paste -sd' ')
 [ ${#cmdline} -le 2047 ] || fail "command line ${#cmdline} chars > 2047 (BOOT_LINE_LENGTH)"
@@ -83,7 +90,10 @@ trap 'rm -rf "$d"; blob_rm' EXIT
 python3 -I tools/mkadt.py --board cheetah "$d/cheetah.adt" >/dev/null 2>&1 || fail "mkadt --board cheetah"
 mkp=(python3 tools/mkpayload.py "$kernel" "$d/cheetah.adt" "$d/xnu.payload" --board cheetah --gpufw "$GPUFW" --cmdline "$cmdline")
 [ -z "$overlay" ] || mkp+=(--ramdisk "$overlay")
-if [ "$wifi" = 1 ]; then
+if [ "$wifi" = 1 ] && [ "$idle" = 1 ]; then
+	[ -f "$WLANFW" ] || fail "missing $WLANFW"
+	mkp+=(--wlanfw "$WLANFW")       # --wifi-idle: firmware only, no credential blob (sweetwlanidle=1 is refused by the kernel when WLANCRED is present)
+elif [ "$wifi" = 1 ]; then
 	[ -f "$WLANFW" ] || fail "missing $WLANFW"
 	[ -f "$REPO/.env" ] || fail "no .env with the Wi-Fi credentials (or pass --no-wifi)"
 	python3 -I - "$REPO/.env" "$d/env2" <<'PY' || fail "Wi-Fi credentials incomplete in .env"
@@ -121,5 +131,5 @@ pixargs=(build cheetah --avb --usb-gadget --boot-xnu "$d/xnu.payload" --out "$ou
 env "${envs[@]}" tools/pix "${pixargs[@]}" > "$d/pix.log" 2>&1 || { grep -i 'error\|fail' "$d/pix.log" | head -5; fail "tools/pix build"; }
 [ -f "$out/shim-boot-avb.img" ] || fail "no $out/shim-boot-avb.img"
 printf '%s\n' "$cmdline" > "$out/standard-cmdline.txt"
-echo "cheetah-standard-image: wifi=$wifi wdt=${wdt:-off} overlay=${overlay:-none} kernel_sha=$(sha256sum "$kernel" | cut -c1-12) cmdline_chars=${#cmdline}"
+echo "cheetah-standard-image: wifi=$wifi wifi_idle=$idle wdt=${wdt:-off} overlay=${overlay:-none} kernel_sha=$(sha256sum "$kernel" | cut -c1-12) cmdline_chars=${#cmdline}"
 echo "RESULT: PASS cheetah-standard-image $out/shim-boot-avb.img"

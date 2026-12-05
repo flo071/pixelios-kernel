@@ -1,0 +1,7 @@
+# cheetah Wi-Fi TEST VARIANT, NOT part of the standard command line (boot-args.txt stays as it is).
+# xnu patches 0454/0455 (2026-12-05, local wip, unreviewed): sweetwlanidle=1 = no boot scan, no boot join; the radio is handed to the keep
+# thread powered and not associated, and iOS joins from Settings (or wifid's auto-join of a known network) through the patch 0434 path.
+# Honoured only with sweetwlan=26 and sweetwlankeep=1 (both in boot-args.txt) and WITHOUT a WLANCRED blob: tools/cheetah-standard-image
+# --wifi-idle packs the Wi-Fi firmware but no credentials and appends the tokens below. With a blob the kernel prints a WIFI GAP line and
+# runs today's boot join.
+sweetwlanidle=1

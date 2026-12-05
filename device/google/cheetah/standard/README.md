@@ -24,6 +24,9 @@ state. Everything here is local wip (AGENTS.md rule 8); the BT firmware, the Wi-
   `--wdt N` builds an unattended cycle image for `tools/cheetah-cycle`.
   The command line is `device/google/cheetah/standard/boot-args.txt`. With the standard root no dev overlay is needed, and none should be used at boot: an
   overlay that carries `launchd.plist` replaces the root's whole job list (overlay47 hid bluetoothd on 2026-11-28).
+- Wi-Fi test variant, NOT the standard (xnu 0454/0455, local wip, unreviewed, not run on hardware yet): `--wifi-idle` packs the Wi-Fi firmware
+  without credentials and appends `device/google/cheetah/standard/wifi-idle-args.txt` (`sweetwlanidle=1`): no boot scan and no boot join, the radio
+  is kept powered and not associated, iOS joins from Settings. Without `--wifi-idle` nothing changes.
 - For scripted diagnostics, `--extra "sweetnull=backboardd,SpringBoard,..."` adds to the defaults. sweetnull REPLACES its default list,
   so always name backboardd and SpringBoard again.
 - **The image carries your Wi-Fi passphrase.** Unless built with `--no-wifi`, the boot image embeds the credentials from the
