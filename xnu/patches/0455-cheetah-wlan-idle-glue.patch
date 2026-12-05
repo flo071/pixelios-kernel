@@ -282,7 +282,7 @@ diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
 diff --git a/bsd/dev/sweet_wlan_a80211.c b/bsd/dev/sweet_wlan_a80211.c
 --- a/bsd/dev/sweet_wlan_a80211.c
 +++ b/bsd/dev/sweet_wlan_a80211.c
-@@ -310,6 +310,50 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
+@@ -310,6 +310,51 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
  	return rc;
  }
  
@@ -305,6 +305,7 @@ diff --git a/bsd/dev/sweet_wlan_a80211.c b/bsd/dev/sweet_wlan_a80211.c
 +	swr_ascan_set(&sw_radio, sw_scan_req, NULL);
 +	swr_switch_set(&sw_radio, sw_join_req, NULL);
 +	swr_idle_set(&sw_radio);        /* before the handler: swsta_init reads the power flag (on) */
++	sw_scan_tab.idle = 1;           /* run idle-6: the live scan's records are built in this table (swr_chflags reads the flag: 80/160 MHz width bits) */
 +	memset(&sw_kept_tgt, 0, sizeof sw_kept_tgt);
 +	rc = sweet_wlan_a80211_attach(ifp, &sw_radio.radio, NULL);
 +	if (rc == 0) {
@@ -354,7 +355,21 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  };
  
  static inline void swr_gap(struct swr *s, const char *text)
-@@ -485,11 +489,21 @@ static inline int swr_join_switch(struct swr *s, const struct swsta_join *j, int
+@@ -191,7 +195,12 @@ static inline uint32_t swr_chflags(struct swr *s, uint32_t cs)
+ 	else swr_gap1(s, SWR_SG_BAND, "channel band is not 2.4/5 GHz, channel flags 0");
+ 	if (bw == 0x1000u) f |= 0x2u;
+ 	else if (bw == 0x1800u) f |= 0x4u;
+-	else if (band == 0x0000u || band == 0xC000u) {
++	else if (s->idle && band == 0xC000u && (bw == 0x2000u || bw == 0x2800u)) {
++		/* patch 0455 (run idle-6, 2026-12-05: wifid's auto-join refused the known 5 GHz 80 MHz AP at -53 dBm, "Below minimum RSSI threshold", its record said 5g44/0): APPLE80211_C_FLAG_80MHZ 0x400 /
++		 * _160MHZ 0x800 [src github.com/OpenIntelWireless/itlwm include/Airport/apple80211_var.h enum apple80211_channel_flag; the file marks the 80 MHz name "made up"]; BW_160 0x2800 [src
++		 * refs/wlan-stage5/bcmwifi_channels.h.new, the mask above]. Idle boots only: the kept-mode lists stay as they were */
++		f |= bw == 0x2000u ? 0x400u : 0x800u;
++	} else if (band == 0x0000u || band == 0xC000u) {
+ 		if (bw == 0x2000u) swr_gap1(s, SWR_SG_CHW, "80 MHz channel flag bit open, band bit only");
+ 		else swr_gap1(s, SWR_SG_CHW2, "channel width flag bit open (not 20/40 MHz), band bit only");
+ 	}
+@@ -485,11 +494,21 @@ static inline int swr_join_switch(struct swr *s, const struct swsta_join *j, int
  {
  	uint8_t rsne[64], tb[6];
  	uint32_t rl = 0, i, n;
@@ -378,7 +393,7 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  		if (!same) { s->sw_refused++; swr_gap(s, "join switch refused: no RSN IE for this SSID in the scan list (scan first)"); return SWSTA_EOPNOTSUPP; }
  		rl = 0;
  	} else {
-@@ -502,6 +516,7 @@ static inline int swr_join_switch(struct swr *s, const struct swsta_join *j, int
+@@ -502,6 +521,7 @@ static inline int swr_join_switch(struct swr *s, const struct swsta_join *j, int
  	if (j->key_kind == SWSTA_KEY_NONE && !same) { s->sw_refused++; swr_gap(s, "join switch refused: no key for another network (open networks not built)"); return SWSTA_EOPNOTSUPP; }
  	jj = *j;
  	if (rl && !jj.has_bssid) { jj.has_bssid = 1; SWSTA_MEMCPY(jj.bssid, tb, 6); }   /* patch 0442: join the AP whose RSN IE the 4-way will compare */
@@ -386,7 +401,7 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  	rc = s->swreq(s->swreq_cx, &jj, rl ? rsne : NULL, rl);
  	if (rc != 0) { s->sw_refused++; swr_gap(s, "join switch refused by the keep thread (busy or not armed, see the line above)"); return SWSTA_EIO; }
  	s->kept.joined = 0;
-@@ -524,6 +539,15 @@ static inline int swr_join(void *c, const struct swsta_join *j)
+@@ -524,6 +544,15 @@ static inline int swr_join(void *c, const struct swsta_join *j)
  {
  	struct swr *s = c;
  
@@ -402,7 +417,7 @@ diff --git a/bsd/dev/sweet_wlan_radio.h b/bsd/dev/sweet_wlan_radio.h
  	if (s->swreq != NULL && j != NULL && s->kept.ssid_len != 0) {	/* patch 0434 */
  		const int same = j->ssid_len == s->kept.ssid_len && swr_eqn(j->ssid, s->kept.ssid, j->ssid_len);
  		if (!same || s->left || s->sw_active) return swr_join_switch(s, j, same);
-@@ -618,6 +642,38 @@ static inline int swr_kept_rssi(struct swr *s, int32_t rssi)
+@@ -618,6 +647,38 @@ static inline int swr_kept_rssi(struct swr *s, int32_t rssi)
  	return 1;
  }
  
