@@ -145,6 +145,51 @@ Observed, in this order:
 This answers open questions 1 and 2 for 20H392 and meets M0's acceptance. It does **not** prove a queue, a
 buffer or any GPU work; that starts at M1.
 
+### 4b. M1 host state: PanVK builds for iOS (2026-12-06)
+
+M1 is the gate that decides the route: open a PanVK `VkDevice` on the emulated panthor ABI. The host
+half is done and committed; the device run is the remaining step.
+
+* Mesa 26.3.1 with `-Dvulkan-drivers=panfrost` configures and builds for `arm64-apple-ios16.0` from the
+  already-patched userland tree (0001 darwin-drm, 0002 G710 model row, 0003 Mach-O shader cache) after
+  four small port patches in `tools/sweetmetal/mesa/`:
+  * **0004** adds libdrm device enumeration to the darwin shim (`drmGetDevices2`, `drmGetDevice2`,
+    `drmFreeDevice(s)`, `drmDevicesEqual`, `DRM_NODE_*`, `DRM_BUS_*`), which `vk_instance.c` and
+    `panvk_wsi.c` use. The definitions are in `tools/sweetmetal/vk/panvk_drm_devices.c`: one fake
+    device whose render node is `/dev/null`, because `sweet_drm_csf` keys everything on its own client
+    and PanVK only passes the fd around as a token [obs: `open("/dev/null", O_RDWR)` and `stat` work].
+  * **0005** keeps `vk_image::drm_format_mod` on Apple (the Vulkan runtime compiles it only on
+    Linux/BSD, PanVK reads it unconditionally).
+  * **0006** guards `sys/sysmacros.h` (Linux-only header; Darwin has `major()`/`minor()` in
+    `sys/types.h`).
+  * **0007** links the ICD with `-undefined dynamic_lookup`: the drm shim lives in the embedding app and
+    the WSI entrypoints that are not compiled here resolve to 0.
+  * **0008** accepts the 16-byte Mach-O `LC_UUID` as the build id (`panvk_CreateInstance` required a
+    20-byte GNU SHA1 note; Darwin's `util/build_id.c` returns the UUID, so every instance creation
+    failed with `VK_ERROR_INITIALIZATION_FAILED`). Found by the first device run, see below.
+* The driver builds as `libvulkan_panfrost.dylib` (20.9 MB, arm64, `ldid -S`) and exports
+  `vk_icdGetInstanceProcAddr`; `tools/sweetmetal/vk/sweetvktest` opens it directly (no Vulkan loader),
+  enumerates the physical device, prints its properties and creates a `VkDevice` with one queue.
+* Host results [obs]: `meson setup` OK, `ninja src/panfrost/vulkan/libvulkan_panfrost.dylib` PASS (all
+  archs v6-v14, ~90 s at `-j4`), test binary links and is signed. The dylib keeps `drm*` and
+  `darwin_drm_bo_map/unmap` undefined on purpose; the executable supplies them at load.
+* **First device run 2026-12-06 (`m1-20261205T234759Z`) [repo-obs]:** the overlay applied (4 files,
+  including the cached launchd plist), the job ran, and the test logged
+  `ICD dlopen(/usr/local/lib/libvulkan_panfrost.dylib) ok`, `start ... opening the CSF user client`, then
+  `vkCreateInstance(1.2) -> -3 VK_ERROR_INITIALIZATION_FAILED`. That is patch 0008's build-id guard, not
+  a GPU/panthor failure: the dylib loads and its `drm*` symbols resolve from the test. The fixed dylib,
+  the test overlay and the boot image are staged in `~/pixelios-artifacts/sweetvk-2026-12-06/`; the
+  second run needs the phone back in fastboot.
+* What the second run must show: `vkCreateInstance -> VK_SUCCESS`, one physical device named
+  `Mali-G710`, then `vkCreateDevice -> VK_SUCCESS`. `VK_ERROR_INCOMPATIBLE_DRIVER` means PanVK refused
+  the model or `sweet_drm_csf` did not answer the DEV_QUERY; no physical device means the fake DRM
+  device or the user client failed.
+
+The M1 run needs a launchd job, and this root's launchd only reads the monolithic cached plist, so the
+overlay carries a patched copy of the **flashed root's** `System/Library/xpc/launchd.plist`
+(`tools/sweetmetal/vk/make-overlay.py`); `sweetdev=restore` with the same archive reverts it. The
+standard image README's warning about stale plists applies: never build that copy from an older root.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

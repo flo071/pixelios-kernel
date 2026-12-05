@@ -16,6 +16,9 @@ the class in every Metal-using process, called `-initWithAcceleratorPort:`, and 
 `MTLCreateSystemDefaultDevice()` (`device 0x104807f20`); all other processes were refused and the UI kept
 running on GLES. No queue or buffer was created (by design).
 
+Stage **M1** (does PanVK open a `VkDevice` on the G710?) lives in `vk/`, with its own README, build
+scripts and the four Mesa port patches in `mesa/`.
+
 ## What is here
 
 | File | What |
@@ -37,8 +40,8 @@ tools/sweetmetal/build.sh
 # RESULT: PASS built .../out/SweetMetal.bundle (...) and .../out/sweetmetaltest (...)
 ```
 
-Needs `~/pixelios-artifacts/localbuild` (theos iPhoneOS 16.5 SDK + ld64 + ldid), as the Mesa builds do;
-`PIXELIOS_ARTIFACTS` overrides the root and `CC` the compiler.
+Needs the local artifacts root the Mesa builds use (`PIXELIOS_ARTIFACTS`) with the theos iPhoneOS 16.5
+SDK, ld64 and ldid; `CC` overrides the compiler.
 
 ## Try it on the phone (maintainer, phone free)
 
@@ -47,7 +50,7 @@ Needs `~/pixelios-artifacts/localbuild` (theos iPhoneOS 16.5 SDK + ld64 + ldid),
 
    ```sh
    tools/sweetmetal/make-overlay.py --out /tmp/sweetmetal-overlay \
-       --launchd-plist ROOT/System/Library/xpc/launchd.plist
+       --launchd-plist PATH-TO-THE-CACHED-LAUNCHD-PLIST
    tools/mkdevoverlay.py --compress /tmp/sweetmetal-overlay /tmp/sweetmetal.overlay
    ```
 
@@ -79,7 +82,7 @@ SWEET MTL: ... newCommandQueue refused (M0 has no queue implementation)
 
 If `registered` appears but no `initWithAcceleratorPort`, Metal said no to the bundle/class: the log then
 also shows nothing between, so check the bundle path (`sweetmetalplugin`). On 20H392 the class-property
-and the `../../../` bundle path both work (observed 2026-12-06, research 46 section 4a).
+and the plugin name with three parent components both work (observed 2026-12-06, research 46 section 4a).
 
 ## Safety
 

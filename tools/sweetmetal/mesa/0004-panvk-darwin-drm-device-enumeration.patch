@@ -1,0 +1,75 @@
+PanVK on iOS (stage M1, docs/research/46): fake libdrm device enumeration for the Vulkan runtime.
+
+The darwin-drm shim (pixelios-userland tools/mesa-csf 0001) declared only the libdrm symbols the Gallium
+panfrost build used. With -Dvulkan-drivers=panfrost, Mesa's Vulkan runtime (src/vulkan/runtime/vk_instance.c
+enumerates physical devices with drmGetDevices2) and the WSI helper (panvk_wsi.c: drmGetDevice2, DRM_BUS_*)
+need the device types and calls too. Declarations only: the embedding library supplies the definitions
+(tools/sweetmetal/vk/panvk_drm_devices.c) and returns one fake DRM device whose render node is /dev/null,
+because sweet_drm_csf emulates every panthor ioctl independently of the fd and PanVK uses the fd only as a
+token. Shapes copied from Mesa's own no-libdrm fallback (src/util/libdrm.h), same MIT tree.
+
+diff --git a/src/panfrost/darwin_drm/xf86drm.h b/src/panfrost/darwin_drm/xf86drm.h
+--- a/src/panfrost/darwin_drm/xf86drm.h
++++ b/src/panfrost/darwin_drm/xf86drm.h
+@@ -32,6 +32,61 @@ extern "C" {
+ #define DRM_CLOEXEC O_CLOEXEC
+ #define DRM_RDWR    O_RDWR
+ 
++/* libdrm device enumeration, used by the Vulkan runtime and panvk_wsi.c when HAVE_LIBDRM is on.
++ * The definitions come from the embedding library; see tools/sweetmetal/vk/panvk_drm_devices.c. */
++#define DRM_NODE_PRIMARY 0
++#define DRM_NODE_CONTROL 1
++#define DRM_NODE_RENDER  2
++#define DRM_NODE_MAX     3
++
++#define DRM_BUS_PCI       0
++#define DRM_BUS_USB       1
++#define DRM_BUS_PLATFORM  2
++#define DRM_BUS_HOST1X    3
++
++typedef struct _drmPciBusInfo {
++   uint16_t domain;
++   uint8_t bus, dev, func;
++} drmPciBusInfo, *drmPciBusInfoPtr;
++
++typedef struct _drmPciDeviceInfo {
++   uint16_t vendor_id, device_id;
++   uint16_t subvendor_id, subdevice_id;
++   uint8_t revision_id;
++} drmPciDeviceInfo, *drmPciDeviceInfoPtr;
++
++typedef struct _drmPlatformBusInfo {
++   char fullname[512];
++} drmPlatformBusInfo, *drmPlatformBusInfoPtr;
++
++typedef struct _drmPlatformDeviceInfo {
++   char **compatible;     /* NULL terminated list */
++} drmPlatformDeviceInfo, *drmPlatformDeviceInfoPtr;
++
++typedef struct _drmHost1xBusInfo {
++   char fullname[512];
++} drmHost1xBusInfo, *drmHost1xBusInfoPtr;
++
++typedef struct _drmDevice {
++   char **nodes;          /* DRM_NODE_MAX sized array */
++   int available_nodes;   /* DRM_NODE_* bitmask */
++   int bustype;
++   union {
++      drmPciBusInfoPtr pci;
++      drmPlatformBusInfoPtr platform;
++      drmHost1xBusInfoPtr host1x;
++   } businfo;
++   union {
++      drmPciDeviceInfoPtr pci;
++   } deviceinfo;
++} drmDevice, *drmDevicePtr;
++
++int drmGetDevices2(uint32_t flags, drmDevicePtr devices[], int max_devices);
++void drmFreeDevices(drmDevicePtr devices[], int count);
++int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *device);
++void drmFreeDevice(drmDevicePtr *device);
++int drmDevicesEqual(drmDevicePtr a, drmDevicePtr b);
++
+ typedef struct _drmVersion {
+    int version_major;
+    int version_minor;

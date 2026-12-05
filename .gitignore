@@ -29,3 +29,4 @@ tools/public-push-guard.identities
 
 # stage-M0 Metal bundle build output (tools/sweetmetal/build.sh)
 tools/sweetmetal/out/
+tools/sweetmetal/vk/out/

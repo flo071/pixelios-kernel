@@ -1,0 +1,24 @@
+PanVK on iOS (stage M1, docs/research/46): accept the 16-byte Mach-O UUID as the build id.
+
+panvk_CreateInstance requires build_id_length() >= 20 (a GNU SHA1 note). On Apple, util/build_id.c
+returns the image LC_UUID, which is 16 bytes, so the check rejects every Darwin instance with
+VK_ERROR_INITIALIZATION_FAILED (observed on cheetah: run m1-20261205T234759Z). copy_build_id_to_sha1()
+hashes the note data regardless of its length, so only the guard needs the Apple branch.
+
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -223,7 +223,13 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+    }
+ 
+    unsigned build_id_len = build_id_length(note);
++#if DETECT_OS_APPLE
++   /* Darwin's build id is the 16-byte LC_UUID (util/build_id.c), not a 20-byte GNU SHA1 note;
++    * copy_build_id_to_sha1() hashes whatever length it gets. */
++   if (build_id_len == 0) {
++#else
+    if (build_id_len < BUILD_ID_EXPECTED_HASH_LENGTH) {
++#endif
+       return panvk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,
+                           "build-id too short.  It needs to be a SHA");
+    }

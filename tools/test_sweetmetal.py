@@ -100,6 +100,36 @@ class T(unittest.TestCase):
                        "528", "PanVK", "backboardd"):
             self.assertIn(needle, doc)
 
+    def test_m1_panvk_port_is_complete(self):
+        mesa = os.path.join(HERE, "mesa")
+        patches = {
+            "0004": ("drmGetDevices2", "DRM_NODE_RENDER", "drmDevicesEqual"),
+            "0005": ("drm_format_mod", "DETECT_OS_APPLE"),
+            "0006": ("sysmacros", "#ifndef __APPLE__"),
+            "0007": ("dynamic_lookup", "panvk_link_args"),
+            "0008": ("build_id_len", "LC_UUID"),
+        }
+        for num, needles in patches.items():
+            names = [n for n in os.listdir(mesa) if n.startswith(num + "-")]
+            self.assertEqual(len(names), 1, num)
+            text = read(os.path.join(mesa, names[0]))
+            for needle in needles:
+                self.assertIn(needle, text, "%s: %s" % (num, needle))
+        vk = os.path.join(HERE, "vk")
+        for need in ("panvk_drm_devices.c", "sweetvktest.c", "build-vk.sh", "setup-mesa.sh",
+                     "make-overlay.py", "README.md"):
+            self.assertTrue(os.path.isfile(os.path.join(vk, need)), need)
+        build = read(os.path.join(vk, "build-vk.sh"))
+        self.assertIn("libvulkan_panfrost.dylib", build)
+        self.assertIn("ldid\" -S", build)
+        test = read(os.path.join(vk, "sweetvktest.c"))
+        self.assertIn("vk_icdGetInstanceProcAddr", test)
+        self.assertIn("vkCreateDevice", test)
+        self.assertIn("RESULT: PASS PanVK", test)
+        overlay = read(os.path.join(vk, "make-overlay.py"))
+        self.assertIn("org.pixelios.sweetvktest", overlay)
+        self.assertIn("launchd-plist", overlay)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
