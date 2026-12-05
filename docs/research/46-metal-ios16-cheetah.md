@@ -1,0 +1,177 @@
+# 46 - Metal on iOS 16 for cheetah (Mali-G710): the discovery contract, what is already there, and a staged path to the first pixels
+
+Desk research and stage-M0 code, 2026-12-05/06. No phone was touched for this note: the maintainer's
+Claude Code agent has the device, and every hardware claim below is either marked **[repo-obs]** (a run
+recorded in this repo) or taken from a cited external source. Tags follow AGENTS.md rule 5: **[src]** read
+from the cited source, **[obs]** I ran it on the host, **[guess]** not verified.
+
+Scope: the **userland Metal layer** and the one kernel hook it needs, on cheetah (Pixel 7 Pro, gs201,
+Mali-G710). The GPU core itself is already up: CSF firmware, VMs, groups, submit/wait and the IOKit user
+client `SweetMaliCSF` are hardware-observed (`device/google/cheetah/docs/GPU-G710-2026-11-21.md`, stages
+a-d3), and the iOS UI is GPU-composited through Mesa/panthor + `libsweetgl` **[repo-obs, README
+2026-11-29]**. Metal is the item the README lists as not done.
+
+## 0. Summary
+
+1. **Metal is a driver-bundle protocol, not a kernel GPU driver.** On iOS 16.7, `Metal.framework`'s
+   `_MTLRegisterDevices` matches the IORegistry class `IOAcceleratorES`, reads `MetalPluginName` and
+   `MetalPluginClassName` from the matching service, `dlopen`s
+   `/System/Library/Extensions/<MetalPluginName>.bundle`, makes the class and calls
+   `-initWithAcceleratorPort:` on it. `_MTLAddDevice` then requires the class to conform to `MTLDevice`
+   **and** the private `MTLDeviceSPI`, and calls `-initLimits` and `-initFeatureQueries`. [src: ios-fuxi
+   metal lane, 20H392 cache; NVMTL for the same `MetalPluginName` key on macOS]
+2. **cheetah can take the route the Pixel 6a could not.** Mesa's real Vulkan target for panthor is
+   Valhall v10+ CSF, which is exactly the G710; doc 18 section 6 closed "Metal over Vulkan" for the G78
+   only because PanVK does not build for v9 [src: doc 18 s.6(b), `src/panfrost/vulkan/meson.build`].
+   cheetah already has the panthor DRM ABI emulated in userland (`sweet_drm_csf.c` over
+   `SweetMaliCSF`), so a **Metal plugin -> PanVK -> sweet_drm_csf -> SweetMaliCSF** stack needs no new
+   kernel GPU machinery [repo-obs: userland `wip/cheetah-gpu`, GPU doc stages d2-d3].
+3. **A Metal device that exists but cannot draw breaks the window server.** On a hosted XNU a partial
+   device registered, then `backboardd` failed `[Metal] Failed to create MTLCommandQueue` and exited
+   [src: hakios `docs/metal-plan.md`, QEMU 2026-10-27]. So the kernel advertisement is **opt-in**
+   (`sweetmetal=1`), and the M0 plugin gives a device **only to an allow-listed process**
+   (`sweetmetaltest` by default). `backboardd` keeps getting nil and keeps the working GLES path.
+4. **Stage M0 is in this branch.** Kernel patch 0456 sets the two registry properties only with
+   `sweetmetal=1`; `tools/sweetmetal/` builds a runtime-subclass `SweetMTLDevice` bundle and a smoke test
+   that proves discovery on the phone. It deliberately implements no queue and no resources.
+5. **The long pole is not discovery, it is the Metal object graph and shader translation.** A complete
+   `MTLDevice` needs queues, command buffers, encoders, resources, pipeline states and libraries (53
+   classes, ~1200 methods in Apple's own [src: hakios]); and QuartzCore's Metal renderer wants
+   precompiled Metal libraries, i.e. AIR -> SPIR-V. The stages in section 4 order that so each one has a
+   hardware-visible result.
+
+## 1. Why cheetah and not bluejay
+
+| Item | bluejay (gs101, Mali-G78) | cheetah (gs201, Mali-G710) | Source |
+|---|---|---|---|
+| GPU interface | JM (no firmware) | **CSF** (MCU + vendor firmware) | doc 17 s.1.1; GPU doc s.1.1 |
+| Mesa Vulkan (PanVK) | **not built for v9** | v10+ is the real PanVK target | doc 18 s.6(b) |
+| Driver seam in Mesa | panfrost (JM) | **panthor** (CSF), already emulated by `sweet_drm_csf.c` | GPU doc s.4.2 |
+| Working UI path | GLES via Mesa, partly | GLES via Mesa at ~43-49 fps, standard image | README 2026-11-29 |
+| Kernel GPU core in this tree | patches 0102-0105 | patches **0425/0426**, hardware-observed d0-d3 | GPU doc s.0a |
+
+The consequence is the one doc 18 already stated: on bluejay a Metal-over-Vulkan plugin would first
+need a v9 PanVK port; on cheetah the Vulkan driver is the supported one. This note therefore does not
+revisit the GLES decision: `libsweetgl` stays the production renderer, Metal is an additional path.
+
+## 2. The iOS 16 Metal discovery contract
+
+All addresses are unslid and specific to the 20H392 (iOS 16.7) shared cache; they are **not constants to
+ship**, only the map used to read the code. Our userland is 20H392, so the map applies to this port.
+
+| Step | What happens | Evidence |
+|---|---|---|
+| 1 | `_MTLRegisterDevices` (0x181b144c8) calls `IOServiceMatching("IOAcceleratorES")` and iterates; for each service `_getMetalPluginClassForService` (0x181a3c7c8) runs | [src fuxi metal lane] |
+| 2 | It reads the string properties `MetalPluginName` and `MetalPluginClassName` from the service | [src fuxi; NVMTL `kexts/NVRM/accel/Info.plist:37` for the same keys on macOS] |
+| 3 | It loads `/System/Library/Extensions/<MetalPluginName>.bundle`, resolves the class by `MetalPluginClassName` (or the bundle's `NSPrincipalClass`), and checks it is a subclass of `_MTLDevice` | [src fuxi] |
+| 4 | It allocates the class and calls `-initWithAcceleratorPort:` | [src fuxi, 0x181b14578..0x181b14580] |
+| 5 | `_MTLAddDevice` (0x181a1b3b0) checks conformance to `MTLDevice` and `MTLDeviceSPI`, then calls `-initLimits` and `-initFeatureQueries` | [src fuxi] |
+| 6 | `MTLCreateSystemDefaultDevice` returns the sole registered device | [src fuxi] |
+
+Two details matter for the code:
+
+* **The class may be created at runtime.** `NSBundle -classNamed:` requires the class to belong to that
+  bundle; a class made with `objc_allocateClassPair` has no image owner. fuxi relies on the
+  `NSPrincipalClass` fallback (`__NSBundleGetPrincipalClassFromInfoDict` resolves it with
+  `NSClassFromString`), and passes `_MTLDevice` size guard 528 (not 536: 536 is iOS 17) [src fuxi].
+* **The private base must not run uninitialised.** fuxi overrides every inherited method with
+  `_objc_msgForward`, copies `NSObject` + its forwarding helper onto the runtime class, and answers
+  unknown selectors with zeroes of the type encoding taken from the method/protocol [src
+  `FuxiObject -forwardInvocation:`]. Stage M0 does the same, in a much smaller form.
+
+fuxi's M4 reports the whole chain **PASS on device** for iOS 16.7 on a different GPU (Adreno), including
+the `IOAcceleratorES` metaclass lookup and bundle registration [src fuxi `docs-lanes/metal.md`]. The
+discovery half is therefore not speculative; what is unproven on our tree is the bundle path and the
+iOS 16 sandbox/AMFI behaviour for a non-Apple plugin.
+
+## 3. What this tree already provides
+
+* **Kernel:** 0084 publishes an empty `IOAcceleratorES : IOService` under `AppleCLCD` (that is why
+  QuartzCore's accelerator lookup succeeds quickly today). It has no Metal properties, so Metal passes
+  over it and CA falls to GLES. Patch 0456 adds the properties, gated.
+* **GPU core:** 0425 (CSF firmware, VM, groups, submit, wait) and 0426 (`SweetMaliCSF` user client:
+  BOs, binds at user VAs, groups, submit, importSurface, cache sync). d2 ran 201 jobs through the user
+  client from an iOS process; d3 got Mesa compute **compiled and queued** but not completed (open
+  problems 1/2 in the GPU doc are about FLUSH_CACHE2 parking and a userland hang, not discovery).
+* **Userland:** Mesa 26.3.1 panfrost/panthor static libs + `sweet_drm_csf.c` + `libsweetgl.dylib`
+  (userland `wip/cheetah-gpu`, `tools/mesa-csf/`). The same `pan_kmod` panthor backend is what PanVK
+  uses, so a Vulkan build is a build-system change, not a new kernel ABI.
+
+## 4. Stages
+
+Each stage has one result that can be read on the phone and one that can be read on the host; a stage
+without both is not done. M0 is this branch.
+
+| Stage | What | Seen on the phone | Host check |
+|---|---|---|---|
+| **M0 discovery** (this branch) | patch 0456 (opt-in properties) + `SweetMetal.bundle` runtime class + `sweetmetaltest` | `SWEET MTL: registered SweetMTLDevice ...`; `SweetMTLDevice ... device up: registryID N`; test prints the device and refuses queue/buffer | `tools/sweetmetal/build.sh`, `tools/test_sweetmetal.py`, `tools/mkdevoverlay.py` accepts the overlay |
+| M1 Vulkan in the plugin | build PanVK (panthor, v10) for iOS + `libsweetvk` over `sweet_drm_csf`; open a `VkInstance`/`VkDevice` inside `SweetMTLDevice` for allow-listed clients | `SWEET MTL: VkDevice Mali-G710, queue family N, memory ...` | Mesa cross build (userland side), loader-less static link |
+| M2 transfer-only Metal | `MTLBuffer`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLBlitCommandEncoder` fill/copy over `VkBuffer`; `MTLCreateSystemDefaultDevice` + a read-back | compute-free pattern is read back through the CPU mapping | unit test on the plugin's Metal-level logic where it is pure |
+| M3 compute | AIR -> SPIR-V in process (metal2vulkan or an own subset) + `MTLComputePipelineState` | `buf[i]=i*3+7` on the G710 shader cores, checked by the CPU | translator corpus over the cache's CA metallibs (doc 18 s.6(a)) |
+| M4 render + IOSurface | render pipeline, textures, `newTextureWithDescriptor:iosurface:plane:`, present through `AppleCLCD` | one triangle into an IOSurface that the panel shows | surface import/stride tests |
+| M5 CA on Metal | allow `backboardd`, CA's `metal_new_context`; keep GLES as the fallback | `SWEET MTL: CA metal context`, frame rate vs `libsweetgl` | regression run on the standard image |
+| M6 cleanup | remove the diagnostic allow-list and the stage logs; independent review; standard image | ship/no-ship decision | gate + review |
+
+M1 is deliberately before any Metal object: if PanVK cannot open a G710 device on our emulated panthor
+ABI, the whole route is wrong and no amount of `MTLDevice` code helps. M2 is deliberately transfer-only:
+it gives a working queue and memory model without a shader compiler, the same cut fuxi used.
+
+## 5. Safety and defaults
+
+* `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
+* With `sweetmetal=1`, only processes in `/usr/local/etc/sweetmetal-clients` get a device
+  (`sweetmetaltest` by default). Everyone else, including `backboardd` and SpringBoard, gets nil from
+  `-initWithAcceleratorPort:` and Metal continues as if the service had no plugin.
+* The bundle lives under `/usr/local/` for the dev-overlay path (the kernel allowlist already accepts
+  it, patch 0117) and the kernel names it with `sweetmetalplugin=../../../usr/local/lib/SweetMetal`.
+  The no-override default `SweetMetal` is the eventual `/System/Library/Extensions/SweetMetal.bundle`.
+* No hardware register access, no GPU job, no new user client in M0. The risky writers remain 0425/0426
+  and keep their review state.
+
+## 6. The M0 code in this branch
+
+* `xnu/patches/0456-cheetah-metal-plugin.patch`: two `setProperty` calls on the 0084 node, three boot
+  args (`sweetmetal`, `sweetmetalplugin`, `sweetmetalclass`), one log row. Off by default.
+* `tools/sweetmetal/SweetMetal.m`: the bundle. Runtime subclass of `_MTLDevice` (size guard 528),
+  protocol conformance, registration hooks, conservative device queries, forwarded unknown selectors,
+  process allow-list, logging to console/stderr/`/private/var/dev/sweetmetal.log`.
+* `tools/sweetmetal/sweetmetaltest.m`: public-API smoke test.
+* `tools/sweetmetal/build.sh`: iOS arm64 build + `ldid -S` (the SWEET AMFI patch panics on unsigned jobs).
+* `tools/sweetmetal/make-overlay.py`: stages the overlay tree and adds the one-shot
+  `org.pixelios.sweetmetaltest` job to a copy of the cached launchd plist.
+* `tools/sweetmetal/README.md`: the run recipe and how to read the result.
+* `tools/test_sweetmetal.py`: host checks of the patch text, the property/class names, the allow-list
+  default and the boot-arg rows.
+
+## 7. Open questions
+
+1. **Does `MetalPluginClassName` + `NSPrincipalClass` behave as fuxi describes on our 20H392 cache?**
+   M0's first phone log answers it (constructor line, then `initWithAcceleratorPort:`). If not, drop the
+   class property and rely on the principalClass fallback.
+2. **Does Metal on iOS 16 accept a bundle from `/usr/local` through a `../../../` plugin name?** The
+   string construction is `/System/Library/Extensions/<name>.bundle` and the filesystem resolves the
+   `..` components (NVMTL uses this on macOS). If iOS standardises the path differently, install the
+   bundle under `/System/Library/Extensions` instead (root image build, not the overlay).
+3. **What does CA's Metal renderer require beyond a device?** fuxi's next wall was
+   `metallib_url != nil` in `ogl-metal.mm` and then a library from `AppleMetalGLRenderer.bundle`
+   [src fuxi]. Our CA may pick a different first requirement; log it.
+4. **AIR -> SPIR-V licensing.** metal2vulkan is LGPL-3.0-or-later; linking it dynamically is allowed,
+   copying it into the MIT tree is not (doc 18 s.6(c)). Decide before M3: dynamic dependency on a
+   separately distributed translator, or an own subset for the specific CA shaders.
+5. **IOSurface into PanVK.** `sweet_drm_csf` imports IOSurfaces for panfrost by KMS handle; PanVK's
+   image import wants a DRM prime fd. The libdrm shim needs a matching prime emulation; not examined.
+6. **Sandbox and library validation for `backboardd`.** The bundle is ad-hoc signed and loaded into a
+   platform process. The port already marks signed root binaries as platform (0035) and injects
+   `libsweetgl` into backboardd, but Metal's dlopen is a different path; test at M5, not before.
+
+## 8. Sources
+
+| Short | What | Pin / date |
+|---|---|---|
+| `fuxi` | ios-fuxi, Metal lane M4/M9 notes and frontend | `github.com/bangprovn/ios-fuxi`, `docs-lanes/metal.md`, read 2026-12-05 (addresses are 20H392) |
+| `nvmtl` | NullMoth NVIDIA macOS driver; the `MetalPluginName`/`MetalPluginClassName` bundle mechanism and the "Metal plugin is the driver" model | `github.com/nullmoth/nvidia-macos-driver`, summarised at `ai.satyajit.si/articles/nvidia-macos-driver` (2026-10-09), read 2026-12-05 |
+| `hakios` | hakios-xnu-kernel, `docs/metal-plan.md`: what happens when a partial device reaches `backboardd`/CA | `github.com/oosexgang/hakios-xnu-kernel`, read 2026-12-05 |
+| `unixnu` | UniXNU NativeMetal, the runtime-class/forwarding technique and CA requirements (BSD-2-Clause-Patent) | `github.com/UniXNU/UniXNU`, `drivers/AdrenoMetal/`, read via fuxi's citations |
+| `doc18` | GPU userland study: CA renderer order, NVMTL structure, PanVK v9 gap, licensing | `docs/research/18-gpu-userland.md` |
+| `gpudoc` | cheetah G710 CSF bring-up, stages a-d3, PanVK/panthor facts | `device/google/cheetah/docs/GPU-G710-2026-11-21.md` |
+| `mesa` | PanVK archs `[6,7,10,11,12,13,14]`, panthor uAPI | doc 18 s.6(b), Mesa 26.3.1 `src/panfrost/vulkan/meson.build` |

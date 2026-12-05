@@ -26,3 +26,6 @@ tools/public-push-guard.urls
 # T-dd93: private offload host values (tools/offload-host.conf.example is the committed template)
 tools/offload-host.conf
 tools/public-push-guard.identities
+
+# stage-M0 Metal bundle build output (tools/sweetmetal/build.sh)
+tools/sweetmetal/out/

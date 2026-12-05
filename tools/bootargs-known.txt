@@ -542,6 +542,9 @@ sweetmaliovl	patch:0240
 sweetmalipend	patch:0227
 sweetmalipoll	patch:0207
 sweetmem	patch:0212
+sweetmetal	patch:0456
+sweetmetalclass	patch:0456
+sweetmetalplugin	patch:0456
 sweetmmio	patch:0170
 sweetnav	patch:0243
 sweetnavstart	patch:0243

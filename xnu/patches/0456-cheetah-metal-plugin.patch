@@ -1,0 +1,43 @@
+Cheetah (2026-12-05): the Metal discovery hook on the gs201 port, stage M0 (docs/research/46). With boot-arg sweetmetal=1 the empty
+IOAcceleratorES node (patch 0084) also carries MetalPluginName and MetalPluginClassName, the two registry properties Apple's Metal.framework reads in _MTLRegisterDevices before it loads a driver bundle from /System/Library/Extensions and calls
+initWithAcceleratorPort: (iOS 16.7 contract, cross-checked on the 20H392 cache by the fuxi metal lane). Off by default: a device
+that cannot draw yet makes backboardd abort, and the working screen is the GLES path (libsweetgl/Mesa, patches 0425/0426).
+sweetmetalplugin and sweetmetalclass let a dev-overlay bundle under /usr/local be tried without a root rebuild.
+Registry properties only: no hardware access, no user client, no timing change. Independent review: not yet.
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -865,12 +865,33 @@
+ 	/* Publish the empty accelerator node unless sweetaccel=0 was given. */
+ 	int wantEmptyAccel = 1;
+ 	PE_parse_boot_argn("sweetaccel", &wantEmptyAccel, sizeof(wantEmptyAccel));
+ 	if (wantEmptyAccel != 0) {
+ 		IOService *emptyAccel = new IOAcceleratorES;
+ 		if (emptyAccel != NULL) {
+ 			if (emptyAccel->init() && emptyAccel->attach(this)) {
++				/*
++				 * patch 0456: the Metal discovery hook (docs/research/46). Metal's _MTLRegisterDevices
++				 * matches IOAcceleratorES and reads these two properties to find and load a driver
++				 * bundle under /System/Library/Extensions (fuxi metal lane, iOS 16.7). Opt-in with
++				 * sweetmetal=1: a device that cannot draw makes backboardd abort, and today's working
++				 * screen is the GLES path through libsweetgl. sweetmetalplugin overrides the bundle
++				 * name (a ../../../ path reaches a dev-overlay bundle under /usr/local), and
++				 * sweetmetalclass overrides the class inside it.
++				 */
++				int wantMetal = 0;
++				PE_parse_boot_argn("sweetmetal", &wantMetal, sizeof(wantMetal));
++				if (wantMetal != 0) {
++					char plugin[64] = "SweetMetal";
++					char klass[64] = "SweetMTLDevice";
++					PE_parse_boot_argn("sweetmetalplugin", plugin, sizeof(plugin));
++					PE_parse_boot_argn("sweetmetalclass", klass, sizeof(klass));
++					emptyAccel->setProperty("MetalPluginName", plugin);
++					emptyAccel->setProperty("MetalPluginClassName", klass);
++					IOLog("SWEET METAL: IOAcceleratorES advertises MetalPluginName %s class %s (sweetmetal=1, patch 0456)\n",
++					    plugin, klass);
++				}
+ 				emptyAccel->registerService();
+ 			}
+ 			emptyAccel->release();
+ 		}
+ 	}

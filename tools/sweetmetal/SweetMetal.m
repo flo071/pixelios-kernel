@@ -1,0 +1,629 @@
+/*
+ * SweetMetal: a Metal driver bundle for the PixOS cheetah port (Pixel 7 Pro, gs201,
+ * Mali-G710 through the Mesa/panthor stack, patches 0425/0426).
+ *
+ * Stage M0 is discovery and census only: this makes Metal.framework find, load and
+ * register a device, answers the MTLDevice queries a registration needs, and logs every
+ * selector Metal sends that this stage does not implement. It draws nothing, creates no
+ * queue and touches no GPU memory. Stage M1 replaces the stubs with Vulkan (PanVK) work.
+ *
+ * The iOS 16.7 contract, read from the 20H392 cache by the ios-fuxi metal lane
+ * (docs/research/46 has the citations): _MTLRegisterDevices matches IOAcceleratorES and
+ * reads MetalPluginName/MetalPluginClassName from it, loads
+ * /System/Library/Extensions/<MetalPluginName>.bundle and calls -initWithAcceleratorPort:
+ * on the class. _MTLAddDevice then requires MTLDevice and MTLDeviceSPI conformance and
+ * calls -initLimits and -initFeatureQueries; anything else it sends is forwarded.
+ *
+ * _MTLDevice is a private class. We do not link it and do not use private headers: the
+ * class is built at load time from the runtime object (objc_allocateClassPair), guarded
+ * by the 528-byte instance size that iOS 16.7's _MTLDevice has. No Apple code is copied;
+ * the runtime-subclass + forwarding technique is public in ios-fuxi (BSD-2-Clause-
+ * Patent) and UniXNU NativeMetal (MIT), this file is a small independent implementation.
+ *
+ * SAFETY: only processes named in /usr/local/etc/sweetmetal-clients may get a device
+ * (default: "sweetmetaltest"). Everyone else, in particular backboardd, gets nil and
+ * keeps using the working GLES path; a registered device that cannot draw aborts the
+ * window server, which is why stage M0 must not reach it.
+ */
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+#include <ctype.h>
+#include <dlfcn.h>
+
+#include "sweetmetal_log.h"
+
+#define SMTL_DEVICE_CLASS "SweetMTLDevice"
+#define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
+#define SMTL_DEFAULT_CLIENT "sweetmetaltest"
+
+/* iOS 16.7 (20H392) _MTLDevice instance size; a different system gets a loud refusal. */
+#define SMTL_MTLDEVICE_SIZE 528
+
+static char smtl_owner_key;
+
+/* The only per-device state. The runtime class cannot carry ivars (the base layout is private). */
+@interface SweetOwner : NSObject {
+@public
+	uint64_t registry;
+}
+@end
+@implementation SweetOwner
+@end
+
+static uint64_t
+sweet_owner_registry(id self)
+{
+	SweetOwner *owner = (SweetOwner *)objc_getAssociatedObject(self, &smtl_owner_key);
+
+	return owner != nil ? owner->registry : 0;
+}
+
+/*
+ * Method donor for selectors stage M0 does not implement. Metal and its protocols supply the
+ * exact type encoding, so a forwarded call returns zeroes of the documented shape instead of
+ * running an inherited implementation against an uninitialised private base object.
+ */
+@interface SweetForward : NSObject
+@end
+
+@implementation SweetForward
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
+{
+	Method method = class_getInstanceMethod(object_getClass(self), sel);
+
+	if (method != NULL) {
+		return [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
+	}
+	{
+		unsigned count = 0;
+		Protocol *__unsafe_unretained *protocols = objc_copyProtocolList(&count);
+		const char *types = NULL;
+
+		for (unsigned i = 0; i < count && types == NULL; i++) {
+			for (int required = 0; required < 2 && types == NULL; required++) {
+				types = protocol_getMethodDescription(protocols[i], sel, required, YES).types;
+			}
+		}
+		free(protocols);
+		if (types != NULL) {
+			return [NSMethodSignature signatureWithObjCTypes:types];
+		}
+	}
+	return [NSMethodSignature signatureWithObjCTypes:"@@:"];
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation
+{
+	NSUInteger size = invocation.methodSignature.methodReturnLength;
+
+	smtl_log("unsupported %s", sel_getName(invocation.selector));
+	if (size != 0) {
+		void *zero = calloc(1, size);
+		if (zero != NULL) {
+			[invocation setReturnValue:zero];
+			free(zero);
+		}
+	}
+}
+
+- (void)doesNotRecognizeSelector:(SEL)sel
+{
+	smtl_log("unimplemented %s", sel_getName(sel));
+}
+
+@end
+
+/* Is this process allowed to see the stage-M0 device? Default: only the smoke test. */
+static int
+sweet_client_allowed(const char *name)
+{
+	FILE *file;
+	char line[128];
+	int allowed = 0;
+
+	if (name == NULL) {
+		return 0;
+	}
+	if (strcmp(name, SMTL_DEFAULT_CLIENT) == 0) {
+		return 1;
+	}
+	file = fopen(SMTL_CLIENTS, "r");
+	if (file == NULL) {
+		return 0;
+	}
+	while (fgets(line, sizeof(line), file) != NULL) {
+		char *first = line;
+		char *end;
+
+		while (*first != '\0' && isspace((unsigned char)*first)) {
+			first++;
+		}
+		end = first + strlen(first);
+		while (end > first && isspace((unsigned char)end[-1])) {
+			*--end = '\0';
+		}
+		if (*first == '\0' || *first == '#') {
+			continue;
+		}
+		if (strcmp(first, name) == 0) {
+			allowed = 1;
+			break;
+		}
+	}
+	fclose(file);
+	return allowed;
+}
+
+/* Device methods copied onto the runtime class. No ivars; state lives in the associated object. */
+@interface SweetDeviceMethods : NSObject
+@end
+
+@implementation SweetDeviceMethods
+
+- (id)init
+{
+	smtl_log("plain init refused; Metal must use initWithAcceleratorPort:");
+	[self release];
+	return nil;
+}
+
+- (id)initWithAcceleratorPort:(uint32_t)port
+{
+	const char *proc = getprogname();
+	uint64_t registry = 0;
+	void *iokit;
+	int rc = -1;
+
+	if (proc == NULL) {
+		proc = "?";
+	}
+	smtl_log("initWithAcceleratorPort %u in %s", port, proc);
+	if (port == 0) {
+		smtl_log("accelerator port 0, refusing");
+		[self release];
+		return nil;
+	}
+	if (!sweet_client_allowed(proc)) {
+		smtl_log("refusing: %s is not in %s (default client only: %s)", proc,
+		    SMTL_CLIENTS, SMTL_DEFAULT_CLIENT);
+		[self release];
+		return nil;
+	}
+
+	iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+	if (iokit != NULL) {
+		int (*get_registry_id)(uint32_t, uint64_t *) = (int (*)(uint32_t, uint64_t *))
+		    dlsym(iokit, "IORegistryEntryGetRegistryEntryID");
+		if (get_registry_id != NULL) {
+			rc = get_registry_id(port, &registry);
+		}
+		dlclose(iokit);
+	}
+	if (rc != 0 || registry == 0) {
+		smtl_log("registry id failed (rc %d, id %llu), refusing", rc,
+		    (unsigned long long)registry);
+		[self release];
+		return nil;
+	}
+	{
+		SweetOwner *owner = [SweetOwner new];
+
+		if (owner == nil) {
+			[self release];
+			return nil;
+		}
+		owner->registry = registry;
+		objc_setAssociatedObject(self, &smtl_owner_key, owner,
+		    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		[owner release];
+	}
+	smtl_log("device up: registryID %llu, discovery/census only (no queue, no drawing)",
+	    (unsigned long long)registry);
+	return self;
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-missing-super-calls"
+- (void)dealloc
+{
+	objc_setAssociatedObject(self, &smtl_owner_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	/* The private base initialiser never ran, so only dispose the instance. */
+	object_dispose(self);
+}
+#pragma clang diagnostic pop
+
+- (NSString *)name
+{
+	return @"PixOS SweetMetal M0 (Mali-G710, discovery only)";
+}
+
+- (NSString *)vendorName
+{
+	return @"PixOS";
+}
+
+- (uint64_t)registryID
+{
+	return sweet_owner_registry(self);
+}
+
+- (NSUInteger)maxBufferLength
+{
+	return (NSUInteger)256 << 20;
+}
+
+- (uint64_t)dedicatedMemorySize
+{
+	return 0;
+}
+
+- (uint64_t)sharedMemorySize
+{
+	return (uint64_t)[NSProcessInfo processInfo].physicalMemory;
+}
+
+- (uint64_t)recommendedMaxWorkingSetSize
+{
+	return (uint64_t)512 << 20;
+}
+
+- (uint64_t)currentAllocatedSize
+{
+	return 0;
+}
+
+- (BOOL)hasUnifiedMemory
+{
+	return YES;
+}
+
+- (BOOL)isLowPower
+{
+	return NO;
+}
+
+- (BOOL)isHeadless
+{
+	return YES;
+}
+
+- (BOOL)isRemovable
+{
+	return NO;
+}
+
+/* No family, feature set or optional capability is claimed in M0. */
+- (BOOL)supportsFamily:(NSUInteger)family
+{
+	(void)family;
+	return NO;
+}
+
+- (BOOL)supportsFeatureSet:(NSUInteger)set
+{
+	(void)set;
+	return NO;
+}
+
+- (BOOL)supportsTextureSampleCount:(NSUInteger)count
+{
+	return count == 1;
+}
+
+- (BOOL)supportsRaytracing
+{
+	return NO;
+}
+
+- (BOOL)supportsFunctionPointers
+{
+	return NO;
+}
+
+- (BOOL)supportsDynamicLibraries
+{
+	return NO;
+}
+
+- (BOOL)supportsPullModelInterpolation
+{
+	return NO;
+}
+
+- (BOOL)supportsRasterOrderGroups
+{
+	return NO;
+}
+
+- (BOOL)areProgrammableSamplePositionsSupported
+{
+	return NO;
+}
+
+- (BOOL)areBarycentricCoordsSupported
+{
+	return NO;
+}
+
+- (BOOL)areRasterOrderGroupsSupported
+{
+	return NO;
+}
+
+- (NSUInteger)readWriteTextureSupport
+{
+	return 0;
+}
+
+- (BOOL)supportsMemorylessRenderTargets
+{
+	return NO;
+}
+
+- (BOOL)supportsNativeHardwareFP16
+{
+	return NO;
+}
+
+- (BOOL)supportsTileShaders
+{
+	return NO;
+}
+
+- (BOOL)supportsSIMDGroup
+{
+	return NO;
+}
+
+- (BOOL)supportsYCBCRFormats
+{
+	return NO;
+}
+
+- (BOOL)supportsYCBCRFormats12
+{
+	return NO;
+}
+
+- (BOOL)supportsYCBCRPackedFormats12
+{
+	return NO;
+}
+
+- (NSUInteger)minConstantBufferAlignmentBytes
+{
+	return 256;
+}
+
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes
+{
+	return 16;
+}
+
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format
+{
+	(void)format;
+	return 16;
+}
+
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format
+{
+	(void)format;
+	return 16;
+}
+
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
+{
+	return 256;
+}
+
+- (NSUInteger)maxFragmentTextures
+{
+	return 0;
+}
+
+- (NSUInteger)maxFragmentSamplers
+{
+	return 0;
+}
+
+- (NSUInteger)maxTextureWidth2D
+{
+	return 0;
+}
+
+- (NSUInteger)maxTextureHeight2D
+{
+	return 0;
+}
+
+- (NSUInteger)maxColorAttachments
+{
+	return 0;
+}
+
+/* M0 creates nothing. Each of these logs once so the next stage knows the call order. */
+- (id)newCommandQueue
+{
+	smtl_log("newCommandQueue refused (M0 has no queue implementation)");
+	return nil;
+}
+
+- (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count
+{
+	(void)count;
+	smtl_log("newCommandQueueWithMaxCommandBufferCount refused (M0)");
+	return nil;
+}
+
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
+{
+	(void)length;
+	(void)options;
+	smtl_log("newBufferWithLength:options: refused (M0)");
+	return nil;
+}
+
+- (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length
+    options:(NSUInteger)options
+{
+	(void)bytes;
+	(void)length;
+	(void)options;
+	smtl_log("newBufferWithBytes:length:options: refused (M0)");
+	return nil;
+}
+
+- (void)initLimits
+{
+	smtl_log("initLimits (registration hook, nothing to set in M0)");
+}
+
+- (void)initFeatureQueries
+{
+	smtl_log("initFeatureQueries (registration hook, no families claimed)");
+}
+
+- (id)_deviceWrapper
+{
+	return self;
+}
+
+@end
+
+static id
+sweet_alloc(Class cls, SEL sel, NSZone *zone)
+{
+	(void)sel;
+	(void)zone;
+	return class_createInstance(cls, 0);
+}
+
+static void
+sweet_class_initialize(Class cls, SEL sel)
+{
+	(void)cls;
+	(void)sel;
+}
+
+static void
+sweet_copy_methods(Class from, Class to)
+{
+	unsigned count = 0;
+	Method *methods = class_copyMethodList(from, &count);
+
+	for (unsigned i = 0; i < count; i++) {
+		class_replaceMethod(to, method_getName(methods[i]),
+		    method_getImplementation(methods[i]), method_getTypeEncoding(methods[i]));
+	}
+	free(methods);
+}
+
+/* Point every unimplemented protocol method at the forwarding path, so its exact ABI is used. */
+static void
+sweet_reject_protocol(Class cls, Protocol *protocol)
+{
+	if (protocol == NULL) {
+		return;
+	}
+	for (int required = 0; required < 2; required++) {
+		unsigned count = 0;
+		struct objc_method_description *methods =
+		    protocol_copyMethodDescriptionList(protocol, required, YES, &count);
+
+		for (unsigned i = 0; i < count; i++) {
+			if (class_getInstanceMethod(cls, methods[i].name) == NULL) {
+				class_addMethod(cls, methods[i].name, (IMP)_objc_msgForward,
+				    methods[i].types);
+			}
+		}
+		free(methods);
+	}
+	{
+		unsigned count = 0;
+		Protocol *__unsafe_unretained *parents = protocol_copyProtocolList(protocol, &count);
+
+		for (unsigned i = 0; i < count; i++) {
+			sweet_reject_protocol(cls, parents[i]);
+		}
+		free(parents);
+	}
+}
+
+static void
+sweet_forward_inherited(Class cls, Class base)
+{
+	for (Class walk = base; walk != Nil && walk != [NSObject class];
+	    walk = class_getSuperclass(walk)) {
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(walk, &count);
+
+		for (unsigned i = 0; i < count; i++) {
+			const char *name = sel_getName(method_getName(methods[i]));
+
+			if (strncmp(name, ".cxx_", 5) != 0) {
+				class_addMethod(cls, method_getName(methods[i]),
+				    (IMP)_objc_msgForward, method_getTypeEncoding(methods[i]));
+			}
+		}
+		free(methods);
+	}
+}
+
+static Class
+sweet_make_device_class(void)
+{
+	static const char *protocols[] = { "MTLDevice", "MTLDeviceSPI" };
+	Class base = objc_getClass("_MTLDevice");
+	Class cls;
+	size_t size;
+
+	if (base == Nil) {
+		smtl_log("_MTLDevice not found; Metal is not loaded, no device class registered");
+		return Nil;
+	}
+	size = class_getInstanceSize(base);
+	if (size != SMTL_MTLDEVICE_SIZE) {
+		smtl_log("_MTLDevice instance size %zu != %d (iOS 16.7); refusing to subclass",
+		    size, SMTL_MTLDEVICE_SIZE);
+		return Nil;
+	}
+	cls = objc_allocateClassPair(base, SMTL_DEVICE_CLASS, 0);
+	if (cls == Nil) {
+		smtl_log("objc_allocateClassPair(%s) failed", SMTL_DEVICE_CLASS);
+		return Nil;
+	}
+
+	sweet_forward_inherited(cls, base);
+	sweet_copy_methods([NSObject class], cls);
+	sweet_copy_methods([SweetForward class], cls);
+	sweet_copy_methods([SweetDeviceMethods class], cls);
+
+	for (unsigned i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
+		Protocol *protocol = objc_getProtocol(protocols[i]);
+
+		if (protocol == NULL) {
+			smtl_log("protocol %s not found", protocols[i]);
+			continue;
+		}
+		sweet_reject_protocol(cls, protocol);
+		class_addProtocol(cls, protocol);
+	}
+
+	class_replaceMethod(object_getClass(cls), @selector(allocWithZone:),
+	    (IMP)sweet_alloc, "@@:^v");
+	class_replaceMethod(object_getClass(cls), @selector(initialize),
+	    (IMP)sweet_class_initialize, "v@:");
+	objc_registerClassPair(cls);
+	smtl_log("registered %s on _MTLDevice (instance size %zu)", SMTL_DEVICE_CLASS, size);
+	return cls;
+}
+
+__attribute__((constructor)) static void
+sweet_metal_register(void)
+{
+	(void)sweet_make_device_class();
+}

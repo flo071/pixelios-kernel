@@ -1,0 +1,82 @@
+# SweetMetal (cheetah, iOS 16.7): stage M0, discovery only
+
+Metal.framework on the Pixel 7 Pro port currently finds no device: the kernel's
+`IOAcceleratorES` node (xnu patch 0084) carries no `MetalPluginName`, so Metal passes over it and
+CoreAnimation keeps using the working GLES path through `libsweetgl`/Mesa. This directory starts the
+other route: a real Metal driver bundle, on top of the PanVK/panthor stack the port already has.
+
+Stage **M0** proves the discovery chain and nothing else. It registers a `SweetMTLDevice` with Metal,
+answers the queries a registration needs, logs every selector Metal sends that is not implemented, and
+**refuses to create queues, buffers or pixels**. The reasoning, citations and the stages after M0 are in
+`docs/research/46-metal-ios16-cheetah.md`.
+
+## What is here
+
+| File | What |
+|---|---|
+| `SweetMetal.m` | the bundle: a runtime subclass of the private `_MTLDevice` (size guard 528, iOS 16.7), `MTLDevice`/`MTLDeviceSPI` conformance, registration hooks, conservative queries, forwarding, process allow-list |
+| `Info.plist` | `NSPrincipalClass = SweetMTLDevice` |
+| `sweetmetaltest.m` | public-API smoke test: `MTLCreateSystemDefaultDevice`, queries, then a queue/buffer attempt that M0 refuses |
+| `sweetmetal_log.h` | one log line to `/dev/console`, stderr and `/private/var/dev/sweetmetal.log` |
+| `build.sh` | iOS arm64 build with the theos SDK, ad-hoc `ldid -S` for both binaries |
+| `make-overlay.py` | stages a dev-overlay tree and adds the one-shot launchd job to a copy of the cached launchd plist |
+
+Kernel side: patch **0456** sets `MetalPluginName`/`MetalPluginClassName` on the 0084 node, only with
+boot-arg `sweetmetal=1`; `sweetmetalplugin` and `sweetmetalclass` override the names.
+
+## Build (host only, no phone)
+
+```sh
+tools/sweetmetal/build.sh
+# RESULT: PASS built .../out/SweetMetal.bundle (...) and .../out/sweetmetaltest (...)
+```
+
+Needs `~/pixelios-artifacts/localbuild` (theos iPhoneOS 16.5 SDK + ld64 + ldid), as the Mesa builds do;
+`PIXELIOS_ARTIFACTS` overrides the root and `CC` the compiler.
+
+## Try it on the phone (maintainer, phone free)
+
+1. Stage the overlay with the phone root's cached launchd plist (a copy is enough, nothing is written
+   back):
+
+   ```sh
+   tools/sweetmetal/make-overlay.py --out /tmp/sweetmetal-overlay \
+       --launchd-plist ROOT/System/Library/xpc/launchd.plist
+   tools/mkdevoverlay.py --compress /tmp/sweetmetal-overlay /tmp/sweetmetal.overlay
+   ```
+
+2. Build the boot image as usual, adding the overlay and these boot args:
+
+   ```
+   sweetmetal=1 sweetmetalplugin=../../../usr/local/lib/SweetMetal \
+   sweetdev=1 rootrw=1
+   ```
+
+   `sweetmetalplugin` with `..` is the macOS mechanism (NVMTL) for a bundle outside
+   `/System/Library/Extensions`; the dev overlay may write `/usr/local/` and
+   `/System/Library/LaunchDaemons/org.pixelios.*` without a kernel change.
+
+3. Read the result: `/private/var/dev/sweetmetal.log` over USB (the console drops lines under load).
+
+Expected, in order:
+
+```
+SWEET MTL: [pid backboardd] refusing: backboardd is not in /usr/local/etc/sweetmetal-clients ...
+SWEET MTL: [pid sweetmetaltest] registered SweetMTLDevice on _MTLDevice (instance size 528)
+SWEET MTL: [pid sweetmetaltest] initWithAcceleratorPort N in sweetmetaltest
+SWEET MTL: [pid sweetmetaltest] device up: registryID N, discovery/census only ...
+SWEET MTL: ... supportsFamily ...
+SWEET MTL: ... newCommandQueue refused (M0 has no queue implementation)
+```
+
+If `registered` appears but no `initWithAcceleratorPort`, Metal said no to the bundle/class: the log then
+also shows nothing between, so check the bundle path (`sweetmetalplugin`) and whether
+`MetalPluginClassName` resolution needs the principalClass fallback (research 46 section 7.1).
+
+## Safety
+
+* Default off. Without `sweetmetal=1` the kernel node is exactly as before.
+* Only `/usr/local/etc/sweetmetal-clients` entries get a device; the default is just
+  `sweetmetaltest`. **Do not add `backboardd`** until the device can create a queue: a registered device
+  that fails a queue makes the window server abort (hakios, QEMU 2026-10-27).
+* M0 does not open `SweetMaliCSF`, allocate GPU memory or submit a job.
