@@ -47,6 +47,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="root-relative overlay directory to create")
     ap.add_argument("--launchd-plist", help="the root's System/Library/xpc/launchd.plist (binary plist)")
+    ap.add_argument("--client", action="append", default=[], metavar="NAME",
+                    help="extra process name for sweetmetal-clients (repeatable; the test is always allowed)")
     ap.add_argument("--job-env", action="append", default=[], metavar="KEY=VALUE",
                     help="extra environment variable for the launchd job (repeatable; e.g. SWEET_DRM_TRACE=1)")
     a = ap.parse_args()
@@ -82,6 +84,8 @@ def main():
     with open(os.path.join(out, "usr/local/etc/sweetmetal-clients"), "w") as f:
         f.write("# processes that may see the stage-M0 Metal device (one name per line)\n")
         f.write("sweetmetaltest\n")
+        for name in a.client:
+            f.write(name + "\n")
 
     job = dict(JOB)
     if job_env:

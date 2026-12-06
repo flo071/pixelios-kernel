@@ -25,6 +25,9 @@ struct sweet_vk {
 	VkQueue queue;
 	uint32_t qfam;
 	VkCommandPool pool;
+#define SWEET_VK_CMDS 4
+	VkCommandBuffer cmds[SWEET_VK_CMDS];	/* reused: allocating per frame grew the shim mapping arena (M4 panel runs) */
+	unsigned cmd_next;
 
 	PFN_vkCreateBuffer CreateBuffer;
 	PFN_vkDestroyBuffer DestroyBuffer;
@@ -63,6 +66,7 @@ struct sweet_vk {
 	PFN_vkCmdDraw CmdDraw;
 	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
 	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+	PFN_vkResetCommandPool ResetCommandPool;
 	PFN_vkCmdClearColorImage CmdClearColorImage;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
 };

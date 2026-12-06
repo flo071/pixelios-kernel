@@ -18,6 +18,7 @@
 /* the bundle's private hook (SweetMetal.m); declared here so the test binary needs no shim link */
 @interface NSObject (SweetPanelSurface)
 - (unsigned)sweetPanelSurfaceID;
+- (unsigned long long)sweetMappingArenaUsed;
 @end
 #import <objc/runtime.h>
 
@@ -417,7 +418,7 @@ main(void)
 							 * EXC_GUARD. The render target is now reused (one image + readback per size), so the
 							 * loop is cheap again, but each frame still creates two command buffers whose pool
 							 * BOs are not reused: 250+ frames (run cycle-20261206T220633Z) grow the shim's
-							 * arena past ~110 MB and end in EXC_GUARD again. 200 frames is the safe gate. */
+							 * arena past ~110 MB and end in EXC_GUARD again (before the command buffers were reused). */
 							if ([pcb status] == MTLCommandBufferStatusCompleted) {
 								int frames = 0;
 
@@ -442,7 +443,8 @@ main(void)
 										frames++;
 									}
 									if ((i % 50) == 0) {
-										smtl_log("M4b-2b: frame %d (status %d)", i, (int)[lcb status]);
+										smtl_log("M4b-2b: frame %d (status %d, mapping arena %llu bytes)", i,
+										    (int)[lcb status], [(id)device sweetMappingArenaUsed]);
 									}
 									usleep(100000);
 								}

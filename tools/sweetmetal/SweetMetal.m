@@ -1316,12 +1316,18 @@ sweet_client_allowed(const char *name)
 }
 
 extern uint32_t sweet_drm_csf_panel_id(void);	/* the shim (tools/mesa-csf), patch 0460 */
+extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena, for the per-frame leak check */
 
 /* Stage M4b-2: the framebuffer's panel surface id (patch 0460 via the shim), 0 if none. Not a Metal API; the
  * gate reaches it through a category declaration, so the test binary needs no shim link. */
 - (unsigned)sweetPanelSurfaceID
 {
 	return (unsigned)sweet_drm_csf_panel_id();
+}
+
+- (unsigned long long)sweetMappingArenaUsed
+{
+	return sweet_drm_csf_arena_used();
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor

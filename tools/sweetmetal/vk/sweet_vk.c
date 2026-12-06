@@ -183,6 +183,10 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(CmdDraw, "vkCmdDraw");
 	GET_DEV(CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
 	GET_DEV(CmdPipelineBarrier, "vkCmdPipelineBarrier");
+	{
+		PFN_vkResetCommandPool rp = (PFN_vkResetCommandPool)get_device_proc(vk->dev, "vkResetCommandPool");
+		vk->ResetCommandPool = rp;
+	}
 	GET_DEV(CmdClearColorImage, "vkCmdClearColorImage");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
 #undef GET_DEV
@@ -203,10 +207,19 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	{
 		PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)
 		    get_device_proc(vk->dev, "vkGetDeviceQueue");
+		VkCommandBufferAllocateInfo ai = { 0 };
+
 		if (get_queue == NULL) {
 			return -1;
 		}
 		get_queue(vk->dev, vk->qfam, 0, &vk->queue);
+		ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		ai.commandPool = vk->pool;
+		ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		ai.commandBufferCount = SWEET_VK_CMDS;
+		if (vk->AllocateCommandBuffers(vk->dev, &ai, vk->cmds) != VK_SUCCESS) {
+			return -1;
+		}
 	}
 	return 0;
 }
@@ -287,16 +300,26 @@ sweet_vk_cmd_submit(struct sweet_vk *vk, VkCommandBuffer cb)
 VkCommandBuffer
 sweet_vk_cmd_begin(struct sweet_vk *vk)
 {
-	VkCommandBufferAllocateInfo ai = { 0 };
 	VkCommandBufferBeginInfo bi = { 0 };
-	VkCommandBuffer cb = VK_NULL_HANDLE;
+	VkCommandBuffer cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
 
-	ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	ai.commandPool = vk->pool;
-	ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	ai.commandBufferCount = 1;
-	if (vk->AllocateCommandBuffers(vk->dev, &ai, &cb) != VK_SUCCESS) {
-		return VK_NULL_HANDLE;
+	/*
+	 * Reuse the pre-allocated command buffers and reset the whole pool: allocating/freeing one buffer per frame
+	 * (and resetting only the buffer) leaked the PanVK command-pool BOs into the shim's mapping arena
+	 * (~0.35 MB/frame; the panel run died with EXC_GUARD after ~300 frames). We always wait for the queue after a
+	 * submit, so no buffer is in flight here.
+	 */
+	if (vk->ResetCommandPool == NULL || vk->ResetCommandPool(vk->dev, vk->pool, 0) != VK_SUCCESS) {
+		VkCommandBufferAllocateInfo ai = { 0 };
+
+		smtl_log("%s: reset of a reused command buffer failed", SWEET_VK_TAG);
+		ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		ai.commandPool = vk->pool;
+		ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		ai.commandBufferCount = 1;
+		if (vk->AllocateCommandBuffers(vk->dev, &ai, &cb) != VK_SUCCESS) {
+			return VK_NULL_HANDLE;
+		}
 	}
 	bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -310,9 +333,9 @@ sweet_vk_cmd_begin(struct sweet_vk *vk)
 void
 sweet_vk_cmd_free(struct sweet_vk *vk, VkCommandBuffer cb)
 {
-	if (cb != VK_NULL_HANDLE) {
-		vk->FreeCommandBuffers(vk->dev, vk->pool, 1, &cb);
-	}
+	/* the buffers are pre-allocated and reused by sweet_vk_cmd_begin; nothing to free per call */
+	(void)vk;
+	(void)cb;
 }
 
 int

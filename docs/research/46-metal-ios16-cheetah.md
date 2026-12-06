@@ -453,6 +453,13 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   which copies the surface into the panel memory. Log: `M4b-3: framebuffer swap of surface 563
   1440x3120 -> ok` / `RESULT: PASS Metal surface presented through the framebuffer swap`. That is the
   same path CoreAnimation drives through WindowServer, so M5 can reuse it.
+* **Per-frame leak is PanVK's command-pool churn [repo-obs]:** with the render target and the command
+  buffers reused, the shim's mapping arena still grows ~328 KB/frame (run cycle-20261206T223750Z:
+  frame 150 -> 112.9 MB, 200 -> 129.3, 250 -> 145.7, 300 -> 162.1; then EXC_GUARD at an address inside
+  the arena). `vkResetCommandPool` before each recording did not change it: PanVK frees and re-allocates
+  the per-command-buffer chunk BOs (the 1440x3120 tiler descriptor is ~320 KB), so the shim's monotonic
+  VA arena fills up and its old mappings leave holes. A VA free-list in the shim (reuse a fully
+  unmapped range) or a PanVK pool fix is the M5 prerequisite.
 * M5 next: CA/backboardd on the Metal device (allow-list), per-frame render into the display surface
   through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
   no split submit.
