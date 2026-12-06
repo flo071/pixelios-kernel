@@ -296,6 +296,36 @@ the (large) translator dependency.
   library/function translation changes (metal2vulkan or an own subset, licensing decision from doc 18
   s.6(c)).
 
+### 4e. M3b: AIR -> SPIR-V for the real CA Metal library (2026-12-06)
+
+The library CA's Metal renderer loads is `/System/Library/Extensions/AppleMetalGLRenderer.bundle/
+default.metallib` in the root (20H392). It holds **274 functions**: `clearVertex`, `texturedVertex2D/3D`,
+256 `clearFragmentNN` variants and 15 `texturedFragment*` variants (2D/3D float/int/uint, depth,
+stencil, multisample). That is the actual M4/M5 input, not a toy shader.
+
+* **The crates.io translator cannot read this AIR.** `metal2vulkan` 0.1.0 shells out to `llvm-dis`;
+  LLVM 21 rejects the iOS 16.7 AIR with `Malformed block` (the bitcode is older than what LLVM 21
+  accepts). The MTLB container itself is parseable (274 modules, cumulative `MDSZ` from the first
+  `BC C0 DE` at 0xAFD4).
+* **The master translator can.** `metal2vulkan` 0.2.x (steelbrain, HEAD `9e3ded3`, built with
+  `cargo build --release -p metal2vulkan --features cli`) has the native `metal2vulkan-air` front end
+  (MTLB container + bitcode reader, no `llvm-dis`). On the host:
+  `metal2vulkan AppleMetalGLRenderer.metallib out.spv --profile runtime-floor.json --function
+  clearVertex --fragment clearFragment00 --color-format 0:BGRA8Unorm` writes `out.vert.spv` and
+  `out.frag.spv`, and both pass `spirv-val` for vulkan1.2 and vulkan1.3 [obs].
+* **Coverage (host, `runtime-floor.json`, BGRA8Unorm):** 128/256 clear variants and 7/15 textured
+  variants translate with valid SPIR-V. The failures are pipeline-descriptor mismatches
+  (`ColorAttachment { index: 0, metal: NilWithError }`), i.e. the variant is specialized for another
+  color format, not a translation failure; the float/BGRA display path (the one CA uses for the
+  screen) translates. Mapping CA's per-format pipeline table is an M4 detail.
+* **Decision (M4/M5):** translate **offline at build time** for the pinned iOS build, as
+  `tools/sweetmetal/m3b-translate.py` does, and have the plugin load the generated SPIR-V. This avoids
+  needing `llvm-dis`/`spirv-val` binaries on the phone and keeps the LGPL translator a build tool,
+  not a linked part of the MIT tree. The alternative (the translator as an iOS dylib) would work with
+  the native AIR front end but adds a large binary and optional validation.
+* Plugging the generated modules into `SweetMTLLibrary`/`newRenderPipelineState:` and presenting
+  through IOSurfaces is M4.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

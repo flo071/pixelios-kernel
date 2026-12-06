@@ -19,6 +19,13 @@ running on GLES. No queue or buffer was created (by design).
 Stage **M1** (does PanVK open a `VkDevice` on the G710?) lives in `vk/`, with its own README, build
 scripts and the four Mesa port patches in `mesa/`.
 
+Stage **M2** (`MTLBuffer`/queue/command buffer/blit over `VkBuffer`) is in `SweetMetal.m` +
+`tools/sweetmetal/vk/sweet_vk.c`; the device opens the ICD for allow-listed clients. Stage **M3a** is `m3.comp`
+(GLSL -> SPIR-V at build time, embedded) plus the Metal compute classes; the gate `buf[i]=i*3+7`
+passed on hardware. Stage **M3b** translates the real CA Metal library on the host with the master
+`metal2vulkan` CLI; `m3b-translate.py` does that and reports coverage. The taps for the plugin are
+listed in `docs/research/46-metal-ios16-cheetah.md` sections 4c-4e.
+
 ## What is here
 
 | File | What |
