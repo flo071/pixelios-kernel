@@ -343,6 +343,13 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   texture.
 * The gate (`sweetmetaltest`): 256x256 RGBA8 texture, clear to (0.1,0.2,0.3), draw the triangle,
   `waitUntilCompleted`, `getBytes`, then check the corner is the clear colour and the centre is not.
+* **M4a device run `cycle-20261206T113823Z` [repo-obs]:** the Metal objects and the M4 test reach the
+  render submit, then `vkQueueWaitIdle` hangs. The kernel log repeats
+  `SWEET CSF: kick N group 1 seq 2: extract 0xa8 insert 0x100 stalled 20 ms, ... evts 0`: the graphics
+  job parks at a `FLUSH_CACHE2` and the 20 ms queue-doorbell kicks do not advance it. This is the
+  CSF stall the GPU doc lists as open problem 1 (M2 fill/copy and M3 compute complete; the
+  graphics/tiler job stream is the one that hits it). The M4a code is in place; the render gate needs
+  that kernel-side stall fixed before the triangle can be read back.
 * M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
   Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
   point), and the present path must put the surface on the panel.
