@@ -483,6 +483,7 @@ sweetcpustat	patch:0121
 sweetcputop	patch:0341
 sweetcpuwatch	patch:0121
 sweetcsf	patch:0425
+sweetcsfloud	patch:0459
 sweetcsftrace	patch:0426
 sweetdev	patch:0117
 sweetdpudump	patch:0165
