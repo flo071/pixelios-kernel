@@ -464,6 +464,31 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
   no split submit.
 
+### 4g. M5 probe: what CoreAnimation asks the Metal device for (2026-12-06 night)
+
+With `backboardd` and `SpringBoard` added to `sweetmetal-clients` (`make-overlay.py --client`),
+backboardd opens the device and drives CA's Metal renderer initialization. The probe logs what used to
+be forwarded silently (run `cycle-20261206T230209Z`):
+
+* `MTLCommandQueue setSubmissionQueue:` / `setCompletionQueue:` - CA's IOGPU wiring; accepted as no-ops
+  because we have no IOGPU submission path.
+* `newDepthStencilStateWithDescriptor:` - still unsupported.
+* `newLibraryWithURL: /System/Library/Frameworks/QuartzCore.framework/default.metallib` - CA's own Metal
+  library (141 functions: `std_vert0_lpf`, `upsample_frag_lpf`, `asg_frag_lpf`, ...). The library
+  object is returned (bound to the path) and `newFunctionWithName:` logs every requested name, but CA
+  creates the library 18 times and never asks for a function in that run: the next probe is why (a
+  `functionNames`/metadata check, or it gives up after the library).
+* Import pins: `make-overlay.py --client NAME`, the arena readout
+  `sweet_drm_csf_arena_used`/`-sweetMappingArenaUsed`, and the command-buffer reuse (pre-allocated
+  buffers + `vkResetCommandPool`) which still leaves PanVK's ~328 KB/frame chunk-BO churn
+  (run `cycle-20261206T223750Z`: 112.9 MB arena at frame 150, 162.1 MB at 300, then EXC_GUARD).
+* **Why the UI looked blurry on some boots [repo-obs]:** CA picks its renderer at startup. During our
+  `sweetmetal=1` test boots it tries Metal first, gets `nil` for backboardd, and falls back to the
+  CPU renderer. In the restore boot (no `sweetmetal=1`) CA's first `EAGLContext initWithAPI:` ran
+  before `libsweetgl` installed its swizzle (`-> 0x0`, then "swizzles installed"), so it also stayed on
+  the CPU. The 2026-12-03 boots won that race -> GLES + GPU-scaled panel twin -> sharp UI. M5 removes
+  the race by giving backboardd a working Metal device.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
