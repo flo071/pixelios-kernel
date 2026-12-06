@@ -415,7 +415,16 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   wrote only the centre tile (corner 0, centre 64,128,191) and the second wrote nothing - the image is
   tiled and the second render pass / tiler heap is the open item (same class as the missing
   `TILER_OOM` heap growth: the kernel never sets `heap_start/heap_end` nor acks CS event 26).
-* M4b next: make the second render pass produce the image (tiler heap / `TILER_OOM`), then
+* **Render path loses part of the frame, independent of tiling and heap size [repo-obs]:** scanning the
+  readback for the first non-pattern byte after the copy (run `cycle-20261206T154734Z`) shows the first
+  render pass writing only from offset 0x8000 on, and the second pass writing nothing; the same happens
+  with a *linear* image (`cycle-20261206T160330Z`, first written pixel at 0x16080, second pass empty).
+  A 32-chunk (64 MB) tiler heap instead of 5 chunks changes nothing (`cycle-20261206T155531Z`), the
+  queried tiler features are `0x809` (bin 512 B, 8 levels), every GPU-VA binding is distinct and returns
+  0, and no `TILER_OOM` (CS `req 0x501`) is seen. The vertex/tiler -> fragment handoff (how many
+  fragment jobs a render pass spawns) is the remaining suspect; the next step is a CS-stream dump
+  (PANVK_DEBUG) decoded with pandecode rather than more device probes.
+* M4b next: make the whole frame land (fragment-job/tiler handoff), then
   `newTextureWithDescriptor:iosurface:plane:` binds the IOSurface's memory as the Vulkan image and the
   present path puts the surface on the panel.
 
