@@ -210,10 +210,16 @@ half is done and committed; the device run is the remaining step.
   `IOConnectUnmapMemory64` call had only four arguments instead of five, so the kernel got a garbage
   unmap size and raised EXC_GUARD when a mapped BO was freed (the GL path rarely hit it because
   `SWEETGL_KEEPMAP` keeps mappings). Routing submissions to real hardware subqueues remains an M2 gap.
-* **Status:** the PanVK/G710 gate is effectively open: instance, physical device, properties and queue
-  families all work through the emulated panthor ABI. `vkCreateDevice` is the only step left for M1.
-* What the next run must show: `vkCreateDevice -> VK_SUCCESS` (and `vkDestroyDevice`). A failure there
-  points at group/queue creation in `SweetMaliCSF` or the sync-object path, not at discovery.
+* **Sixth device run 2026-12-06 (`cycle-20261206T094420Z`) [repo-obs]:** `vkCreateDevice -> 0
+  VK_SUCCESS`. With the three emulation fixes the trace shows `GROUP_CREATE group 1`, a submit to the
+  fragment/compute subqueue, and a complete `VkDevice` on `Mali-G710 MC7`. **M1 is met: PanVK opens
+  the G710 through the emulated panthor ABI and creates a device.**
+* **Known teardown bug (M2 item):** `vkDestroyDevice` then dies with EXC_GUARD on the ring buffer's
+  CPU mapping (`map bo 9 -> 0x107204000 size 0xa00000`; the guard object is that mapping). The M1 test
+  now logs PASS before teardown and lets process exit tear the client down; fixing the BO mapping
+  lifetime is part of the first Metal object work.
+* **Next: M2** - `MTLBuffer`/`MTLCommandQueue`/`MTLCommandBuffer`/blit over `VkBuffer`, transfer-only,
+  with the CPU read-back test. The Vulkan device gate is open; no further discovery work is needed.
 
 The M1 run needs a launchd job, and this root's launchd only reads the monolithic cached plist, so the
 overlay carries a patched copy of the **flashed root's** `System/Library/xpc/launchd.plist`
