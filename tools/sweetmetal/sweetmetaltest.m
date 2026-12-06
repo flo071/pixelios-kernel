@@ -21,6 +21,7 @@
 #import <objc/runtime.h>
 
 #include <stdint.h>
+#include <math.h>
 #include <stdlib.h>
 
 #include "sweetmetal_log.h"
@@ -354,6 +355,42 @@ main(void)
 								smtl_log("RESULT: PASS Metal render into the panel surface (stage M4b-2)");
 							} else {
 								smtl_log("RESULT: FAIL M4b-2 panel render");
+							}
+
+							/* Stage M4b-2b: a few frames into the panel with a moving clear colour, so the
+							 * display shows Metal output (the user saw the triangle, run ...192612Z). Keep
+							 * this short: every frame allocates a fresh 1440x3120 image + readback (18 MB
+							 * each), and 200 frames grew the shim's mapping arena past 15 GB and ended in an
+							 * EXC_GUARD. A reusable render target is the next step before any per-frame path. */
+							if ([pcb status] == MTLCommandBufferStatusCompleted) {
+								int frames = 0;
+
+								for (int i = 0; i < 8; i++) {
+									MTLRenderPassDescriptor *lpd = [MTLRenderPassDescriptor renderPassDescriptor];
+									id<MTLCommandBuffer> lcb;
+									id<MTLRenderCommandEncoder> lenc;
+
+									lpd.colorAttachments[0].texture = ptex;
+									lpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+									lpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+									lpd.colorAttachments[0].clearColor = MTLClearColorMake(
+									    0.5 + 0.5 * sinf((float)i * 0.2f), 0.3, 0.5 + 0.5 * cosf((float)i * 0.2f), 1.0);
+									lcb = [queue commandBuffer];
+									lenc = [lcb renderCommandEncoderWithDescriptor:lpd];
+									[lenc setRenderPipelineState:rpso];
+									[lenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+									[lenc endEncoding];
+									[lcb commit];
+									[lcb waitUntilCompleted];
+									if ([lcb status] == MTLCommandBufferStatusCompleted) {
+										frames++;
+									}
+									if ((i % 4) == 0) {
+										smtl_log("M4b-2b: frame %d (status %d)", i, (int)[lcb status]);
+									}
+									usleep(100000);
+								}
+								smtl_log("M4b-2b: %d panel frames rendered", frames);
 							}
 						} else {
 							smtl_log("M4b-2: panel texture refused (%zux%zu, row %zu)", pw, ph,
