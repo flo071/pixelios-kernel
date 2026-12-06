@@ -433,8 +433,17 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   **RESULT: PASS Metal render triangle into an IOSurface (stage M4b-1)**. The proper fix belongs in the
   kernel/firmware path (the scoreboard dependency PanVK puts in the copy stream must be honoured);
   the split submit is the gate's workaround.
-* M4b-2 next: put the surface on the panel (the framebuffer's panel-twin/direct path), then CA's
-  `newTextureWithDescriptor:iosurface:plane:` can use the same object graph per frame.
+* **M4b-2 PASS on hardware (run `cycle-20261206T170643Z`) [repo-obs]:** kernel 0460 exports the
+  framebuffer's panel surface id in the CSF query (`panel surface id 1`, 1440x3120 BGRA, row 5760);
+  the shim imports it through the existing surface path and the bundle exposes it as
+  `-sweetPanelSurfaceID`. The gate renders the triangle into an IOSurface made from that surface and
+  reports `M4b-2: rendered 1440x3120 into the panel surface (status 4)` /
+  `RESULT: PASS Metal render into the panel surface`. The bytes reach the scanout buffer (BGRA vs the
+  RGBA shader output swaps red/blue; the display then repaints with WindowServer's next present, so the
+  integration into the twin/direct path is M5's CA work, not this gate).
+* M5 next: CA/backboardd on the Metal device (allow-list), per-frame render into the display surface
+  through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
+  no split submit.
 
 ## 5. Safety and defaults
 

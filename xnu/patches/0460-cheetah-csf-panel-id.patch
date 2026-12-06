@@ -1,0 +1,33 @@
+Cheetah (2026-12-06): report the framebuffer panel surface id in the CSF query.
+
+M4b-2 (present on the panel) needs the surface the framebuffer scans out: 0427 keeps it in fSurface and exports
+sweet_fb_panel_surface_id(). sweet_csf_query() now returns it as panel_surface_id, so the Metal bundle/shim can import
+that surface (0426 selector 11) and read its geometry without touching the display path. Read-only: no register or
+surface write, no boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/bsd/dev/sweet_mali_csf.h
++++ b/bsd/dev/sweet_mali_csf.h
+@@ -20,6 +20,7 @@
+ 	uint32_t coherency_features, gpu_features;
+ 	uint32_t iface_version, group_num, cs_per_group, cs_regs, cs_scoreboards, cs_features;
+ 	uint64_t timestamp_freq;
++	uint32_t panel_surface_id;	/* 0427 panel surface (fSurface) id, 0 when the framebuffer has none */
+ };
+ 
+ #ifdef __cplusplus
+--- a/bsd/dev/sweet_mali_csf.c
++++ b/bsd/dev/sweet_mali_csf.c
+@@ -1459,6 +1459,11 @@
+ 	o->cs_regs = csf.regs;
+ 	o->cs_scoreboards = csf.sbs;
+ 	o->timestamp_freq = gPEClockFrequencyInfo.timebase_frequency_hz;
++	{
++		extern uint32_t sweet_fb_panel_surface_id(void);	/* patch 0427 (gs201): the framebuffer's panel surface */
++
++		o->panel_surface_id = sweet_fb_panel_surface_id();
++	}
+ 	return 0;
+ }
+ 

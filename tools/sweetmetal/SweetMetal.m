@@ -1315,6 +1315,15 @@ sweet_client_allowed(const char *name)
 	    format:format];
 }
 
+extern uint32_t sweet_drm_csf_panel_id(void);	/* the shim (tools/mesa-csf), patch 0460 */
+
+/* Stage M4b-2: the framebuffer's panel surface id (patch 0460 via the shim), 0 if none. Not a Metal API; the
+ * gate reaches it through a category declaration, so the test binary needs no shim link. */
+- (unsigned)sweetPanelSurfaceID
+{
+	return (unsigned)sweet_drm_csf_panel_id();
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
     iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane
 {

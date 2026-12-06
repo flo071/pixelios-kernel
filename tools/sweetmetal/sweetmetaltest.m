@@ -13,6 +13,11 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <IOKit/IOReturn.h>
+
+/* the bundle's private hook (SweetMetal.m); declared here so the test binary needs no shim link */
+@interface NSObject (SweetPanelSurface)
+- (unsigned)sweetPanelSurfaceID;
+@end
 #import <objc/runtime.h>
 
 #include <stdint.h>
@@ -313,6 +318,50 @@ main(void)
 					return 1;
 				}
 				smtl_log("RESULT: PASS Metal render triangle into an IOSurface (stage M4b-1)");
+
+				/* Stage M4b-2: the same object graph, but the target is the framebuffer's panel surface
+				 * (its scanout buffer), so the display shows what Metal rendered. */
+				{
+					uint32_t pid = [(id)device sweetPanelSurfaceID];
+					IOSurfaceRef panel = pid ? IOSurfaceLookup((IOSurfaceID)pid) : NULL;
+
+					smtl_log("M4b-2: panel surface id %u -> %p", pid, panel);
+					if (panel != NULL) {
+						size_t pw = IOSurfaceGetWidth(panel), ph = IOSurfaceGetHeight(panel);
+						MTLTextureDescriptor *ptd =
+						    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							width:pw height:ph mipmapped:NO];
+						id<MTLTexture> ptex = [device newTextureWithDescriptor:ptd iosurface:panel plane:0];
+
+						if (ptex != nil) {
+							MTLRenderPassDescriptor *prpd = [MTLRenderPassDescriptor renderPassDescriptor];
+							id<MTLCommandBuffer> pcb = [queue commandBuffer];
+							id<MTLRenderCommandEncoder> penc;
+
+							prpd.colorAttachments[0].texture = ptex;
+							prpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+							prpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+							prpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.4, 0.0, 1.0);
+							penc = [pcb renderCommandEncoderWithDescriptor:prpd];
+							[penc setRenderPipelineState:rpso];
+							[penc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+							[penc endEncoding];
+							[pcb commit];
+							[pcb waitUntilCompleted];
+							smtl_log("M4b-2: rendered %zux%zu into the panel surface (status %d)",
+							    pw, ph, (int)[pcb status]);
+							if ([pcb status] == MTLCommandBufferStatusCompleted) {
+								smtl_log("RESULT: PASS Metal render into the panel surface (stage M4b-2)");
+							} else {
+								smtl_log("RESULT: FAIL M4b-2 panel render");
+							}
+						} else {
+							smtl_log("M4b-2: panel texture refused (%zux%zu, row %zu)", pw, ph,
+							    IOSurfaceGetBytesPerRow(panel));
+						}
+						CFRelease(panel);
+					}
+				}
 			}
 		}
 		return 0;
