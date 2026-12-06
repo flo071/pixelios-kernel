@@ -67,6 +67,15 @@ with open(sys.argv[3], 'w') as f:
     emit(f, 'sweet_m4_frag_spv', sys.argv[2])
 PYGEN
 
+# M5 probe: the function names of CA's QuartzCore metallib (from the user's own root image), so that
+# [library functionNames] sees a CA library. Empty table when no metallib is given.
+if [ -n "${CA_METALLIB:-}" ] && [ -f "$CA_METALLIB" ]; then
+	python3 "$here/gen-ca-names.py" --metallib "$CA_METALLIB" --out "$O/ca_function_names.h" >/dev/null
+else
+	printf '%s\n' 'static const char *sweet_ca_function_names[] = { 0 };' \
+		'static const unsigned sweet_ca_function_names_count = 0;' > "$O/ca_function_names.h"
+fi
+
 "$CC" "${CF[@]}" "${VKINC[@]}" -I"$O" -dynamiclib \
 	-install_name /usr/local/lib/SweetMetal.bundle/SweetMetal \
 	-o "$O/SweetMetal.bundle/SweetMetal" "$here/SweetMetal.m" "$here/vk/sweet_vk.c" \

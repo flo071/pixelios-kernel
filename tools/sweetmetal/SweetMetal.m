@@ -39,6 +39,7 @@
 #include "vk/sweet_vk.h"
 #include "sweet_m3_spv.h"
 #include "sweet_m4_spv.h"
+#include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
@@ -684,6 +685,18 @@ sweet_device_vk(id self)
 
 - (NSArray<NSString *> *)functionNames
 {
+	if (path != nil) {	/* M5 probe: CA's own library - report the names we generated from the metallib */
+		NSMutableArray *names = [NSMutableArray arrayWithCapacity:sweet_ca_function_names_count];
+		static int logged;
+
+		for (unsigned i = 0; i < sweet_ca_function_names_count; i++) {
+			[names addObject:[NSString stringWithUTF8String:sweet_ca_function_names[i]]];
+		}
+		if (!logged++) {
+			smtl_log("M5: functionNames -> %u names from %s", sweet_ca_function_names_count, [path UTF8String]);
+		}
+		return names;
+	}
 	return @[@"buf_i3p7", @"m4_vertex", @"m4_fragment"];
 }
 
@@ -703,6 +716,19 @@ sweet_device_vk(id self)
 		return nil;
 	}
 	return [[SweetMTLFunction alloc] initWithDevice:dev vk:vk name:n];
+}
+
+/* CA loads its functions by descriptor (MTLFunctionDescriptor), not by name (M5 probe: backboardd aborted
+ * with "Metal failed to load fragment function" while this was forwarded). */
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor error:(NSError **)err
+{
+	(void)err;
+	if (descriptor == nil) {
+		return nil;
+	}
+	smtl_log("M5: function descriptor \"%s\"%s", [[descriptor name] UTF8String],
+	    [descriptor specializedName] != nil ? " (specialized)" : "");
+	return [self newFunctionWithName:[descriptor name]];
 }
 
 - (id<MTLFunction>)newFunctionWithName:(NSString *)n constantValues:(id)values
@@ -1409,6 +1435,18 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	IOSurfaceUnlock(iosurface, kIOSurfaceLockAvoidSync, NULL);
 	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
 	    format:format base:base bytesPerRow:bpr];
+}
+
+- (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor
+{
+	static int logged;
+
+	if (!logged++) {
+		smtl_log("M5: newDepthStencilStateWithDescriptor depth %d %lu/%lu stencil %d (stub, no depth attachment)",
+		    (int)[descriptor isDepthWriteEnabled], (unsigned long)[descriptor depthCompareFunction],
+		    (unsigned long)[descriptor depthCompareFunction], (int)(descriptor.frontFaceStencil != nil));
+	}
+	return [[SweetForward new] autorelease];
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:
