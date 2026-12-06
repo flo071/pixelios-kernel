@@ -302,14 +302,8 @@ sweet_device_vk(id self)
 	if (committed) {
 		return nil;
 	}
-	if (cb == VK_NULL_HANDLE) {
-		cb = sweet_vk_cmd_begin(vk);
-		if (cb == VK_NULL_HANDLE) {
-			smtl_log("MTLCommandBuffer: could not begin a Vulkan command buffer");
-			return nil;
-		}
-		recording = 1;
-	}
+	/* M2 executes each blit as its own submit+wait (below): the known CSF FLUSH_CACHE2 stall makes a
+	 * barrier inside one job unreliable, and separate submits order a fill before its copy. */
 	return [[[SweetMTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease];
 }
 
@@ -320,18 +314,7 @@ sweet_device_vk(id self)
 	if (committed) {
 		return;
 	}
-	if (recording) {
-		if (vk->EndCommandBuffer(cb) != VK_SUCCESS) {
-			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:1 userInfo:nil];
-		}
-		recording = 0;
-	}
 	committed = 1;
-	if (cb != VK_NULL_HANDLE && error == nil) {
-		if (sweet_vk_cmd_submit(vk, cb) != 0) {
-			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:2 userInfo:nil];
-		}
-	}
 	completed = 1;
 	smtl_log("MTLCommandBuffer: commit %s", error == nil ? "Completed" : "Failed");
 	for (id handler in handlers) {
@@ -381,15 +364,15 @@ sweet_device_vk(id self)
 	SweetMTLBuffer *b = (SweetMTLBuffer *)buffer;
 	uint32_t pattern = (uint32_t)value * 0x01010101u;
 
-	if (command == nil || command->cb == VK_NULL_HANDLE ||
-	    ![b isKindOfClass:[SweetMTLBuffer class]] ||
+	if (command == nil || ![b isKindOfClass:[SweetMTLBuffer class]] ||
 	    range.location + range.length > b->length || (range.length & 3)) {
 		smtl_log("MTLBlitEncoder: fillBuffer refused (range %lu+%lu)",
 		    (unsigned long)range.location, (unsigned long)range.length);
 		return;
 	}
-	command->vk->CmdFillBuffer(command->cb, b->buf, range.location, range.length, pattern);
-	sweet_vk_cmd_barrier(command->vk, command->cb);
+	if (sweet_vk_fill(command->vk, b->buf, range.location, range.length, pattern) != 0) {
+		smtl_log("MTLBlitEncoder: fill submit failed");
+	}
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)source_offset
@@ -400,8 +383,7 @@ sweet_device_vk(id self)
 	SweetMTLBuffer *d = (SweetMTLBuffer *)destination;
 	VkBufferCopy region = { 0 };
 
-	if (command == nil || command->cb == VK_NULL_HANDLE ||
-	    ![s isKindOfClass:[SweetMTLBuffer class]] ||
+	if (command == nil || ![s isKindOfClass:[SweetMTLBuffer class]] ||
 	    ![d isKindOfClass:[SweetMTLBuffer class]] ||
 	    source_offset + size > s->length || destination_offset + size > d->length) {
 		smtl_log("MTLBlitEncoder: copy refused (%lu bytes)", (unsigned long)size);
@@ -410,19 +392,15 @@ sweet_device_vk(id self)
 	region.srcOffset = source_offset;
 	region.dstOffset = destination_offset;
 	region.size = size;
-	command->vk->CmdCopyBuffer(command->cb, s->buf, d->buf, 1, &region);
-	sweet_vk_cmd_barrier(command->vk, command->cb);
+	if (sweet_vk_copy(command->vk, s->buf, source_offset, d->buf,
+	    destination_offset, size) != 0) {
+		smtl_log("MTLBlitEncoder: copy submit failed");
+	}
 }
 
 - (void)endEncoding
 {
-	if (command != nil && !ended) {
-		if (command->recording) {
-			command->vk->EndCommandBuffer(command->cb);
-			command->recording = 0;
-		}
-		ended = 1;
-	}
+	ended = 1;
 }
 
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }

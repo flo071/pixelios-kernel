@@ -41,7 +41,6 @@ struct sweet_vk {
 	PFN_vkCmdFillBuffer CmdFillBuffer;
 	PFN_vkCmdCopyBuffer CmdCopyBuffer;
 	PFN_vkQueueSubmit QueueSubmit;
-	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
 };
 
@@ -58,9 +57,6 @@ void sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory m
 VkCommandBuffer sweet_vk_cmd_begin(struct sweet_vk *vk);
 int sweet_vk_cmd_submit(struct sweet_vk *vk, VkCommandBuffer cb);
 void sweet_vk_cmd_free(struct sweet_vk *vk, VkCommandBuffer cb);
-
-/* Transfer-to-transfer barrier: the next blit sees the previous blit's writes. */
-void sweet_vk_cmd_barrier(struct sweet_vk *vk, VkCommandBuffer cb);
 
 /* Synchronous transfer commands (submit + vkQueueWaitIdle). 0 on success. */
 int sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size,

@@ -246,14 +246,20 @@ M2 is the first real Metal object layer: buffers, a queue, a command buffer and 
 * `SweetMTLBuffer` owns a `VkBuffer` + host-visible/coherent `VkDeviceMemory` and a permanent CPU map;
   `newBufferWithLength:options:` / `newBufferWithBytes:...` create it, `contents`/`length` are the
   Metal views, `didModifyRange:` is a no-op because the memory is coherent.
-* `SweetMTLQueue` / `SweetMTLCommandBuffer` / `SweetMTLBlitEncoder` record `vkCmdFillBuffer` and
-  `vkCmdCopyBuffer`; `endEncoding` ends the Vulkan command buffer, `commit` submits and
-  `vkQueueWaitIdle`s, `status` reports Completed. Unknown private selectors fall through the existing
-  forwarder (log + zero), so no private Metal base classes are needed for this path.
-* **Hazard found on hardware (`cycle-20261206T102534Z`):** a fill followed by a copy of the same bytes
-  in one command buffer left the destination's last 1 KiB zero. Vulkan does not order a transfer write
-  before a later transfer read without a barrier; the encoder now emits a transfer-to-transfer
-  `vkCmdPipelineBarrier` after every blit.
+* `SweetMTLQueue` / `SweetMTLCommandBuffer` / `SweetMTLBlitEncoder` run `vkCmdFillBuffer` and
+  `vkCmdCopyBuffer`; `status` reports Completed. Each blit is its own submit + `vkQueueWaitIdle`
+  (`sweet_vk_fill`/`sweet_vk_copy`), so a fill is complete before a later copy reads the same bytes.
+  Unknown private selectors fall through the existing forwarder (log + zero), so no private Metal base
+  classes are needed for this path.
+* **Two hazards found on hardware:** (1) run `cycle-20261206T102534Z` put a fill and its copy into one
+  command buffer without a barrier and the destination's last 1 KiB stayed zero - the copy raced the
+  fill; (2) adding a transfer-to-transfer `vkCmdPipelineBarrier` inside one job then parked at the
+  known CSF `FLUSH_CACHE2` stall (`cycle-20261206T103507Z`, the 20 ms doorbell kicks did not advance
+  it). Separate submit+wait per blit avoids both: it orders the operations by queue submission and
+  never puts a barrier in the job.
+* **M2 PASS run `cycle-20261206T104348Z` [repo-obs]:** `MTLCommandBuffer: commit Completed`, status 4,
+  `fill+copy verified: src=0x5a dst=0x5a: yes`, `newBufferWithBytes verified`,
+  `RESULT: PASS Metal buffers and blit fill/copy work over PanVK (stage M2)`.
 * Teardown (`vkDestroyDevice`) remains the known EXC_GUARD; the M2 test does not destroy the device and
   records its result before process exit.
 

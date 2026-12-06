@@ -161,7 +161,6 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(CmdFillBuffer, "vkCmdFillBuffer");
 	GET_DEV(CmdCopyBuffer, "vkCmdCopyBuffer");
 	GET_DEV(QueueSubmit, "vkQueueSubmit");
-	GET_DEV(CmdPipelineBarrier, "vkCmdPipelineBarrier");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
 #undef GET_DEV
 
@@ -283,17 +282,6 @@ sweet_vk_cmd_begin(struct sweet_vk *vk)
 	return cb;
 }
 
-void
-sweet_vk_cmd_barrier(struct sweet_vk *vk, VkCommandBuffer cb)
-{
-	VkMemoryBarrier mb = { 0 };
-
-	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-	mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-	vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-	    VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-}
 
 void
 sweet_vk_cmd_free(struct sweet_vk *vk, VkCommandBuffer cb)
@@ -316,7 +304,11 @@ sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize 
 	if (vk->EndCommandBuffer(cb) != VK_SUCCESS) {
 		return -1;
 	}
-	return sweet_vk_cmd_submit(vk, cb);
+	{
+		int r = sweet_vk_cmd_submit(vk, cb);
+		sweet_vk_cmd_free(vk, cb);
+		return r;
+	}
 }
 
 int
@@ -336,5 +328,9 @@ sweet_vk_copy(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuffer 
 	if (vk->EndCommandBuffer(cb) != VK_SUCCESS) {
 		return -1;
 	}
-	return sweet_vk_cmd_submit(vk, cb);
+	{
+		int r = sweet_vk_cmd_submit(vk, cb);
+		sweet_vk_cmd_free(vk, cb);
+		return r;
+	}
 }
