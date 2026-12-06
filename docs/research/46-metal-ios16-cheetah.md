@@ -381,6 +381,15 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   `(group 1, queue 0, seq 3)` against queue 0's counter 2 and answered `EINVAL` in a tight loop. The
   shim now carries the queue through transfer/query/export/import and fails instead of spinning when
   the kernel refuses a point; the next run is the render check.
+* **Run `cycle-20261206T125725Z` (0458/0459 + shim) [repo-obs]:** the draw's GPU work now *finishes*.
+  With `sweetcsfloud=1` the kernel prints `wait group 0 cs 2 seq 6 start ... kick 0 ... stalled 20 ms`
+  and then `done in 217 us (sync 6)`, followed by `cs 0 seq 6 ... done in 29 us`: the 20 ms kick still
+  covers the known `FLUSH_CACHE2` parking, but the tiler/fragment/compute streams complete. The test then
+  dies with `EXC_GUARD` (VM deallocate over a gap, subcode = a BO's user address) before it can print the
+  pixel check: the shim's BO CPU mappings overlap — `map bo 21 at 0x1056cc000 OVERLAPS bo 20 (sizes
+  0x40000/0x44000)` — so freeing the image walks a mapping range with a hole. The M4a gate now logs the
+  corner/centre pixels inside `sweet_vk_triangle` and keeps the Vulkan objects (the leak is the gate's
+  workaround for that teardown crash); the shim's BO map is the open item.
 * M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
   Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
   point), and the present path must put the surface on the panel.

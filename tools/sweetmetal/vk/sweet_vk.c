@@ -700,7 +700,21 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 		goto out;
 	}
 	memcpy(*pixels, readback_map, bytes);
+	{
+		const uint8_t *px = (const uint8_t *)*pixels;
+		size_t centre = ((size_t)(height / 2) * width + width / 2) * 4;
+
+		smtl_log("SWEET VK: triangle pixels %ux%u: corner %u,%u,%u,%u centre %u,%u,%u,%u", width, height,
+		    px[0], px[1], px[2], px[3], px[centre], px[centre + 1], px[centre + 2], px[centre + 3]);
+	}
 	ret = 0;
+	/*
+	 * M4a gate: do not tear the Vulkan objects down here. Freeing the image BO walks the shim's
+	 * user mappings and the M4d/M4e runs crashed (EXC_GUARD, vm_deallocate over a gap) before the
+	 * test could check the pixels; the render result is logged above and the process exits right
+	 * after. The teardown fix belongs to the shim's BO map (docs/research/46).
+	 */
+	return ret;
 out:
 	if (cmd != VK_NULL_HANDLE) {
 		sweet_vk_cmd_free(vk, cmd);
