@@ -189,17 +189,27 @@ half is done and committed; the device run is the remaining step.
   `pan_kmod_dev_create` fails and the device is skipped as incompatible. Patch 0009 removes those weak
   definitions from the Vulkan build; after that the dylib has undefined `drm*` symbols again (the test
   supplied them at load in the first run too). The next run is staged.
-* **Third device run 2026-12-06 (`cycle-20261206T084746Z`) [repo-obs]:** with 0009 the ICD logs
-  `Found compatible device '/dev/null'` (the panthor device opens), then the process takes SIGILL.
-  The symbolized backtrace is `vk_common_EnumeratePhysicalDevices -> enumerate_physical_devices ->
-  panvk_physical_device_try_create -> panvk_v10_get_physical_device_properties ->
-  util_cache_granularity`; the faulting instruction is the `mrs x9, CTR_EL0`, which XNU does not allow
-  from EL0 here. Patch 0010 replaces it with a `hw.cachelinesize` derived value. The same run also
-  proved the 300 s WDT return: `sweetwdt_stop: no more pets after 300 s`, the CL0 reset ~59 s later,
-  and the phone came back to fastboot by itself (after the shim handover fix, commit a61e960).
-* What the next run must show: one physical device named `Mali-G710`, then `vkCreateDevice ->
-  VK_SUCCESS`. `VK_ERROR_INCOMPATIBLE_DRIVER` means PanVK refused the model or `sweet_drm_csf` did not
-  answer the DEV_QUERY; no physical device means the fake DRM device or the user client failed.
+* **Fourth device run 2026-12-06 (`cycle-20261206T085730Z`) [repo-obs]:** with 0010 PanVK opens the
+  GPU. The log shows `Found compatible device '/dev/null'`,
+  `panvk (Mali-G710 MC7) Mesa 26.3.1 (git-682266c083)`, `vkEnumeratePhysicalDevices -> count 1`, the
+  device properties `"Mali-G710 MC7" api 1.4.363 driver 26.3.1 vendor 0x13b5 device 0xa8620004 type 1`
+  and two queue families (first flags `0xf`, 2 queues). Then launchd's jetsam killed the test at its
+  6 MB per-process limit (footprint 11 MB, 10.4 MB IOKit-mapped BOs) before `vkCreateDevice`; the
+  standard image's `sweetjetsam_skip` list did not name `sweetvktest`. The next image adds it, the same
+  workaround `sweetcomputetest` needed (GPU doc d3).
+* **Fifth device run 2026-12-06 (`cycle-20261206T091458Z`) [repo-obs]:** the `sweetjetsam_skip`
+  addition worked (`limit 6 MB footprint 11 MB, not killed`). `vkCreateDevice` then failed in
+  `PANTHOR_GROUP_CREATE`: PanVK creates one CSF group with **three** queues (vertex/tiler, fragment,
+  compute), while the userland emulation accepted `queues.count == 1` (the Gallium path asks for one) and
+  returned EINVAL. The error path (`cleanup_tiler` -> priv BO free -> `drmCloseBufferHandle`) then died
+  with EXC_GUARD on the BO unmap (guard code 0xc, symbolized from the logged ICD base
+  `0x105400000`). Fixed in the userland emulation (branch `wip/metal-m1-queues`, commit `11a5400`):
+  accept 1..8 queue entries and still create the one kernel CS group; routing submissions to three
+  hardware subqueues remains an M2 gap.
+* **Status:** the PanVK/G710 gate is effectively open: instance, physical device, properties and queue
+  families all work through the emulated panthor ABI. `vkCreateDevice` is the only step left for M1.
+* What the next run must show: `vkCreateDevice -> VK_SUCCESS` (and `vkDestroyDevice`). A failure there
+  points at group/queue creation in `SweetMaliCSF` or the sync-object path, not at discovery.
 
 The M1 run needs a launchd job, and this root's launchd only reads the monolithic cached plist, so the
 overlay carries a patched copy of the **flashed root's** `System/Library/xpc/launchd.plist`

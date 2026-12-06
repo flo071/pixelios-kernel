@@ -105,6 +105,13 @@ main(void)
 	uint32_t count = 0;
 	VkResult result;
 
+	{
+		Dl_info info;
+
+		if (icd_gipa != NULL && dladdr((void *)icd_gipa, &info) != 0) {
+			smtl_log("ICD base %p %s", info.dli_fbase, info.dli_fname);
+		}
+	}
 	smtl_log("start (pid %d); opening the CSF user client", (int)getpid());
 	if (sweet_drm_csf_open() < 0) {
 		smtl_log("RESULT: FAIL sweet_drm_csf_open failed");
@@ -187,6 +194,7 @@ main(void)
 	device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos = &queue_info;
+	smtl_log("calling vkCreateDevice (family 0, 1 queue)");
 	result = create_device(devices[0], &device_info, NULL, &device);
 	smtl_log("vkCreateDevice -> %d %s", result, vk_result_name(result));
 	if (result == VK_SUCCESS) {

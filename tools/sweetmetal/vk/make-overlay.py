@@ -31,7 +31,7 @@ JOB = {
     "StandardOutPath": "/dev/console",
     "StandardErrorPath": "/dev/console",
     "EnvironmentVariables": {"OS_ACTIVITY_DT_MODE": "YES", "CFLOG_FORCE_STDERR": "1",
-                             "PANVK_DEBUG": "startup"},
+                             "PANVK_DEBUG": "startup", "SWEET_DRM_TRACE": "1"},
 }
 
 

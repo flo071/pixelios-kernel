@@ -36,7 +36,10 @@ tools/heavy-job run --class build --label mesa-panvk -- \
 ```
 
 `setup-mesa.sh` needs the Mesa tree that the userland Mesa build made once (it contains the darwin-drm
-shim, the G710 model row and the Mach-O shader-cache patch). The build lives under the local artifacts
+shim, the G710 model row and the Mach-O shader-cache patch). The drm emulation itself must include the
+group-create fix for PanVK's three queues (userland branch wip/metal-m1-queues, commit 11a5400):
+rebuild it with the userland Mesa build script (build-dylib.sh) before running build-vk.sh, because the
+test links the sweet_drm_csf.o that build writes. The build lives under the local artifacts
 root and never enters git; the patches here are the only committed part.
 
 ## Run on the phone
