@@ -203,9 +203,13 @@ half is done and committed; the device run is the remaining step.
   compute), while the userland emulation accepted `queues.count == 1` (the Gallium path asks for one) and
   returned EINVAL. The error path (`cleanup_tiler` -> priv BO free -> `drmCloseBufferHandle`) then died
   with EXC_GUARD on the BO unmap (guard code 0xc, symbolized from the logged ICD base
-  `0x105400000`). Fixed in the userland emulation (branch `wip/metal-m1-queues`, commit `11a5400`):
-  accept 1..8 queue entries and still create the one kernel CS group; routing submissions to three
-  hardware subqueues remains an M2 gap.
+  `0x105400000`). Three userland-emulation fixes followed (branch `wip/metal-m1-queues`):
+  `PANTHOR_GROUP_CREATE` accepts 1..8 queue entries and still creates the one kernel CS group;
+  `group_submit` accepts `queue_index` 0..7 (PanVK submits to the fragment/compute subqueue, the
+  emulation knew only 0) and serializes them onto the one CS; and the shim's
+  `IOConnectUnmapMemory64` call had only four arguments instead of five, so the kernel got a garbage
+  unmap size and raised EXC_GUARD when a mapped BO was freed (the GL path rarely hit it because
+  `SWEETGL_KEEPMAP` keeps mappings). Routing submissions to real hardware subqueues remains an M2 gap.
 * **Status:** the PanVK/G710 gate is effectively open: instance, physical device, properties and queue
   families all work through the emulated panthor ABI. `vkCreateDevice` is the only step left for M1.
 * What the next run must show: `vkCreateDevice -> VK_SUCCESS` (and `vkDestroyDevice`). A failure there
