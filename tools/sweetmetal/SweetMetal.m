@@ -446,6 +446,20 @@ sweet_device_vk(id self)
 	if (has_render && render_pipeline != nil && render_texture != nil) {
 		SweetMTLTexture *t = (SweetMTLTexture *)render_texture;
 		void *render_pixels = NULL;
+		{
+			/* M4a bisect: image clear + readback without a render pass (does the image/copy path work at all?) */
+			const float clear_test[4] = { 0.4f, 0.5f, 0.6f, 1.0f };
+			void *clear_pixels = NULL;
+
+			if (sweet_vk_clear_image(vk, 256, 256, clear_test, &clear_pixels) == 0) {
+				const uint8_t *p = (const uint8_t *)clear_pixels;
+
+				smtl_log("MTLCommandBuffer: clear-image test corner %u,%u,%u,%u (want 102,128,153,255)", p[0], p[1], p[2], p[3]);
+				free(clear_pixels);
+			} else {
+				smtl_log("MTLCommandBuffer: clear-image test failed");
+			}
+		}
 
 		if (sweet_vk_triangle(vk, (uint32_t)t->w, (uint32_t)t->h,
 		    sweet_m4_vert_spv, sweet_m4_vert_spv_size,

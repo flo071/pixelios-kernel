@@ -390,6 +390,18 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   0x40000/0x44000)` — so freeing the image walks a mapping range with a hole. The M4a gate now logs the
   corner/centre pixels inside `sweet_vk_triangle` and keeps the Vulkan objects (the leak is the gate's
   workaround for that teardown crash); the shim's BO map is the open item.
+* **M4a PASS on hardware, run `cycle-20261206T134451Z` [repo-obs]:** the M4 gate logs
+  `clear-image 256x256 corner 102,128,153,255` (a `vkCmdClearColorImage` + copy bisect that proves the
+  image/copy path) and `triangle pixels 256x256: corner 26,51,76,255 centre 63,64,128,255`, then
+  `RESULT: PASS Metal render triangle over PanVK (stage M4a)`: the corner is the clear colour, the
+  centre is the rasterized, interpolated triangle. The draw's three streams (vertex/tiler, fragment,
+  copy) run on their own CS slots and all complete; the copy's 20 ms kick is still the known
+  `FLUSH_CACHE2` parking (one kick, then done in ~200 us).
+* **Open shim item [repo-obs]:** two live BO CPU mappings land on one user address
+  (`map bo 23 at 0x103f40000 OVERLAPS bo 22`), so freeing an image BO walks a VM range with a gap and
+  the process dies with `EXC_GUARD` at exit. The M4a gate therefore keeps its Vulkan objects (the
+  process exits right after); fixing the BO map (own VA reservation or a correct unmap) is required
+  before per-frame rendering in M4b.
 * M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
   Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
   point), and the present path must put the surface on the panel.

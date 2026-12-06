@@ -182,6 +182,8 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(CmdEndRenderPass, "vkCmdEndRenderPass");
 	GET_DEV(CmdDraw, "vkCmdDraw");
 	GET_DEV(CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
+	GET_DEV(CmdPipelineBarrier, "vkCmdPipelineBarrier");
+	GET_DEV(CmdClearColorImage, "vkCmdClearColorImage");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
 #undef GET_DEV
 
@@ -663,6 +665,8 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	if (sweet_vk_buffer_create(vk, bytes, &readback, &readback_mem, &readback_map) != 0) {
 		goto out;
 	}
+	/* M4a diagnostics: a magic the copy must overwrite (all-zero pixels otherwise do not say who failed). */
+	memcpy(readback_map, "SW33TM4G", 8);
 	cmd = sweet_vk_cmd_begin(vk);
 	if (cmd == VK_NULL_HANDLE) {
 		goto out;
@@ -702,8 +706,11 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	memcpy(*pixels, readback_map, bytes);
 	{
 		const uint8_t *px = (const uint8_t *)*pixels;
+		const uint32_t *rb = (const uint32_t *)readback_map;
 		size_t centre = ((size_t)(height / 2) * width + width / 2) * 4;
 
+		smtl_log("SWEET VK: readback %p first words %08x %08x (magic 0x33335753 0x47344d54 still there = the copy did not run)",
+		    readback_map, rb[0], rb[1]);
 		smtl_log("SWEET VK: triangle pixels %ux%u: corner %u,%u,%u,%u centre %u,%u,%u,%u", width, height,
 		    px[0], px[1], px[2], px[3], px[centre], px[centre + 1], px[centre + 2], px[centre + 3]);
 	}
@@ -764,6 +771,116 @@ out:
 	}
 	if (image_mem != VK_NULL_HANDLE) {
 		vk->FreeMemory(vk->dev, image_mem, NULL);
+	}
+	return ret;
+}
+
+int
+sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels)
+{
+	VkImageCreateInfo ici = { 0 };
+	VkMemoryRequirements req;
+	VkMemoryAllocateInfo mai = { 0 };
+	VkImage image = VK_NULL_HANDLE;
+	VkDeviceMemory image_mem = VK_NULL_HANDLE;
+	VkBuffer readback = VK_NULL_HANDLE;
+	VkDeviceMemory readback_mem = VK_NULL_HANDLE;
+	void *readback_map = NULL;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	VkImageMemoryBarrier barrier = { 0 };
+	VkClearColorValue color;
+	VkBufferImageCopy region = { 0 };
+	VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
+	uint32_t type;
+	int ret = -1;
+
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ici.extent.width = width;
+	ici.extent.height = height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vk->CreateImage(vk->dev, &ici, NULL, &image) != VK_SUCCESS) {
+		goto out;
+	}
+	vk->GetImageMemoryRequirements(vk->dev, image, &req);
+	if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) != 0 &&
+	    vk_memory_type(vk, req.memoryTypeBits, 0, &type) != 0) {
+		goto out;
+	}
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = req.size;
+	mai.memoryTypeIndex = type;
+	if (vk->AllocateMemory(vk->dev, &mai, NULL, &image_mem) != VK_SUCCESS ||
+	    vk->BindImageMemory(vk->dev, image, image_mem, 0) != VK_SUCCESS) {
+		goto out;
+	}
+	if (sweet_vk_buffer_create(vk, bytes, &readback, &readback_mem, &readback_map) != 0) {
+		goto out;
+	}
+	memset(readback_map, 0xee, 64);	/* a copy that never runs leaves these */
+	cmd = sweet_vk_cmd_begin(vk);
+	if (cmd == VK_NULL_HANDLE) {
+		goto out;
+	}
+	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = image;
+	barrier.subresourceRange = range;
+	barrier.srcAccessMask = 0;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+	    0, NULL, 0, NULL, 1, &barrier);
+	color.float32[0] = clear[0];
+	color.float32[1] = clear[1];
+	color.float32[2] = clear[2];
+	color.float32[3] = clear[3];
+	vk->CmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
+	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+	    0, NULL, 0, NULL, 1, &barrier);
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = width;
+	region.imageExtent.height = height;
+	region.imageExtent.depth = 1;
+	vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+	if (vk->EndCommandBuffer(cmd) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cmd) != 0) {
+		goto out;
+	}
+	sweet_vk_cmd_free(vk, cmd);
+	cmd = VK_NULL_HANDLE;
+	*pixels = malloc(bytes);
+	if (*pixels == NULL) {
+		goto out;
+	}
+	memcpy(*pixels, readback_map, bytes);
+	{
+		const uint8_t *p = (const uint8_t *)*pixels;
+
+		smtl_log("SWEET VK: clear-image %ux%u corner %u,%u,%u,%u", width, height, p[0], p[1], p[2], p[3]);
+	}
+	ret = 0;
+	/* M4a gate: keep the image (freeing an image BO walks the shim's overlapping user mappings and crashes,
+	 * see the triangle gate); the process exits right after. */
+	return ret;
+out:
+	if (cmd != VK_NULL_HANDLE) {
+		sweet_vk_cmd_free(vk, cmd);
 	}
 	return ret;
 }

@@ -62,6 +62,8 @@ struct sweet_vk {
 	PFN_vkCmdEndRenderPass CmdEndRenderPass;
 	PFN_vkCmdDraw CmdDraw;
 	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
+	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+	PFN_vkCmdClearColorImage CmdClearColorImage;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
 };
 
@@ -94,6 +96,9 @@ int sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t byt
 int sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf);
 int sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
     uint32_t gy, uint32_t gz);
+
+/* M4a bisect: clear an image with vkCmdClearColorImage, copy it back, return the pixels (no render pass). */
+int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels);
 
 /* Stage-M4 gate: render one triangle (the m4.vert/m4.frag SPIR-V) into a width x height RGBA8 image,
  * copy it back and return a malloc'd RGBA8 buffer. 0 on success. */
