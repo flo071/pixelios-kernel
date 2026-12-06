@@ -156,6 +156,13 @@ sweet_device_vk(id self)
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
 @end
 
+/* CA (backboardd) sets these private _MTLCommandQueue properties when it wires a queue to IOGPU; we have no
+ * IOGPU submission path, so accept and log once (M5 probe). */
+@interface SweetMTLQueue (Private)
+- (void)setSubmissionQueue:(id)q;
+- (void)setCompletionQueue:(id)q;
+@end
+
 @class SweetMTLBlitEncoder;
 @class SweetMTLComputeEncoder;
 @class SweetMTLRenderEncoder;
@@ -201,8 +208,10 @@ sweet_device_vk(id self)
 	struct sweet_vk *vk;
 	id dev;
 	NSString *label;
+	NSString *path;		/* M5: the metallib CA asked for (logged on function lookup) */
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v path:(NSString *)p;
 @end
 
 @interface SweetMTLComputePipeline : SweetForward <MTLComputePipelineState> {
@@ -322,6 +331,24 @@ sweet_device_vk(id self)
 @end
 
 @implementation SweetMTLQueue
+
+- (void)setSubmissionQueue:(id)q
+{
+	static int once;
+
+	if (!once++) {
+		smtl_log("MTLQueue: setSubmissionQueue %p accepted (no IOGPU submission path in M5)", q);
+	}
+}
+
+- (void)setCompletionQueue:(id)q
+{
+	static int once;
+
+	if (!once++) {
+		smtl_log("MTLQueue: setCompletionQueue %p accepted (no IOGPU completion path in M5)", q);
+	}
+}
 
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
 {
@@ -641,6 +668,15 @@ sweet_device_vk(id self)
 	return self;
 }
 
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v path:(NSString *)p
+{
+	self = [self initWithDevice:d vk:v];
+	if (self != nil && p != nil) {
+		path = [p copy];
+	}
+	return self;
+}
+
 - (void)dealloc { [label release]; [dev release]; [super dealloc]; }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
@@ -653,6 +689,13 @@ sweet_device_vk(id self)
 
 - (id<MTLFunction>)newFunctionWithName:(NSString *)n
 {
+	if (path != nil) {
+		smtl_log("M5: function \"%s\" from %s", n != nil ? [n UTF8String] : "(nil)", [path UTF8String]);
+		if (n == nil) {
+			return nil;
+		}
+		return [[SweetMTLFunction alloc] initWithDevice:dev vk:vk name:n];
+	}
 	if (n == nil || !([n isEqualToString:@"buf_i3p7"] ||
 	    [n isEqualToString:@"m4_vertex"] || [n isEqualToString:@"m4_fragment"])) {
 		smtl_log("MTLLibrary: no function \"%s\" (M3/M4: buf_i3p7, m4_vertex, m4_fragment)",
@@ -1385,8 +1428,14 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 		smtl_log("newRenderPipelineState: missing vertex/fragment function");
 		return nil;
 	}
-	smtl_log("newRenderPipelineState: %s + %s (M4 triangle)",
-	    [[vertex name] UTF8String], [[fragment name] UTF8String]);
+	{
+		MTLRenderPipelineColorAttachmentDescriptor *att = descriptor.colorAttachments[0];
+
+		smtl_log("newRenderPipelineState: %s + %s (M4 triangle; format %lu blend %d src %lu dst %lu op %lu)",
+		    [[vertex name] UTF8String], [[fragment name] UTF8String], (unsigned long)[att pixelFormat],
+		    (int)[att isBlendingEnabled], (unsigned long)[att sourceRGBBlendFactor],
+		    (unsigned long)[att destinationRGBBlendFactor], (unsigned long)[att rgbBlendOperation]);
+	}
 	return [[SweetMTLRenderPipeline alloc] initWithDevice:self vertex:[vertex name]
 	    fragment:[fragment name]];
 }
@@ -1402,6 +1451,20 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	smtl_log("newLibraryWithFile: %s (M3 uses the embedded SPIR-V; the file is not read)",
 	    path != nil ? [path UTF8String] : "(nil)");
 	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
+}
+
+- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	(void)err;
+	if (vk == NULL) {
+		return nil;
+	}
+	smtl_log("newLibraryWithURL: %s (M5 probe: functions are logged, no SPIR-V yet)",
+	    url != nil ? [[url path] UTF8String] : "(nil)");
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk
+	    path:(url != nil ? [url path] : nil)];
 }
 
 - (id<MTLLibrary>)newLibraryWithData:(NSData *)data error:(NSError **)err
