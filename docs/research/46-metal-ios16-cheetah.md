@@ -460,6 +460,18 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   the per-command-buffer chunk BOs (the 1440x3120 tiler descriptor is ~320 KB), so the shim's monotonic
   VA arena fills up and its old mappings leave holes. A VA free-list in the shim (reuse a fully
   unmapped range) or a PanVK pool fix is the M5 prerequisite.
+* **The per-frame arena growth is PanVK pool leak, not mapping churn [repo-obs]:** the shim's new VA
+  free-list (reuse a fully unmapped range) changed nothing, and the close log shows only a single BO
+  closed in the whole 600-frame run (run cycle-20261206T234907Z, same arena curve 112.9/129.3/145.7/
+  162.1 MB). PanVK therefore keeps the per-command-buffer BOs alive (pool growth), and the crash is the
+  rare close of an old 16 KB BO whose range has a hole. Fixing this needs PanVK's command pool to
+  recycle (or a shim that maps all BOs from one arena BO); the gate stays at 200 frames.
+* **M5 shader path is precompiled like M3b:** `gen-ca-spv.py` translated the eleven QuartzCore
+  pipelines CA asked for (downsample_blur_vert_lph + {downsample_4,8,narrow_blur_7..27,
+  single_pass_blur_3}, path_blit_vert_lph + attachment_clear_frag_lph, std_vert1_lph +
+  home_affordance_base_lph, all BGRA8Unorm) into 14 SPIR-V modules (metal2vulkan, generic four-Float4
+  vertex descriptor, `spirv-val` PASS). The header is generated into out/ when `CA_METALLIB` and
+  `METAL2VULKAN` are set; the bundle-side table and real VkPipelines are the next step.
 * M5 next: CA/backboardd on the Metal device (allow-list), per-frame render into the display surface
   through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
   no split submit.
