@@ -350,6 +350,11 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   CSF stall the GPU doc lists as open problem 1 (M2 fill/copy and M3 compute complete; the
   graphics/tiler job stream is the one that hits it). The M4a code is in place; the render gate needs
   that kernel-side stall fixed before the triangle can be read back.
+* **Fix attempt 0457 (2026-12-06):** the dump's CS line (`cmd_ptr 0`, `req 0x501 / ack 0x1`, `JOB_RAW=0`) shows a
+  CS-level IRQ pending while 0425 serviced `cs_irq_ack` only inside the per-group loop gated on the CSG
+  `JOB_RAW` bit. 0457 acks `cs_irq_req` for every used group, services CSG events when pending even without
+  the raw bit, and rings the CSG doorbell in the 20 ms stall kick (the queue doorbell alone did not wake the
+  idle group). HARDWARE WRITER, unreviewed (rule 8); the M4a rerun is the hardware check.
 * M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
   Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
   point), and the present path must put the surface on the panel.

@@ -1,0 +1,96 @@
+Cheetah (2026-12-06): ack CS IRQs outside the CSG JOB_RAW bit and ring the CSG doorbell in the 20 ms kick.
+
+The M4a Metal render job (Vulkan graphics pipeline on PanVK) parked with the CS at cmd_ptr 0, CS req 0x501 / ack 0x1,
+JOB_RAW=0 while the ring held the job (extract 0xa8 insert 0x100, run cycle-20261206T113823Z). The dump shows the
+CS-level IRQ pending; 0425 serviced cs_irq_ack only inside the per-group loop gated on the CSG JOB_RAW bit, so a CS IRQ
+that arrives after that bit was cleared is never acked and the CS does not start. Service cs_irq_req for every used
+group, and service CSG events when they are pending even without the raw bit. The 20 ms stall kick now also rings the
+CSG doorbell (the csf_submit sequence); the queue doorbell alone did not wake the idle group.
+
+Reads/writes: cs_irq_req/ack (CSG 0x0C), CSG req/ack events, CSG doorbell req/ack, GLB doorbell, queue doorbells. All
+inside the existing csf.lock paths (csf_wait / csf_svc_thread); no new register or address. HARDWARE WRITER (0425 family),
+UNREVIEWED by another model family (AGENTS.md rule 8): local wip only. Host: the stack applies and the kernel builds; the
+M4a run is the hardware check.
+
+--- a/bsd/dev/sweet_mali_csf.c
++++ b/bsd/dev/sweet_mali_csf.c
+@@ -927,32 +927,43 @@
+ {
+ 	uint32_t raw = rr(G_JOB_RAW) & (0xFFu | JOB_INT_GLOBAL);
+ 
+-	if (raw == 0) {
+-		return;
+-	}
+-	(void)csf_w32(G_JOB_CLEAR, raw);
+-	if (raw & JOB_INT_GLOBAL) {
+-		uint32_t req = sh_rd(csf.in + GLB_IN_REQ), ack = sh_rd(csf.out + GLB_OUT_ACK);
+-
+-		if ((req ^ ack) & GLB_IDLE) {
+-			sh_wr(csf.in + GLB_IN_REQ, (req & ~GLB_IDLE) | (ack & GLB_IDLE));
+-			csf_glb_idle_acks++;
++	if (raw != 0) {
++		(void)csf_w32(G_JOB_CLEAR, raw);
++		if (raw & JOB_INT_GLOBAL) {
++			uint32_t req = sh_rd(csf.in + GLB_IN_REQ), ack = sh_rd(csf.out + GLB_OUT_ACK);
++
++			if ((req ^ ack) & GLB_IDLE) {
++				sh_wr(csf.in + GLB_IN_REQ, (req & ~GLB_IDLE) | (ack & GLB_IDLE));
++				csf_glb_idle_acks++;
++			}
+ 		}
+ 	}
+ 	for (unsigned i = 0; i < CORE_GROUPS; i++) {
+ 		struct csf_group *g = &csf_groups[i];
+-		uint32_t req, ack;
++		uint32_t req, ack, irq_req, irq_ack;
+ 
+-		if (!g->used || !(raw & (1u << g->slot))) {
++		if (!g->used) {
+ 			continue;
+ 		}
+-		sh_wr(g->csg_in + CSG_IN_CS_IRQ_ACK, sh_rd(g->csg_out + CSG_OUT_CS_IRQ_REQ));
++		/*
++		 * patch 0457 (cheetah M4 render stall): a CS that raised an IRQ (cs_irq_req) waits for the host's
++		 * cs_irq_ack even when the CSG JOB_RAW bit is already clear. 0425 gated both the CS IRQ ack and the CSG
++		 * event service on that bit, so the M4 render job stayed at cmd_ptr 0 with CS req 0x501 / ack 0x1 and
++		 * JOB_RAW=0 (run cycle-20261206T113823Z). Ack the CS IRQ for every used group.
++		 */
++		irq_req = sh_rd(g->csg_out + CSG_OUT_CS_IRQ_REQ);
++		irq_ack = sh_rd(g->csg_in + CSG_IN_CS_IRQ_ACK);
++		if (irq_req != irq_ack) {
++			sh_wr(g->csg_in + CSG_IN_CS_IRQ_ACK, irq_req);
++			csf_csg_events++;
++		}
+ 		req = sh_rd(g->csg_in + CSG_IN_REQ);
+ 		ack = sh_rd(g->csg_out + CSG_OUT_ACK);
+-		sh_wr(g->csg_in + CSG_IN_REQ, (req & ~CSG_EVT_MASK) | (ack & CSG_EVT_MASK));
+-		__builtin_arm_dmb(0x3);
+-		csf_ring_csg(g->slot);
+-		csf_csg_events++;
++		if (((req ^ ack) & CSG_EVT_MASK) || (raw & (1u << g->slot))) {
++			sh_wr(g->csg_in + CSG_IN_REQ, (req & ~CSG_EVT_MASK) | (ack & CSG_EVT_MASK));
++			__builtin_arm_dmb(0x3);
++			csf_ring_csg(g->slot);
++		}
+ 	}
+ }
+ 
+@@ -1091,6 +1102,18 @@
+ 			g->kick_since = mach_absolute_time();
+ 		} else if (g->submitted > g->kick_sync && mach_absolute_time() - g->kick_since >= kick_ns) {
+ 			(void)csf_w32(G_DOORBELL0 + (g->slot + 1u) * 0x10000u, 1);
++			/*
++			 * patch 0457: also ring the CSG doorbell (the csf_submit sequence). The M4 render job sat idle with the
++			 * queue doorbell alone; the group had to be woken through the CSG doorbell as well.
++			 */
++			{
++				uint32_t r = sh_rd(g->csg_in + CSG_IN_DOORBELL_REQ);
++
++				sh_wr(g->csg_in + CSG_IN_DOORBELL_REQ, (r & ~1u) |
++				    (~sh_rd(g->csg_out + CSG_OUT_DOORBELL_ACK) & 1u));
++				__builtin_arm_dmb(0x3);
++				csf_ring_csg(g->slot);
++			}
+ 			if (++csf_kicks <= 4 || (csf_kicks & 255) == 0) {
+ 				uint64_t fl_ns = 0;
+ 
