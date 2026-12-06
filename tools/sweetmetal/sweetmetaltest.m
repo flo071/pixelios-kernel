@@ -96,11 +96,75 @@ main(void)
 		}
 		smtl_log("newBufferWithBytes verified");
 
-		if (ok) {
-			smtl_log("RESULT: PASS Metal buffers and blit fill/copy work over PanVK (stage M2)");
-		} else {
+		if (!ok) {
 			smtl_log("RESULT: FAIL buffer contents after fill/copy");
+			return 1;
 		}
-		return ok ? 0 : 1;
+		smtl_log("M2 PASS: buffers and blit fill/copy");
+
+		/* Stage M3: compute. The bundle embeds the SPIR-V of m3.comp (data[i] = i*3+7); the
+		 * library/function names are the M3 mapping, the file path is not read yet. */
+		{
+			NSError *err = nil;
+			id<MTLLibrary> library;
+			id<MTLFunction> function;
+			id<MTLComputePipelineState> pipeline;
+			id<MTLBuffer> data;
+			id<MTLCommandBuffer> cb;
+			id<MTLComputeCommandEncoder> encoder;
+			uint32_t *words;
+			int m3_ok = 1;
+
+			library = [device newLibraryWithFile:@"/usr/local/lib/SweetMetal.bundle/sweet_m3.metallib"
+			    error:&err];
+			if (library == nil) {
+				smtl_log("RESULT: FAIL newLibraryWithFile");
+				return 1;
+			}
+			smtl_log("library functions: %s", [[[library functionNames] componentsJoinedByString:@","] UTF8String]);
+			function = [library newFunctionWithName:@"buf_i3p7"];
+			if (function == nil) {
+				smtl_log("RESULT: FAIL newFunctionWithName");
+				return 1;
+			}
+			pipeline = [device newComputePipelineStateWithFunction:function error:&err];
+			if (pipeline == nil) {
+				smtl_log("RESULT: FAIL newComputePipelineState");
+				return 1;
+			}
+			data = [device newBufferWithLength:64 * sizeof(uint32_t)
+			    options:MTLResourceStorageModeShared];
+			if (data == nil) {
+				smtl_log("RESULT: FAIL compute buffer");
+				return 1;
+			}
+			memset([data contents], 0, 64 * sizeof(uint32_t));
+			cb = [queue commandBuffer];
+			encoder = [cb computeCommandEncoder];
+			[encoder setComputePipelineState:pipeline];
+			[encoder setBuffer:data offset:0 atIndex:0];
+			[encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+			    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[encoder endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			smtl_log("compute status %d error %s", (int)[cb status],
+			    [cb error] != nil ? [[[cb error] description] UTF8String] : "none");
+			words = (uint32_t *)[data contents];
+			for (uint32_t i = 0; i < 64; i++) {
+				uint32_t want = i * 3u + 7u;
+				if (words[i] != want) {
+					smtl_log("compute: word %u is %u, expected %u", i, words[i], want);
+					m3_ok = 0;
+					break;
+				}
+			}
+			if (!m3_ok) {
+				smtl_log("RESULT: FAIL compute dispatch (stage M3)");
+				return 1;
+			}
+			smtl_log("RESULT: PASS Metal compute (buf[i]=i*3+7) over PanVK (stage M3)");
+		}
+		return 0;
 	}
 }

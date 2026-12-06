@@ -263,6 +263,33 @@ M2 is the first real Metal object layer: buffers, a queue, a command buffer and 
 * Teardown (`vkDestroyDevice`) remains the known EXC_GUARD; the M2 test does not destroy the device and
   records its result before process exit.
 
+### 4d. M3 start: pre-translated SPIR-V compute (2026-12-06)
+
+M3 has two halves. **M3a** is the Metal compute object graph over Vulkan with a **pre-translated**
+SPIR-V shader; **M3b** is the AIR -> SPIR-V translator that turns Apple's `.metallib`/AIR into SPIR-V.
+M3a is implemented first because it proves descriptors, dispatch, shader cores and read-back without
+the (large) translator dependency.
+
+* `tools/sweetmetal/m3.comp` is the gate shader: one 64-invocation workgroup, `data[i] = i*3+7`.
+  `build.sh` runs `glslangValidator -V --target-env vulkan1.2` and embeds the SPIR-V as
+  `sweet_m3_spv[]` in the bundle; `spirv-val` validates it on the host.
+* `sweet_vk` gained compute: `sweet_vk_compute_create` (shader module, one storage-buffer binding at
+  set 0/binding 0, pipeline layout, compute pipeline, descriptor pool/set), `_bind` (updates the
+  descriptor with the VkBuffer) and `_run` (bind pipeline/set, `vkCmdDispatch`, submit + wait).
+  Buffers now carry `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT` as well.
+* Metal classes: `SweetMTLLibrary` (`functionNames` = `buf_i3p7`), `SweetMTLFunction`,
+  `SweetMTLComputePipeline` and `SweetMTLComputeEncoder` (`setComputePipelineState:`,
+  `setBuffer:offset:atIndex:`, `dispatchThreadgroups:threadsPerThreadgroup:`). The device implements
+  `newLibraryWithFile:error:`, `newLibraryWithData:error:`, `newLibraryWithSource:options:error:` and
+  `newComputePipelineStateWithFunction:error:`; the library APIs do **not** read the file/source yet -
+  M3a uses the embedded SPIR-V and logs that.
+* The gate (`sweetmetaltest`): create the library/function/pipeline, a 64-word shared buffer, dispatch
+  1x1x1 groups of 64 threads, wait, and check every word equals `i*3+7`.
+
+The M3a device run is on the 300 s WDT cycle; the result is recorded below when it lands. The AIR
+translator (M3b) is the next large piece and can reuse the same Metal classes and `sweet_vk_compute_*`
+seam.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

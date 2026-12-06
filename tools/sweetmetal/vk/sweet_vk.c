@@ -161,6 +161,16 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(CmdFillBuffer, "vkCmdFillBuffer");
 	GET_DEV(CmdCopyBuffer, "vkCmdCopyBuffer");
 	GET_DEV(QueueSubmit, "vkQueueSubmit");
+	GET_DEV(CreateShaderModule, "vkCreateShaderModule");
+	GET_DEV(CreateDescriptorSetLayout, "vkCreateDescriptorSetLayout");
+	GET_DEV(CreatePipelineLayout, "vkCreatePipelineLayout");
+	GET_DEV(CreateComputePipelines, "vkCreateComputePipelines");
+	GET_DEV(CreateDescriptorPool, "vkCreateDescriptorPool");
+	GET_DEV(AllocateDescriptorSets, "vkAllocateDescriptorSets");
+	GET_DEV(UpdateDescriptorSets, "vkUpdateDescriptorSets");
+	GET_DEV(CmdBindPipeline, "vkCmdBindPipeline");
+	GET_DEV(CmdBindDescriptorSets, "vkCmdBindDescriptorSets");
+	GET_DEV(CmdDispatch, "vkCmdDispatch");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
 #undef GET_DEV
 
@@ -200,7 +210,8 @@ sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,
 
 	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	bci.size = size;
-	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+	    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	result = vk->CreateBuffer(vk->dev, &bci, NULL, buf);
 	if (result != VK_SUCCESS) {
@@ -333,4 +344,121 @@ sweet_vk_copy(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuffer 
 		sweet_vk_cmd_free(vk, cb);
 		return r;
 	}
+}
+
+int
+sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t bytes,
+    struct sweet_vk_compute *c)
+{
+	VkShaderModuleCreateInfo smci = { 0 };
+	VkDescriptorSetLayoutBinding binding = { 0 };
+	VkDescriptorSetLayoutCreateInfo dslci = { 0 };
+	VkPipelineLayoutCreateInfo plci = { 0 };
+	VkPipelineShaderStageCreateInfo stage = { 0 };
+	VkComputePipelineCreateInfo cpci = { 0 };
+	VkDescriptorPoolSize size = { 0 };
+	VkDescriptorPoolCreateInfo dpci = { 0 };
+	VkDescriptorSetAllocateInfo dsai = { 0 };
+	VkResult result;
+
+	memset(c, 0, sizeof(*c));
+	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	smci.codeSize = bytes;
+	smci.pCode = spv;
+	result = vk->CreateShaderModule(vk->dev, &smci, NULL, &c->module);
+	if (result != VK_SUCCESS) {
+		smtl_log("SWEET VK: vkCreateShaderModule -> %d", result);
+		return -1;
+	}
+	binding.binding = 0;
+	binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	binding.descriptorCount = 1;
+	binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	dslci.bindingCount = 1;
+	dslci.pBindings = &binding;
+	result = vk->CreateDescriptorSetLayout(vk->dev, &dslci, NULL, &c->set_layout);
+	if (result != VK_SUCCESS) {
+		return -1;
+	}
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	plci.setLayoutCount = 1;
+	plci.pSetLayouts = &c->set_layout;
+	result = vk->CreatePipelineLayout(vk->dev, &plci, NULL, &c->pipe_layout);
+	if (result != VK_SUCCESS) {
+		return -1;
+	}
+	stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	stage.module = c->module;
+	stage.pName = "main";
+	cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	cpci.stage = stage;
+	cpci.layout = c->pipe_layout;
+	result = vk->CreateComputePipelines(vk->dev, VK_NULL_HANDLE, 1, &cpci, NULL,
+	    &c->pipeline);
+	if (result != VK_SUCCESS) {
+		smtl_log("SWEET VK: vkCreateComputePipelines -> %d", result);
+		return -1;
+	}
+	size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	size.descriptorCount = 1;
+	dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	dpci.maxSets = 1;
+	dpci.poolSizeCount = 1;
+	dpci.pPoolSizes = &size;
+	result = vk->CreateDescriptorPool(vk->dev, &dpci, NULL, &c->pool);
+	if (result != VK_SUCCESS) {
+		return -1;
+	}
+	dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	dsai.descriptorPool = c->pool;
+	dsai.descriptorSetCount = 1;
+	dsai.pSetLayouts = &c->set_layout;
+	result = vk->AllocateDescriptorSets(vk->dev, &dsai, &c->set);
+	if (result != VK_SUCCESS) {
+		return -1;
+	}
+	return 0;
+}
+
+int
+sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf)
+{
+	VkDescriptorBufferInfo info = { 0 };
+	VkWriteDescriptorSet write = { 0 };
+
+	info.buffer = buf;
+	info.offset = 0;
+	info.range = VK_WHOLE_SIZE;
+	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	write.dstSet = c->set;
+	write.dstBinding = 0;
+	write.descriptorCount = 1;
+	write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	write.pBufferInfo = &info;
+	vk->UpdateDescriptorSets(vk->dev, 1, &write, 0, NULL);
+	return 0;
+}
+
+int
+sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
+    uint32_t gy, uint32_t gz)
+{
+	VkCommandBuffer cb = sweet_vk_cmd_begin(vk);
+	int r;
+
+	if (cb == VK_NULL_HANDLE) {
+		return -1;
+	}
+	vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
+	vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipe_layout,
+	    0, 1, &c->set, 0, NULL);
+	vk->CmdDispatch(cb, gx, gy, gz);
+	if (vk->EndCommandBuffer(cb) != VK_SUCCESS) {
+		return -1;
+	}
+	r = sweet_vk_cmd_submit(vk, cb);
+	sweet_vk_cmd_free(vk, cb);
+	return r;
 }

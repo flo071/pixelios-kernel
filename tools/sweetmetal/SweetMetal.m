@@ -35,6 +35,7 @@
 
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
+#include "sweet_m3_spv.h"
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
@@ -153,6 +154,35 @@ sweet_device_vk(id self)
 @end
 
 @class SweetMTLBlitEncoder;
+@class SweetMTLComputeEncoder;
+
+@interface SweetMTLFunction : SweetForward <MTLFunction> {
+@public
+	struct sweet_vk *vk;
+	id dev;
+	NSString *name;
+}
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v name:(NSString *)n;
+@end
+
+@interface SweetMTLLibrary : SweetForward <MTLLibrary> {
+	struct sweet_vk *vk;
+	id dev;
+	NSString *label;
+}
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
+@end
+
+@interface SweetMTLComputePipeline : SweetForward <MTLComputePipelineState> {
+@public
+	struct sweet_vk *vk;
+	id dev;
+	NSString *label;
+	struct sweet_vk_compute compute;
+	int created;
+}
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
+@end
 
 @interface SweetMTLCommandBuffer : SweetForward <MTLCommandBuffer> {
 @public
@@ -165,11 +195,24 @@ sweet_device_vk(id self)
 	NSError *error;
 	NSMutableArray *handlers;
 	NSString *label;
+	id pipeline;
+	id buffer;
+	NSUInteger buffer_offset;
+	MTLSize groups;
+	MTLSize threads;
+	int has_compute;
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
 @end
 
 @interface SweetMTLBlitEncoder : SweetForward <MTLBlitCommandEncoder> {
+	SweetMTLCommandBuffer *command;
+	int ended;
+}
+- (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd;
+@end
+
+@interface SweetMTLComputeEncoder : SweetForward <MTLComputeCommandEncoder> {
 	SweetMTLCommandBuffer *command;
 	int ended;
 }
@@ -307,6 +350,15 @@ sweet_device_vk(id self)
 	return [[[SweetMTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease];
 }
 
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder
+{
+	if (committed) {
+		return nil;
+	}
+	has_compute = 1;
+	return [[[SweetMTLComputeEncoder alloc] initWithCommandBuffer:self] autorelease];
+}
+
 - (void)enqueue {}
 
 - (void)commit
@@ -315,6 +367,23 @@ sweet_device_vk(id self)
 		return;
 	}
 	committed = 1;
+	if (has_compute && pipeline != nil && buffer != nil) {
+		SweetMTLComputePipeline *p = (SweetMTLComputePipeline *)pipeline;
+		SweetMTLBuffer *b = (SweetMTLBuffer *)buffer;
+
+		if (!p->created ||
+		    sweet_vk_compute_bind(vk, &p->compute, b->buf) != 0 ||
+		    sweet_vk_compute_run(vk, &p->compute, groups.width, groups.height,
+		    groups.depth) != 0) {
+			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:3 userInfo:nil];
+			smtl_log("MTLCommandBuffer: compute dispatch failed");
+		} else {
+			smtl_log("MTLCommandBuffer: compute dispatch %lux%lux%lu done (threads %lux%lux%lu)",
+			    (unsigned long)groups.width, (unsigned long)groups.height,
+			    (unsigned long)groups.depth, (unsigned long)threads.width,
+			    (unsigned long)threads.height, (unsigned long)threads.depth);
+		}
+	}
 	completed = 1;
 	smtl_log("MTLCommandBuffer: commit %s", error == nil ? "Completed" : "Failed");
 	for (id handler in handlers) {
@@ -403,6 +472,133 @@ sweet_device_vk(id self)
 	ended = 1;
 }
 
+- (void)updateFence:(id<MTLFence>)fence { (void)fence; }
+- (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
+
+@end
+
+
+@implementation SweetMTLFunction
+
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v name:(NSString *)n
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vk = v;
+		name = [n copy];
+	}
+	return self;
+}
+
+- (void)dealloc { [name release]; [dev release]; [super dealloc]; }
+- (NSString *)name { return name; }
+- (MTLFunctionType)functionType { return MTLFunctionTypeKernel; }
+- (id<MTLDevice>)device { return dev; }
+
+@end
+
+@implementation SweetMTLLibrary
+
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vk = v;
+	}
+	return self;
+}
+
+- (void)dealloc { [label release]; [dev release]; [super dealloc]; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+
+- (NSArray<NSString *> *)functionNames
+{
+	return @[@"buf_i3p7"];
+}
+
+- (id<MTLFunction>)newFunctionWithName:(NSString *)n
+{
+	if (n == nil || ![n isEqualToString:@"buf_i3p7"]) {
+		smtl_log("MTLLibrary: no function \"%s\" (M3 has buf_i3p7)",
+		    n != nil ? [n UTF8String] : "(nil)");
+		return nil;
+	}
+	return [[SweetMTLFunction alloc] initWithDevice:dev vk:vk name:n];
+}
+
+- (id<MTLFunction>)newFunctionWithName:(NSString *)n constantValues:(id)values
+    error:(NSError **)err
+{
+	(void)values;
+	(void)err;
+	return [self newFunctionWithName:n];
+}
+
+@end
+
+@implementation SweetMTLComputePipeline
+
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vk = v;
+	}
+	return self;
+}
+
+- (void)dealloc { [label release]; [dev release]; [super dealloc]; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return 64; }
+- (NSUInteger)threadExecutionWidth { return 64; }
+
+@end
+
+@implementation SweetMTLComputeEncoder
+
+- (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd
+{
+	self = [super init];
+	if (self != nil) {
+		command = [cmd retain];
+	}
+	return self;
+}
+
+- (void)dealloc { [command release]; [super dealloc]; }
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state
+{
+	[command->pipeline release];
+	command->pipeline = [state retain];
+}
+
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index != 0) {
+		smtl_log("MTLComputeEncoder: only buffer index 0 is supported (got %lu)",
+		    (unsigned long)index);
+		return;
+	}
+	[command->buffer release];
+	command->buffer = [buffer retain];
+	command->buffer_offset = offset;
+}
+
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
+{
+	command->groups = groups;
+	command->threads = threads;
+}
+
+- (void)endEncoding { ended = 1; }
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }
 - (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
 
@@ -793,6 +989,73 @@ sweet_client_allowed(const char *name)
 	}
 	return [[SweetMTLBuffer alloc] initWithDevice:self vk:vk length:length
 	    options:options bytes:bytes];
+}
+
+- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)err
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	(void)err;
+	if (vk == NULL) {
+		return nil;
+	}
+	smtl_log("newLibraryWithFile: %s (M3 uses the embedded SPIR-V; the file is not read)",
+	    path != nil ? [path UTF8String] : "(nil)");
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
+}
+
+- (id<MTLLibrary>)newLibraryWithData:(NSData *)data error:(NSError **)err
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	(void)data;
+	(void)err;
+	if (vk == NULL) {
+		return nil;
+	}
+	smtl_log("newLibraryWithData: M3 uses the embedded SPIR-V");
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
+}
+
+- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
+    error:(NSError **)err
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	(void)source;
+	(void)options;
+	(void)err;
+	if (vk == NULL) {
+		return nil;
+	}
+	smtl_log("newLibraryWithSource: M3 has no MSL compiler; using the embedded SPIR-V");
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function
+    error:(NSError **)err
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	SweetMTLComputePipeline *pipeline;
+
+	(void)err;
+	if (vk == NULL || function == nil) {
+		return nil;
+	}
+	pipeline = [[SweetMTLComputePipeline alloc] initWithDevice:self vk:vk];
+	if (pipeline == nil) {
+		return nil;
+	}
+	if (sweet_vk_compute_create(vk, sweet_m3_spv, sweet_m3_spv_size,
+	    &pipeline->compute) != 0) {
+		smtl_log("newComputePipelineState: Vulkan pipeline create failed");
+		[pipeline release];
+		return nil;
+	}
+	pipeline->created = 1;
+	smtl_log("newComputePipelineState: M3 pipeline (%s) ready",
+	    [[function name] UTF8String]);
+	return pipeline;
 }
 
 - (void)initLimits

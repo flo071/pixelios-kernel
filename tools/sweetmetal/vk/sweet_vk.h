@@ -41,6 +41,16 @@ struct sweet_vk {
 	PFN_vkCmdFillBuffer CmdFillBuffer;
 	PFN_vkCmdCopyBuffer CmdCopyBuffer;
 	PFN_vkQueueSubmit QueueSubmit;
+	PFN_vkCreateShaderModule CreateShaderModule;
+	PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout;
+	PFN_vkCreatePipelineLayout CreatePipelineLayout;
+	PFN_vkCreateComputePipelines CreateComputePipelines;
+	PFN_vkCreateDescriptorPool CreateDescriptorPool;
+	PFN_vkAllocateDescriptorSets AllocateDescriptorSets;
+	PFN_vkUpdateDescriptorSets UpdateDescriptorSets;
+	PFN_vkCmdBindPipeline CmdBindPipeline;
+	PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
+	PFN_vkCmdDispatch CmdDispatch;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
 };
 
@@ -57,6 +67,22 @@ void sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory m
 VkCommandBuffer sweet_vk_cmd_begin(struct sweet_vk *vk);
 int sweet_vk_cmd_submit(struct sweet_vk *vk, VkCommandBuffer cb);
 void sweet_vk_cmd_free(struct sweet_vk *vk, VkCommandBuffer cb);
+
+/* One compute pipeline with a single storage-buffer binding 0, plus its descriptor set. */
+struct sweet_vk_compute {
+	VkShaderModule module;
+	VkDescriptorSetLayout set_layout;
+	VkPipelineLayout pipe_layout;
+	VkPipeline pipeline;
+	VkDescriptorPool pool;
+	VkDescriptorSet set;
+};
+
+int sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t bytes,
+    struct sweet_vk_compute *c);
+int sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf);
+int sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
+    uint32_t gy, uint32_t gz);
 
 /* Synchronous transfer commands (submit + vkQueueWaitIdle). 0 on success. */
 int sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size,
