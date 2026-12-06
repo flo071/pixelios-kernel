@@ -167,6 +167,9 @@ half is done and committed; the device run is the remaining step.
   * **0008** accepts the 16-byte Mach-O `LC_UUID` as the build id (`panvk_CreateInstance` required a
     20-byte GNU SHA1 note; Darwin's `util/build_id.c` returns the UUID, so every instance creation
     failed with `VK_ERROR_INITIALIZATION_FAILED`). Found by the first device run, see below.
+  * **0009** stops compiling the weak `darwin_drm_weak.c` ENOSYS stubs into the ICD: they are defined
+    inside the dylib, so dyld binds PanVK's `drm*` calls to them instead of the strong shim in the
+    embedding app, and every physical device is skipped as incompatible. Found by the second run.
 * The driver builds as `libvulkan_panfrost.dylib` (20.9 MB, arm64, `ldid -S`) and exports
   `vk_icdGetInstanceProcAddr`; `tools/sweetmetal/vk/sweetvktest` opens it directly (no Vulkan loader),
   enumerates the physical device, prints its properties and creates a `VkDevice` with one queue.
@@ -177,13 +180,16 @@ half is done and committed; the device run is the remaining step.
   including the cached launchd plist), the job ran, and the test logged
   `ICD dlopen(/usr/local/lib/libvulkan_panfrost.dylib) ok`, `start ... opening the CSF user client`, then
   `vkCreateInstance(1.2) -> -3 VK_ERROR_INITIALIZATION_FAILED`. That is patch 0008's build-id guard, not
-  a GPU/panthor failure: the dylib loads and its `drm*` symbols resolve from the test. The fixed dylib,
-  the test overlay and the boot image are staged in `~/pixelios-artifacts/sweetvk-2026-12-06/`; the
-  second run needs the phone back in fastboot.
-* What the second run must show: `vkCreateInstance -> VK_SUCCESS`, one physical device named
-  `Mali-G710`, then `vkCreateDevice -> VK_SUCCESS`. `VK_ERROR_INCOMPATIBLE_DRIVER` means PanVK refused
-  the model or `sweet_drm_csf` did not answer the DEV_QUERY; no physical device means the fake DRM
-  device or the user client failed.
+  a GPU/panthor failure.
+* **Second device run 2026-12-06 (`m1b-20261206T083449Z`) [repo-obs]:** `vkCreateInstance` returns
+  `VK_SUCCESS` (`MESA: info: Created an instance`), but `vkEnumeratePhysicalDevices` returns 0 devices:
+  the ICD's internal weak `drmGetVersion`/`drmIoctl` stubs shadow the test's strong shim, so
+  `pan_kmod_dev_create` fails and the device is skipped as incompatible. Patch 0009 removes those weak
+  definitions from the Vulkan build; after that the dylib has undefined `drm*` symbols again (the test
+  supplied them at load in the first run too). The next run is staged.
+* What the next run must show: one physical device named `Mali-G710`, then `vkCreateDevice ->
+  VK_SUCCESS`. `VK_ERROR_INCOMPATIBLE_DRIVER` means PanVK refused the model or `sweet_drm_csf` did not
+  answer the DEV_QUERY; no physical device means the fake DRM device or the user client failed.
 
 The M1 run needs a launchd job, and this root's launchd only reads the monolithic cached plist, so the
 overlay carries a patched copy of the **flashed root's** `System/Library/xpc/launchd.plist`

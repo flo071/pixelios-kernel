@@ -13,7 +13,7 @@ enumerates the fake DRM device, creates a `VkDevice` with one queue and destroys
 
 | File | What |
 |---|---|
-| `setup-mesa.sh` | creates the PanVK worktree under the local artifacts root (a worktree of the patched Mesa 26.3.1 that the userland Mesa build made), applies this repo's 0004-0008 port patches (next rows), configures the Vulkan build dir |
+| `setup-mesa.sh` | creates the PanVK worktree under the local artifacts root (a worktree of the patched Mesa 26.3.1 that the userland Mesa build made), applies this repo's 0004-0009 port patches (next rows), configures the Vulkan build dir |
 | `build-vk.sh` | builds `libvulkan_panfrost.dylib` (heavy: run under `tools/heavy-job`), compiles the test, links it, stages the overlay tree |
 | `panvk_drm_devices.c` | the libdrm device enumeration PanVK needs: one fake device whose render node is `/dev/null` (the fd is only a token; `sweet_drm_csf` emulates every panthor ioctl) |
 | `sweetvktest.c` | the M1 test: `vkCreateInstance`, physical device, properties, queue family, `vkCreateDevice` |
@@ -22,6 +22,7 @@ enumerates the fake DRM device, creates a `VkDevice` with one queue and destroys
 | mesa/0006 | the Linux-only sysmacros header is guarded on Apple |
 | mesa/0007 | Darwin link with `-undefined dynamic_lookup` (the drm shim lives in the embedding app) |
 | mesa/0008 | accept the 16-byte Mach-O `LC_UUID` as the build id (first device run found the 20-byte GNU-note guard) |
+| mesa/0009 | keep the weak libdrm stubs out of the ICD (they shadow the app's strong shim; second run found it) |
 
 ## Build (host only, no phone)
 

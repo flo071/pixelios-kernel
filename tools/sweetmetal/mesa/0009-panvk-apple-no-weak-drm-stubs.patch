@@ -1,0 +1,26 @@
+PanVK on iOS (stage M1, docs/research/46): no weak libdrm stubs inside the ICD.
+
+darwin_drm_weak.c provides weak ENOSYS definitions so Mesa host tools link. It is compiled into
+libpankmod_lib, which the Vulkan ICD links; dyld then binds PanVK drm* calls to those weak definitions
+inside the dylib instead of the strong shim in the embedding app, so pan_kmod_dev_create fails and every
+physical device is skipped as incompatible (observed on cheetah: run m1b-20261206T083449Z, instance OK,
+enumerate 0). A Vulkan build must leave those symbols undefined for the app to provide.
+
+diff --git a/src/panfrost/lib/kmod/meson.build b/src/panfrost/lib/kmod/meson.build
+--- a/src/panfrost/lib/kmod/meson.build
++++ b/src/panfrost/lib/kmod/meson.build
+@@ -11,8 +11,12 @@ libpankmod_lib_code = [
+ ]
+ 
+ if get_option('darwin-drm')
+-  # weak ENOSYS stand-ins for the fake libdrm, so host tools link
+-  libpankmod_lib_code += '../../darwin_drm/darwin_drm_weak.c'
++  # Weak ENOSYS stand-ins for the fake libdrm, so host tools link. A Vulkan ICD is loaded by an app
++  # that provides the strong shim; keeping the weak definitions inside the ICD shadows them (the GPU
++  # is then skipped as incompatible, observed on cheetah: run m1b-20261206T083449Z).
++  if 'panfrost' not in get_option('vulkan-drivers')
++    libpankmod_lib_code += '../../darwin_drm/darwin_drm_weak.c'
++  endif
+ endif
+ 
+ if with_panfrost_vdrm

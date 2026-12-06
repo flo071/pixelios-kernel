@@ -108,6 +108,7 @@ class T(unittest.TestCase):
             "0006": ("sysmacros", "#ifndef __APPLE__"),
             "0007": ("dynamic_lookup", "panvk_link_args"),
             "0008": ("build_id_len", "LC_UUID"),
+            "0009": ("darwin_drm_weak", "vulkan-drivers"),
         }
         for num, needles in patches.items():
             names = [n for n in os.listdir(mesa) if n.startswith(num + "-")]
