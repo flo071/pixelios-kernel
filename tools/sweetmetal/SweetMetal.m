@@ -26,6 +26,7 @@
  * window server, which is why stage M0 must not reach it.
  */
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -33,6 +34,7 @@
 #include <dlfcn.h>
 
 #include "sweetmetal_log.h"
+#include "vk/sweet_vk.h"
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
@@ -47,6 +49,8 @@ static char smtl_owner_key;
 @interface SweetOwner : NSObject {
 @public
 	uint64_t registry;
+	struct sweet_vk vk;	/* stage M2: instance/device/queue/pool, opened lazily for allowed clients */
+	int vk_ok;
 }
 @end
 @implementation SweetOwner
@@ -58,6 +62,14 @@ sweet_owner_registry(id self)
 	SweetOwner *owner = (SweetOwner *)objc_getAssociatedObject(self, &smtl_owner_key);
 
 	return owner != nil ? owner->registry : 0;
+}
+
+static struct sweet_vk *
+sweet_device_vk(id self)
+{
+	SweetOwner *owner = (SweetOwner *)objc_getAssociatedObject(self, &smtl_owner_key);
+
+	return (owner != NULL && owner->vk_ok) ? &owner->vk : NULL;
 }
 
 /*
@@ -109,10 +121,312 @@ sweet_owner_registry(id self)
 	}
 }
 
-- (void)doesNotRecognizeSelector:(SEL)sel
-{
-	smtl_log("unimplemented %s", sel_getName(sel));
+@end
+
+/*
+ * Stage M2 objects: buffer, command queue, command buffer and blit encoder over Vulkan. They are
+ * plain NSObject subclasses that declare the public MTL protocols; private selectors fall through
+ * SweetForward (log + zero), so no private Metal base class is needed for the transfer path.
+ */
+
+@interface SweetMTLBuffer : SweetForward <MTLBuffer> {
+@public
+	struct sweet_vk *vk;
+	id dev;
+	NSString *label;
+	VkBuffer buf;
+	VkDeviceMemory mem;
+	void *map;
+	NSUInteger length;
+	NSUInteger options;
 }
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v length:(NSUInteger)len
+    options:(NSUInteger)opts bytes:(const void *)bytes;
+@end
+
+@interface SweetMTLQueue : SweetForward <MTLCommandQueue> {
+	struct sweet_vk *vk;
+	id dev;
+	NSString *label;
+}
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
+@end
+
+@class SweetMTLBlitEncoder;
+
+@interface SweetMTLCommandBuffer : SweetForward <MTLCommandBuffer> {
+@public
+	struct sweet_vk *vk;
+	id dev;
+	VkCommandBuffer cb;
+	int recording;
+	int committed;
+	int completed;
+	NSError *error;
+	NSMutableArray *handlers;
+	NSString *label;
+}
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
+@end
+
+@interface SweetMTLBlitEncoder : SweetForward <MTLBlitCommandEncoder> {
+	SweetMTLCommandBuffer *command;
+	int ended;
+}
+- (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd;
+@end
+
+@implementation SweetMTLBuffer
+
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v length:(NSUInteger)len
+    options:(NSUInteger)opts bytes:(const void *)bytes
+{
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	dev = [d retain];
+	vk = v;
+	length = len;
+	options = opts;
+	if (len == 0 || len > (1u << 30)) {
+		smtl_log("MTLBuffer: bad length %lu", (unsigned long)len);
+		[self release];
+		return nil;
+	}
+	if (sweet_vk_buffer_create(vk, len, &buf, &mem, &map) != 0) {
+		smtl_log("MTLBuffer: VkBuffer %lu failed", (unsigned long)len);
+		[self release];
+		return nil;
+	}
+	if (bytes != NULL) {
+		memcpy(map, bytes, len);
+	}
+	smtl_log("MTLBuffer: %lu bytes, VkBuffer %p mapped %p", (unsigned long)len,
+	    (void *)buf, map);
+	return self;
+}
+
+- (void)dealloc
+{
+	if (vk != NULL) {
+		sweet_vk_buffer_destroy(vk, buf, mem);
+	}
+	[label release];
+	[dev release];
+	[super dealloc];
+}
+
+- (NSUInteger)length { return length; }
+- (void *)contents { return map; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
+- (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
+- (void)didModifyRange:(NSRange)range { (void)range; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+	(void)state;
+	return MTLPurgeableStateNonVolatile;
+}
+
+@end
+
+@implementation SweetMTLQueue
+
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vk = v;
+	}
+	return self;
+}
+
+- (void)dealloc { [label release]; [dev release]; [super dealloc]; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+- (void)insertDebugCaptureBoundary {}
+- (id<MTLCommandBuffer>)commandBuffer
+{
+	return [[[SweetMTLCommandBuffer alloc] initWithDevice:dev vk:vk] autorelease];
+}
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences
+{
+	return [self commandBuffer];
+}
+
+@end
+
+@implementation SweetMTLCommandBuffer
+
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vk = v;
+		handlers = [[NSMutableArray alloc] init];
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[handlers release];
+	[error release];
+	[label release];
+	[dev release];
+	[super dealloc];
+}
+
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+- (MTLCommandBufferStatus)status
+{
+	if (completed) {
+		return MTLCommandBufferStatusCompleted;
+	}
+	return committed ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusNotEnqueued;
+}
+- (NSError *)error { return error; }
+
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder
+{
+	if (committed) {
+		return nil;
+	}
+	if (cb == VK_NULL_HANDLE) {
+		cb = sweet_vk_cmd_begin(vk);
+		if (cb == VK_NULL_HANDLE) {
+			smtl_log("MTLCommandBuffer: could not begin a Vulkan command buffer");
+			return nil;
+		}
+		recording = 1;
+	}
+	return [[[SweetMTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease];
+}
+
+- (void)enqueue {}
+
+- (void)commit
+{
+	if (committed) {
+		return;
+	}
+	if (recording) {
+		if (vk->EndCommandBuffer(cb) != VK_SUCCESS) {
+			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:1 userInfo:nil];
+		}
+		recording = 0;
+	}
+	committed = 1;
+	if (cb != VK_NULL_HANDLE && error == nil) {
+		if (sweet_vk_cmd_submit(vk, cb) != 0) {
+			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:2 userInfo:nil];
+		}
+	}
+	completed = 1;
+	smtl_log("MTLCommandBuffer: commit %s", error == nil ? "Completed" : "Failed");
+	for (id handler in handlers) {
+		void (^block)(id<MTLCommandBuffer>) = handler;
+		block(self);
+	}
+	[handlers removeAllObjects];
+}
+
+- (void)waitUntilCompleted
+{
+	if (!committed) {
+		[self commit];
+	}
+	completed = 1;
+}
+
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block
+{
+	if (block == nil) {
+		return;
+	}
+	[handlers addObject:[block copy]];
+	if (completed) {
+		block(self);
+		[handlers removeAllObjects];
+	}
+}
+
+@end
+
+@implementation SweetMTLBlitEncoder
+
+- (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd
+{
+	self = [super init];
+	if (self != nil) {
+		command = [cmd retain];
+	}
+	return self;
+}
+
+- (void)dealloc { [command release]; [super dealloc]; }
+
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
+{
+	SweetMTLBuffer *b = (SweetMTLBuffer *)buffer;
+	uint32_t pattern = (uint32_t)value * 0x01010101u;
+
+	if (command == nil || command->cb == VK_NULL_HANDLE ||
+	    ![b isKindOfClass:[SweetMTLBuffer class]] ||
+	    range.location + range.length > b->length || (range.length & 3)) {
+		smtl_log("MTLBlitEncoder: fillBuffer refused (range %lu+%lu)",
+		    (unsigned long)range.location, (unsigned long)range.length);
+		return;
+	}
+	command->vk->CmdFillBuffer(command->cb, b->buf, range.location, range.length, pattern);
+	sweet_vk_cmd_barrier(command->vk, command->cb);
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)source sourceOffset:(NSUInteger)source_offset
+    toBuffer:(id<MTLBuffer>)destination destinationOffset:(NSUInteger)destination_offset
+    size:(NSUInteger)size
+{
+	SweetMTLBuffer *s = (SweetMTLBuffer *)source;
+	SweetMTLBuffer *d = (SweetMTLBuffer *)destination;
+	VkBufferCopy region = { 0 };
+
+	if (command == nil || command->cb == VK_NULL_HANDLE ||
+	    ![s isKindOfClass:[SweetMTLBuffer class]] ||
+	    ![d isKindOfClass:[SweetMTLBuffer class]] ||
+	    source_offset + size > s->length || destination_offset + size > d->length) {
+		smtl_log("MTLBlitEncoder: copy refused (%lu bytes)", (unsigned long)size);
+		return;
+	}
+	region.srcOffset = source_offset;
+	region.dstOffset = destination_offset;
+	region.size = size;
+	command->vk->CmdCopyBuffer(command->cb, s->buf, d->buf, 1, &region);
+	sweet_vk_cmd_barrier(command->vk, command->cb);
+}
+
+- (void)endEncoding
+{
+	if (command != nil && !ended) {
+		if (command->recording) {
+			command->vk->EndCommandBuffer(command->cb);
+			command->recording = 0;
+		}
+		ended = 1;
+	}
+}
+
+- (void)updateFence:(id<MTLFence>)fence { (void)fence; }
+- (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
 
 @end
 
@@ -220,7 +534,19 @@ sweet_client_allowed(const char *name)
 		    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		[owner release];
 	}
-	smtl_log("device up: registryID %llu, discovery/census only (no queue, no drawing)",
+	{
+		SweetOwner *owner = (SweetOwner *)objc_getAssociatedObject(self, &smtl_owner_key);
+
+		if (owner == NULL ||
+		    sweet_vk_open(&owner->vk, "/usr/local/lib/libvulkan_panfrost.dylib") != 0) {
+			smtl_log("Vulkan device open failed; refusing the Metal device");
+			[self release];
+			return nil;
+		}
+		owner->vk_ok = 1;
+		smtl_log("Vulkan device open (M2 transfer path)");
+	}
+	smtl_log("device up: registryID %llu, M2 transfer path (buffers/queue/blit)",
 	    (unsigned long long)registry);
 	return self;
 }
@@ -448,33 +774,47 @@ sweet_client_allowed(const char *name)
 /* M0 creates nothing. Each of these logs once so the next stage knows the call order. */
 - (id)newCommandQueue
 {
-	smtl_log("newCommandQueue refused (M0 has no queue implementation)");
-	return nil;
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	if (vk == NULL) {
+		smtl_log("newCommandQueue: no Vulkan device");
+		return nil;
+	}
+	smtl_log("newCommandQueue: M2 queue");
+	return [[SweetMTLQueue alloc] initWithDevice:self vk:vk];
 }
 
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count
 {
-	(void)count;
-	smtl_log("newCommandQueueWithMaxCommandBufferCount refused (M0)");
-	return nil;
+	if (count == 0) {
+		return nil;
+	}
+	return [self newCommandQueue];
 }
 
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	(void)length;
-	(void)options;
-	smtl_log("newBufferWithLength:options: refused (M0)");
-	return nil;
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	if (vk == NULL) {
+		smtl_log("newBufferWithLength: no Vulkan device");
+		return nil;
+	}
+	return [[SweetMTLBuffer alloc] initWithDevice:self vk:vk length:length
+	    options:options bytes:NULL];
 }
 
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length
     options:(NSUInteger)options
 {
-	(void)bytes;
-	(void)length;
-	(void)options;
-	smtl_log("newBufferWithBytes:length:options: refused (M0)");
-	return nil;
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	if (vk == NULL || bytes == NULL) {
+		smtl_log("newBufferWithBytes: no Vulkan device or no bytes");
+		return nil;
+	}
+	return [[SweetMTLBuffer alloc] initWithDevice:self vk:vk length:length
+	    options:options bytes:bytes];
 }
 
 - (void)initLimits

@@ -13,10 +13,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 A=${PIXELIOS_ARTIFACTS:-$HOME/pixelios-artifacts}
 IOS=$A/localbuild/theos/sdks/iPhoneOS16.5.sdk
 TC=$A/localbuild/theos/toolchain/linux/iphone/bin
+M=$A/mesa
+VKINC=(-I"$M/src-ios-vk/include" -I"$M/src-ios-vk/src/panfrost/darwin_drm")
+SHIM=$M/dylib/sweet_drm_csf.o
 
 CC=${CC:-/usr/bin/clang-21}
 [ -x "$CC" ] || CC=$(command -v clang || true)
-for need in "$CC" "$TC/ld" "$TC/ldid" "$IOS/System/Library/Frameworks/Foundation.framework"; do
+for need in "$CC" "$TC/ld" "$TC/ldid" "$IOS/System/Library/Frameworks/Foundation.framework" "$M/src-ios-vk/include/vulkan/vulkan.h" "$SHIM"; do
 	if [ ! -e "$need" ]; then
 		echo "RESULT: FAIL missing $need (set PIXELIOS_ARTIFACTS or CC)" >&2
 		exit 2
@@ -29,8 +32,11 @@ O=$here/out
 rm -rf "$O"
 mkdir -p "$O/SweetMetal.bundle"
 
-"$CC" "${CF[@]}" -dynamiclib -install_name /usr/local/lib/SweetMetal.bundle/SweetMetal \
-	-o "$O/SweetMetal.bundle/SweetMetal" "$here/SweetMetal.m" -framework Foundation -lobjc
+"$CC" "${CF[@]}" "${VKINC[@]}" -dynamiclib \
+	-install_name /usr/local/lib/SweetMetal.bundle/SweetMetal \
+	-o "$O/SweetMetal.bundle/SweetMetal" "$here/SweetMetal.m" "$here/vk/sweet_vk.c" \
+	"$here/vk/panvk_drm_devices.c" "$SHIM" \
+	-framework Foundation -framework IOKit -framework CoreFoundation -lc++ -lz -lobjc
 cp "$here/Info.plist" "$O/SweetMetal.bundle/Info.plist"
 
 "$CC" "${CF[@]}" -o "$O/sweetmetaltest" "$here/sweetmetaltest.m" \

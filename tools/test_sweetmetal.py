@@ -61,8 +61,10 @@ class T(unittest.TestCase):
         self.assertIn('"MTLDevice", "MTLDeviceSPI"', self.plugin)
         self.assertIn("(IMP)_objc_msgForward", self.plugin)
         self.assertIn("forwardInvocation:", self.plugin)
-        # Never call the private base initialiser: the base layout is private.
-        self.assertNotIn("[super init]", self.plugin)
+        # The runtime device class must never call the private base initialiser. The M2 resource
+        # classes are plain NSObject subclasses and may call it, so check only the device donor.
+        device = self.plugin.split("@implementation SweetDeviceMethods", 1)[1].split("@end", 1)[0]
+        self.assertNotIn("[super init]", device)
         self.assertIn("initWithAcceleratorPort:(uint32_t)port", self.plugin)
         for hook in ("initLimits", "initFeatureQueries"):
             self.assertIn("- (void)%s" % hook, self.plugin)

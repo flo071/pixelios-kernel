@@ -34,7 +34,8 @@ JOB = {
     "RunAtLoad": True,
     "StandardOutPath": "/dev/console",
     "StandardErrorPath": "/dev/console",
-    "EnvironmentVariables": {"OS_ACTIVITY_DT_MODE": "YES", "CFLOG_FORCE_STDERR": "1"},
+    "EnvironmentVariables": {"OS_ACTIVITY_DT_MODE": "YES", "CFLOG_FORCE_STDERR": "1",
+                             "PANVK_DEBUG": "startup"},
 }
 
 
@@ -52,9 +53,10 @@ def main():
     src = os.path.join(here, "out")
     bundle = os.path.join(src, "SweetMetal.bundle")
     test = os.path.join(src, "sweetmetaltest")
-    for need in (os.path.join(bundle, "SweetMetal"), os.path.join(bundle, "Info.plist"), test):
+    vk = os.path.join(here, "vk", "out", "libvulkan_panfrost.dylib")
+    for need in (os.path.join(bundle, "SweetMetal"), os.path.join(bundle, "Info.plist"), test, vk):
         if not os.path.isfile(need):
-            die("missing %s (run tools/sweetmetal/build.sh first)" % need)
+            die("missing %s (run tools/sweetmetal/build.sh and tools/sweetmetal/vk/build-vk.sh first)" % need)
 
     out = os.path.abspath(a.out)
     if out in ("/", os.path.expanduser("~")):
@@ -68,6 +70,7 @@ def main():
         os.makedirs(path, exist_ok=True)
     shutil.copy2(test, os.path.join(out, "usr/local/bin/sweetmetaltest"))
     os.chmod(os.path.join(out, "usr/local/bin/sweetmetaltest"), 0o755)
+    shutil.copy2(vk, os.path.join(out, "usr/local/lib/libvulkan_panfrost.dylib"))
     with open(os.path.join(out, "usr/local/etc/sweetmetal-clients"), "w") as f:
         f.write("# processes that may see the stage-M0 Metal device (one name per line)\n")
         f.write("sweetmetaltest\n")

@@ -234,6 +234,29 @@ overlay carries a patched copy of the **flashed root's** `System/Library/xpc/lau
 (`tools/sweetmetal/vk/make-overlay.py`); `sweetdev=restore` with the same archive reverts it. The
 standard image README's warning about stale plists applies: never build that copy from an older root.
 
+### 4c. M2 implementation (transfer-only Metal, 2026-12-06)
+
+M2 is the first real Metal object layer: buffers, a queue, a command buffer and a blit encoder over
+`VkBuffer`. It lives in the same bundle (`SweetMetal.m`), with a small Vulkan seam in
+`tools/sweetmetal/vk/sweet_vk.{h,c}` that the stage-M1 gate and the plugin share.
+
+* `SweetOwner` now holds a `struct sweet_vk` (instance, device, queue, command pool). It is opened in
+  `-initWithAcceleratorPort:` for allow-listed clients only, after the registry-id check; every other
+  process still gets nil and keeps the GLES path.
+* `SweetMTLBuffer` owns a `VkBuffer` + host-visible/coherent `VkDeviceMemory` and a permanent CPU map;
+  `newBufferWithLength:options:` / `newBufferWithBytes:...` create it, `contents`/`length` are the
+  Metal views, `didModifyRange:` is a no-op because the memory is coherent.
+* `SweetMTLQueue` / `SweetMTLCommandBuffer` / `SweetMTLBlitEncoder` record `vkCmdFillBuffer` and
+  `vkCmdCopyBuffer`; `endEncoding` ends the Vulkan command buffer, `commit` submits and
+  `vkQueueWaitIdle`s, `status` reports Completed. Unknown private selectors fall through the existing
+  forwarder (log + zero), so no private Metal base classes are needed for this path.
+* **Hazard found on hardware (`cycle-20261206T102534Z`):** a fill followed by a copy of the same bytes
+  in one command buffer left the destination's last 1 KiB zero. Vulkan does not order a transfer write
+  before a later transfer read without a barrier; the encoder now emits a transfer-to-transfer
+  `vkCmdPipelineBarrier` after every blit.
+* Teardown (`vkDestroyDevice`) remains the known EXC_GUARD; the M2 test does not destroy the device and
+  records its result before process exit.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
