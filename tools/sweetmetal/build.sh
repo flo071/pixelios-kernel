@@ -71,11 +71,11 @@ PYGEN
 	-install_name /usr/local/lib/SweetMetal.bundle/SweetMetal \
 	-o "$O/SweetMetal.bundle/SweetMetal" "$here/SweetMetal.m" "$here/vk/sweet_vk.c" \
 	"$here/vk/panvk_drm_devices.c" "$SHIM" \
-	-framework Foundation -framework IOKit -framework CoreFoundation -lc++ -lz -lobjc
+	-framework Foundation -framework IOKit -framework CoreFoundation -framework IOSurface -lc++ -lz -lobjc
 cp "$here/Info.plist" "$O/SweetMetal.bundle/Info.plist"
 
 "$CC" "${CF[@]}" -o "$O/sweetmetaltest" "$here/sweetmetaltest.m" \
-	-framework Foundation -framework Metal -lobjc
+	-framework Foundation -framework Metal -framework IOSurface -lobjc
 
 "$TC/ldid" -S "$O/SweetMetal.bundle/SweetMetal"
 "$TC/ldid" -S "$O/sweetmetaltest"

@@ -104,7 +104,7 @@ int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, c
  * copy it back and return a malloc'd RGBA8 buffer. 0 on success. */
 int sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
     const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
-    const float clear[4], void **pixels);
+    const float clear[4], int draw, void **pixels);
 
 /* Synchronous transfer commands (submit + vkQueueWaitIdle). 0 on success. */
 int sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size,

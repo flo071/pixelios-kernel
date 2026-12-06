@@ -26,6 +26,8 @@
  * window server, which is why stage M0 must not reach it.
  */
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <IOKit/IOReturn.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -167,9 +169,13 @@ sweet_device_vk(id self)
 	NSUInteger pixel_format;
 	NSUInteger usage;
 	uint8_t *pixels;
+	NSUInteger bpr;		/* row stride of `pixels` (an IOSurface's may be padded) */
+	int owns_pixels;	/* 0: `pixels` is an IOSurface's base address */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
+- (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
+    format:(NSUInteger)format base:(void *)base bytesPerRow:(NSUInteger)bytes_per_row;
 @end
 
 @interface SweetMTLRenderPipeline : SweetForward <MTLRenderPipelineState> {
@@ -461,12 +467,38 @@ sweet_device_vk(id self)
 			}
 		}
 
+		{
+			/* M4a bisect: a render pass with loadOp CLEAR and no draw (does the clear reach the image?). */
+			const float clear_only[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+			void *bisect_pixels = NULL;
+
+			if (sweet_vk_triangle(vk, (uint32_t)t->w, (uint32_t)t->h,
+			    sweet_m4_vert_spv, sweet_m4_vert_spv_size,
+			    sweet_m4_frag_spv, sweet_m4_frag_spv_size,
+			    clear_only, 0, &bisect_pixels) == 0) {
+				const uint8_t *p = (const uint8_t *)bisect_pixels;
+
+				smtl_log("MTLCommandBuffer: render-pass clear corner %u,%u,%u,%u (want 63,127,191,255)",
+				    p[0], p[1], p[2], p[3]);
+				free(bisect_pixels);
+			} else {
+				smtl_log("MTLCommandBuffer: render-pass clear failed");
+			}
+		}
 		if (sweet_vk_triangle(vk, (uint32_t)t->w, (uint32_t)t->h,
 		    sweet_m4_vert_spv, sweet_m4_vert_spv_size,
 		    sweet_m4_frag_spv, sweet_m4_frag_spv_size,
-		    clear_color, &render_pixels) != 0) {
+		    clear_color, 1, &render_pixels) != 0) {
 			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:4 userInfo:nil];
 			smtl_log("MTLCommandBuffer: render triangle failed");
+		} else if (!t->owns_pixels) {
+			for (NSUInteger row = 0; row < t->h; row++) {
+				memcpy(t->pixels + row * t->bpr, (uint8_t *)render_pixels + row * t->w * 4,
+				    t->w * 4);
+			}
+			free(render_pixels);
+			smtl_log("MTLCommandBuffer: render triangle %lux%lu into the IOSurface done",
+			    (unsigned long)t->w, (unsigned long)t->h);
 		} else {
 			free(t->pixels);
 			t->pixels = render_pixels;
@@ -718,6 +750,8 @@ sweet_device_vk(id self)
 	w = width;
 	h = height;
 	pixel_format = format;
+	bpr = w * 4;
+	owns_pixels = 1;
 	pixels = calloc(w * h, 4);
 	if (width == 0 || height == 0 || pixels == NULL) {
 		[self release];
@@ -728,7 +762,39 @@ sweet_device_vk(id self)
 	return self;
 }
 
-- (void)dealloc { free(pixels); [label release]; [dev release]; [super dealloc]; }
+/* Stage M4b: a texture backed by an IOSurface (newTextureWithDescriptor:iosurface:plane:). */
+- (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
+    format:(NSUInteger)format base:(void *)base bytesPerRow:(NSUInteger)bytes_per_row
+{
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	dev = [d retain];
+	w = width;
+	h = height;
+	pixel_format = format;
+	bpr = bytes_per_row ? bytes_per_row : width * 4;
+	owns_pixels = 0;
+	pixels = base;
+	if (width == 0 || height == 0 || pixels == NULL || bpr < width * 4) {
+		[self release];
+		return nil;
+	}
+	smtl_log("MTLTexture: %lux%lu format %lu over an IOSurface (row %lu)", (unsigned long)w,
+	    (unsigned long)h, (unsigned long)format, (unsigned long)bpr);
+	return self;
+}
+
+- (void)dealloc
+{
+	if (owns_pixels) {
+		free(pixels);
+	}
+	[label release];
+	[dev release];
+	[super dealloc];
+}
 - (NSUInteger)width { return w; }
 - (NSUInteger)height { return h; }
 - (NSUInteger)depth { return 1; }
@@ -750,7 +816,7 @@ sweet_device_vk(id self)
 	}
 	for (NSUInteger row = 0; row < region.size.height; row++) {
 		memcpy((uint8_t *)bytes + row * bytes_per_row,
-		    pixels + ((region.origin.y + row) * w + region.origin.x) * 4,
+		    pixels + (region.origin.y + row) * bpr + region.origin.x * 4,
 		    region.size.width * 4);
 	}
 }
@@ -764,7 +830,7 @@ sweet_device_vk(id self)
 		return;
 	}
 	for (NSUInteger row = 0; row < region.size.height; row++) {
-		memcpy(pixels + ((region.origin.y + row) * w + region.origin.x) * 4,
+		memcpy(pixels + (region.origin.y + row) * bpr + region.origin.x * 4,
 		    (const uint8_t *)bytes + row * bytes_per_row, region.size.width * 4);
 	}
 }
@@ -1247,6 +1313,44 @@ sweet_client_allowed(const char *name)
 	}
 	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
 	    format:format];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+    iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	NSUInteger width, height, format, bpr, sfmt;
+	void *base;
+
+	if (vk == NULL || descriptor == nil || iosurface == NULL || plane != 0) {
+		return nil;
+	}
+	width = [descriptor width];
+	height = [descriptor height];
+	format = [descriptor pixelFormat];
+	sfmt = (NSUInteger)IOSurfaceGetPixelFormat(iosurface);
+	if (format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatBGRA8Unorm) {
+		smtl_log("newTextureWithDescriptor:iosurface: only RGBA8/BGRA8 (got %lu)", (unsigned long)format);
+		return nil;
+	}
+	if ((NSUInteger)IOSurfaceGetWidth(iosurface) != width || (NSUInteger)IOSurfaceGetHeight(iosurface) != height) {
+		smtl_log("newTextureWithDescriptor:iosurface: %lux%lu does not match the texture %lux%lu",
+		    (unsigned long)IOSurfaceGetWidth(iosurface), (unsigned long)IOSurfaceGetHeight(iosurface),
+		    (unsigned long)width, (unsigned long)height);
+		return nil;
+	}
+	if (IOSurfaceLock(iosurface, kIOSurfaceLockAvoidSync, NULL) != kIOReturnSuccess) {
+		smtl_log("newTextureWithDescriptor:iosurface: lock failed");
+		return nil;
+	}
+	base = IOSurfaceGetBaseAddress(iosurface);
+	bpr = (NSUInteger)IOSurfaceGetBytesPerRow(iosurface);
+	smtl_log("newTextureWithDescriptor:iosurface: id %u %lux%lu base %p row %lu fmt %#lx (texture %#lx)",
+	    (unsigned)IOSurfaceGetID(iosurface), (unsigned long)width, (unsigned long)height, base,
+	    (unsigned long)bpr, (unsigned long)sfmt, (unsigned long)format);
+	IOSurfaceUnlock(iosurface, kIOSurfaceLockAvoidSync, NULL);
+	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
+	    format:format base:base bytesPerRow:bpr];
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:

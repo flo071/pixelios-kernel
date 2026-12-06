@@ -479,7 +479,7 @@ sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t g
 int
 sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
     const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
-    const float clear[4], void **pixels)
+    const float clear[4], int draw, void **pixels)
 {
 	VkImageCreateInfo ici = { 0 };
 	VkMemoryRequirements req;
@@ -683,8 +683,10 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	rpbi.clearValueCount = 1;
 	rpbi.pClearValues = &clear_value;
 	vk->CmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-	vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-	vk->CmdDraw(cmd, 3, 1, 0, 0);
+	if (draw) {	/* 0 = render-pass clear only (bisect: does the loadOp clear reach the image?) */
+		vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+		vk->CmdDraw(cmd, 3, 1, 0, 0);
+	}
 	vk->CmdEndRenderPass(cmd);
 	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.layerCount = 1;

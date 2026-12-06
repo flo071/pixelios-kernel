@@ -11,6 +11,8 @@
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <IOKit/IOReturn.h>
 #import <objc/runtime.h>
 
 #include <stdint.h>
@@ -239,6 +241,79 @@ main(void)
 				return 1;
 			}
 			smtl_log("RESULT: PASS Metal render triangle over PanVK (stage M4a)");
+
+			/* Stage M4b-1: the same triangle, but the target is a real IOSurface (the CA-facing
+			 * contract: newTextureWithDescriptor:iosurface:plane:). Verified through the surface. */
+			{
+				IOSurfaceRef surface;
+				NSDictionary *props;
+				id<MTLTexture> stex;
+				MTLRenderPassDescriptor *srpd;
+				id<MTLCommandBuffer> scb;
+				id<MTLRenderCommandEncoder> senc;
+				void *sbase;
+				size_t sbpr;
+				uint8_t *sp;
+				uint8_t *scentre;
+				int m4b_ok = 1;
+
+				props = @{ (id)kIOSurfaceWidth: @256, (id)kIOSurfaceHeight: @256,
+				    (id)kIOSurfaceBytesPerElement: @4,
+				    (id)kIOSurfacePixelFormat: @(0x41424752) /* 'RGBA' */ };
+				surface = IOSurfaceCreate((CFDictionaryRef)props);
+				if (surface == NULL) {
+					smtl_log("RESULT: FAIL M4b IOSurfaceCreate");
+					return 1;
+				}
+				stex = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+				if (stex == nil) {
+					smtl_log("RESULT: FAIL M4b newTextureWithDescriptor:iosurface:plane:");
+					CFRelease(surface);
+					return 1;
+				}
+				srpd = [MTLRenderPassDescriptor renderPassDescriptor];
+				srpd.colorAttachments[0].texture = stex;
+				srpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+				srpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+				srpd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+				scb = [queue commandBuffer];
+				senc = [scb renderCommandEncoderWithDescriptor:srpd];
+				if (senc == nil) {
+					smtl_log("RESULT: FAIL M4b render encoder (IOSurface)");
+					CFRelease(surface);
+					return 1;
+				}
+				[senc setRenderPipelineState:rpso];
+				[senc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+				[senc endEncoding];
+				[scb commit];
+				[scb waitUntilCompleted];
+				if (IOSurfaceLock(surface, kIOSurfaceLockAvoidSync, NULL) != kIOReturnSuccess) {
+					smtl_log("RESULT: FAIL M4b IOSurfaceLock");
+					CFRelease(surface);
+					return 1;
+				}
+				sbase = IOSurfaceGetBaseAddress(surface);
+				sbpr = IOSurfaceGetBytesPerRow(surface);
+				sp = (uint8_t *)sbase;
+				scentre = sp + (128 * sbpr + 128 * 4);
+				smtl_log("M4b surface %p row %zu: corner %u,%u,%u,%u centre %u,%u,%u,%u", sbase, sbpr,
+				    sp[0], sp[1], sp[2], sp[3], scentre[0], scentre[1], scentre[2], scentre[3]);
+				if (abs((int)sp[0] - 26) > 4 || abs((int)sp[1] - 51) > 4 || abs((int)sp[2] - 77) > 4) {
+					m4b_ok = 0;
+				}
+				if (abs((int)scentre[0] - 26) <= 4 && abs((int)scentre[1] - 51) <= 4 &&
+				    abs((int)scentre[2] - 77) <= 4) {
+					m4b_ok = 0;
+				}
+				IOSurfaceUnlock(surface, kIOSurfaceLockAvoidSync, NULL);
+				CFRelease(surface);
+				if (!m4b_ok) {
+					smtl_log("RESULT: FAIL M4b triangle in an IOSurface");
+					return 1;
+				}
+				smtl_log("RESULT: PASS Metal render triangle into an IOSurface (stage M4b-1)");
+			}
 		}
 		return 0;
 	}

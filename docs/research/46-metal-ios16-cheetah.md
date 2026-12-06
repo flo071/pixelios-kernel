@@ -402,9 +402,22 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   the process dies with `EXC_GUARD` at exit. The M4a gate therefore keeps its Vulkan objects (the
   process exits right after); fixing the BO map (own VA reservation or a correct unmap) is required
   before per-frame rendering in M4b.
-* M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
-  Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
-  point), and the present path must put the surface on the panel.
+* **BO CPU mappings: own arena in the shim [repo-obs + fix]:** `IOConnectMapMemory64(kIOMapAnywhere)`
+  handed two live BOs the same user address (run `cycle-20261206T144810Z`: image 0x44000 and readback
+  0x40000 both at 0x107770000, no close in between) - the task's mmap arena and the IOKit submap do not
+  see each other. The shim now takes each BO's address from its own monotonic arena (`0x600000000`,
+  probed with mmap, mapped with a fixed address) and unmaps with the length IOKit returned. Run
+  `cycle-20261206T150402Z`: every BO gets its own address (0x6016...), no OVERLAPS line, and the M4a
+  triangle passes again (corner 26,51,76,255, centre 63,64,128,255).
+* **M4b-1 scaffolding works, render result open [repo-obs]:** `newTextureWithDescriptor:iosurface:plane:`
+  wraps an IOSurface (id 2, 256x256, row 1024) and the commit copies the readback rows into it. The
+  gate's own pixels are wrong in that run: of the commit's two render passes, the first (clear-only)
+  wrote only the centre tile (corner 0, centre 64,128,191) and the second wrote nothing - the image is
+  tiled and the second render pass / tiler heap is the open item (same class as the missing
+  `TILER_OOM` heap growth: the kernel never sets `heap_start/heap_end` nor acks CS event 26).
+* M4b next: make the second render pass produce the image (tiler heap / `TILER_OOM`), then
+  `newTextureWithDescriptor:iosurface:plane:` binds the IOSurface's memory as the Vulkan image and the
+  present path puts the surface on the panel.
 
 ## 5. Safety and defaults
 
