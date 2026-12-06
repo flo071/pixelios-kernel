@@ -361,11 +361,12 @@ main(void)
 							 * display shows Metal output (the user saw the triangle, run ...192612Z). Keep
 							 * this short: every frame allocates a fresh 1440x3120 image + readback (18 MB
 							 * each), and 200 frames grew the shim's mapping arena past 15 GB and ended in an
-							 * EXC_GUARD. A reusable render target is the next step before any per-frame path. */
+							 * EXC_GUARD. The render target is now reused (one image + readback per size), so the
+							 * loop is cheap and longer again. */
 							if ([pcb status] == MTLCommandBufferStatusCompleted) {
 								int frames = 0;
 
-								for (int i = 0; i < 8; i++) {
+								for (int i = 0; i < 200; i++) {
 									MTLRenderPassDescriptor *lpd = [MTLRenderPassDescriptor renderPassDescriptor];
 									id<MTLCommandBuffer> lcb;
 									id<MTLRenderCommandEncoder> lenc;
@@ -385,7 +386,7 @@ main(void)
 									if ([lcb status] == MTLCommandBufferStatusCompleted) {
 										frames++;
 									}
-									if ((i % 4) == 0) {
+									if ((i % 50) == 0) {
 										smtl_log("M4b-2b: frame %d (status %d)", i, (int)[lcb status]);
 									}
 									usleep(100000);

@@ -476,11 +476,34 @@ sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t g
 	return r;
 }
 
-int
-sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
-    const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
-    const float clear[4], int draw, void **pixels)
+/*
+ * Reusable render target: image, view, render pass, framebuffer, pipeline and the readback buffer are created
+ * once per size and reused. The M4b-2 panel animation (run cycle-20261206T192612Z) allocated a fresh 1440x3120
+ * image + readback per frame (18 MB each, every boNew page zeroed and flushed), which stuttered the UI, tore
+ * the panel and grew the shim's mapping arena past 15 GB until the process died with EXC_GUARD.
+ */
+#define SWEET_RT_MAX 4
+struct sweet_rt {
+	uint32_t w, h;
+	VkImage image;
+	VkDeviceMemory image_mem;
+	VkImageView view;
+	VkRenderPass pass;
+	VkFramebuffer fb;
+	VkPipelineLayout layout;
+	VkPipeline pipeline;
+	VkBuffer readback;
+	VkDeviceMemory readback_mem;
+	void *readback_map;
+};
+static struct sweet_rt sweet_rts[SWEET_RT_MAX];
+static unsigned sweet_rt_next;
+
+static struct sweet_rt *
+sweet_rt_get(struct sweet_vk *vk, uint32_t width, uint32_t height,
+    const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes)
 {
+	struct sweet_rt *rt;
 	VkImageCreateInfo ici = { 0 };
 	VkMemoryRequirements req;
 	VkMemoryAllocateInfo mai = { 0 };
@@ -503,27 +526,24 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	VkPipelineColorBlendStateCreateInfo cb = { 0 };
 	VkPipelineLayoutCreateInfo plci = { 0 };
 	VkGraphicsPipelineCreateInfo gpci = { 0 };
-	VkRenderPassBeginInfo rpbi = { 0 };
-	VkBufferImageCopy region = { 0 };
-	VkClearValue clear_value = { 0 };
-	VkImage image = VK_NULL_HANDLE;
-	VkDeviceMemory image_mem = VK_NULL_HANDLE;
-	VkImageView view = VK_NULL_HANDLE;
-	VkRenderPass pass = VK_NULL_HANDLE;
-	VkFramebuffer fb = VK_NULL_HANDLE;
 	VkShaderModule vert = VK_NULL_HANDLE;
 	VkShaderModule frag = VK_NULL_HANDLE;
-	VkPipelineLayout layout = VK_NULL_HANDLE;
-	VkPipeline pipeline = VK_NULL_HANDLE;
-	VkBuffer readback = VK_NULL_HANDLE;
-	VkDeviceMemory readback_mem = VK_NULL_HANDLE;
-	void *readback_map = NULL;
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	uint32_t type;
 	VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
-	int ret = -1;
+	uint32_t type;
 
-	memset(&ici, 0, sizeof(ici));
+	for (unsigned i = 0; i < SWEET_RT_MAX; i++) {
+		if (sweet_rts[i].image != VK_NULL_HANDLE && sweet_rts[i].w == width && sweet_rts[i].h == height) {
+			return &sweet_rts[i];
+		}
+	}
+	rt = &sweet_rts[sweet_rt_next++ % SWEET_RT_MAX];
+	if (rt->image != VK_NULL_HANDLE) {
+		return rt;	/* one size per process in this stage; reuse the slot as is */
+	}
+	memset(rt, 0, sizeof(*rt));
+	rt->w = width;
+	rt->h = height;
+
 	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	ici.imageType = VK_IMAGE_TYPE_2D;
 	ici.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -537,31 +557,30 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	if (vk->CreateImage(vk->dev, &ici, NULL, &image) != VK_SUCCESS) {
-		smtl_log("SWEET VK: vkCreateImage failed");
-		goto out;
+	if (vk->CreateImage(vk->dev, &ici, NULL, &rt->image) != VK_SUCCESS) {
+		goto fail;
 	}
-	vk->GetImageMemoryRequirements(vk->dev, image, &req);
+	vk->GetImageMemoryRequirements(vk->dev, rt->image, &req);
 	if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) != 0 &&
 	    vk_memory_type(vk, req.memoryTypeBits, 0, &type) != 0) {
-		goto out;
+		goto fail;
 	}
 	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	mai.allocationSize = req.size;
 	mai.memoryTypeIndex = type;
-	if (vk->AllocateMemory(vk->dev, &mai, NULL, &image_mem) != VK_SUCCESS ||
-	    vk->BindImageMemory(vk->dev, image, image_mem, 0) != VK_SUCCESS) {
-		goto out;
+	if (vk->AllocateMemory(vk->dev, &mai, NULL, &rt->image_mem) != VK_SUCCESS ||
+	    vk->BindImageMemory(vk->dev, rt->image, rt->image_mem, 0) != VK_SUCCESS) {
+		goto fail;
 	}
 	ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	ivci.image = image;
+	ivci.image = rt->image;
 	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
 	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	ivci.subresourceRange.levelCount = 1;
 	ivci.subresourceRange.layerCount = 1;
-	if (vk->CreateImageView(vk->dev, &ivci, NULL, &view) != VK_SUCCESS) {
-		goto out;
+	if (vk->CreateImageView(vk->dev, &ivci, NULL, &rt->view) != VK_SUCCESS) {
+		goto fail;
 	}
 
 	att.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -582,30 +601,30 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	rpci.pAttachments = &att;
 	rpci.subpassCount = 1;
 	rpci.pSubpasses = &sub;
-	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, &pass) != VK_SUCCESS) {
-		goto out;
+	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, &rt->pass) != VK_SUCCESS) {
+		goto fail;
 	}
 	fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-	fbci.renderPass = pass;
+	fbci.renderPass = rt->pass;
 	fbci.attachmentCount = 1;
-	fbci.pAttachments = &view;
+	fbci.pAttachments = &rt->view;
 	fbci.width = width;
 	fbci.height = height;
 	fbci.layers = 1;
-	if (vk->CreateFramebuffer(vk->dev, &fbci, NULL, &fb) != VK_SUCCESS) {
-		goto out;
+	if (vk->CreateFramebuffer(vk->dev, &fbci, NULL, &rt->fb) != VK_SUCCESS) {
+		goto fail;
 	}
 
 	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	smci.codeSize = vert_bytes;
 	smci.pCode = vert_spv;
 	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &vert) != VK_SUCCESS) {
-		goto out;
+		goto fail;
 	}
 	smci.codeSize = frag_bytes;
 	smci.pCode = frag_spv;
 	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &frag) != VK_SUCCESS) {
-		goto out;
+		goto fail;
 	}
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -618,8 +637,14 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	/*
+	 * Metal's clip space has +Y up, Vulkan's has +Y down: a negative viewport height flips the screen-space
+	 * Y, which is what Metal semantics need (the M4b-2 demo showed the triangle apex at the bottom).
+	 */
+	viewport.x = 0.0f;
+	viewport.y = (float)height;
 	viewport.width = (float)width;
-	viewport.height = (float)height;
+	viewport.height = -(float)height;
 	viewport.maxDepth = 1.0f;
 	scissor.extent.width = width;
 	scissor.extent.height = height;
@@ -641,8 +666,8 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	cb.attachmentCount = 1;
 	cb.pAttachments = &cba;
 	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &layout) != VK_SUCCESS) {
-		goto out;
+	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &rt->layout) != VK_SUCCESS) {
+		goto fail;
 	}
 	gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 	gpci.stageCount = 2;
@@ -653,55 +678,88 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	gpci.pRasterizationState = &rs;
 	gpci.pMultisampleState = &ms;
 	gpci.pColorBlendState = &cb;
-	gpci.layout = layout;
-	gpci.renderPass = pass;
+	gpci.layout = rt->layout;
+	gpci.renderPass = rt->pass;
 	gpci.subpass = 0;
 	if (vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL,
-	    &pipeline) != VK_SUCCESS) {
-		smtl_log("SWEET VK: vkCreateGraphicsPipelines failed");
-		goto out;
+	    &rt->pipeline) != VK_SUCCESS) {
+		goto fail;
 	}
+	if (sweet_vk_buffer_create(vk, bytes, &rt->readback, &rt->readback_mem, &rt->readback_map) != 0) {
+		goto fail;
+	}
+	if (vert != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (d != NULL) d(vk->dev, vert, NULL);
+	}
+	if (frag != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (d != NULL) d(vk->dev, frag, NULL);
+	}
+	return rt;
 
-	if (sweet_vk_buffer_create(vk, bytes, &readback, &readback_mem, &readback_map) != 0) {
-		goto out;
+fail:
+	if (vert != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (d != NULL) d(vk->dev, vert, NULL);
 	}
-	/* M4a diagnostics: a magic the copy must overwrite (all-zero pixels otherwise do not say who failed). */
-	memcpy(readback_map, "SW33TM4G", 8);
+	if (frag != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (d != NULL) d(vk->dev, frag, NULL);
+	}
+	smtl_log("SWEET VK: render target %ux%u failed", width, height);
+	return NULL;
+}
+
+int
+sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
+    const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
+    const float clear[4], int draw, void **pixels)
+{
+	struct sweet_rt *rt = sweet_rt_get(vk, width, height, vert_spv, vert_bytes, frag_spv, frag_bytes);
+	VkCommandBuffer cmd;
+	VkRenderPassBeginInfo rpbi = { 0 };
+	VkClearValue clear_value = { 0 };
+	VkBufferImageCopy region = { 0 };
+	VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
+
+	if (rt == NULL) {
+		return -1;
+	}
 	cmd = sweet_vk_cmd_begin(vk);
 	if (cmd == VK_NULL_HANDLE) {
-		goto out;
+		return -1;
 	}
 	clear_value.color.float32[0] = clear[0];
 	clear_value.color.float32[1] = clear[1];
 	clear_value.color.float32[2] = clear[2];
 	clear_value.color.float32[3] = clear[3];
 	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	rpbi.renderPass = pass;
-	rpbi.framebuffer = fb;
+	rpbi.renderPass = rt->pass;
+	rpbi.framebuffer = rt->fb;
 	rpbi.renderArea.extent.width = width;
 	rpbi.renderArea.extent.height = height;
 	rpbi.clearValueCount = 1;
 	rpbi.pClearValues = &clear_value;
 	vk->CmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-	if (draw) {	/* 0 = render-pass clear only (bisect: does the loadOp clear reach the image?) */
-		vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	if (draw) {
+		vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, rt->pipeline);
 		vk->CmdDraw(cmd, 3, 1, 0, 0);
 	}
 	vk->CmdEndRenderPass(cmd);
 	/*
-	 * M4a bisect: submit the render pass on its own and wait for it before the copy. A single
-	 * command buffer submits the render pass to the vertex/tiler + fragment subqueues and the copy
-	 * to the compute subqueue; if the copy can overtake the fragment job it reads a half-written
-	 * image (runs cycle-20261206T154734Z / ...160330Z: the first render pass lost the first 0x8000
-	 * bytes, the second pass nothing).
+	 * Submit the render pass on its own and wait: in one command buffer the image->buffer copy (compute
+	 * subqueue) overtook the fragment job and read a half-written image (runs cycle-20261206T154734Z /
+	 * ...160330Z).
 	 */
 	if (vk->EndCommandBuffer(cmd) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cmd) != 0) {
-		goto out;
+		sweet_vk_cmd_free(vk, cmd);
+		return -1;
 	}
 	sweet_vk_cmd_free(vk, cmd);
 	cmd = sweet_vk_cmd_begin(vk);
 	if (cmd == VK_NULL_HANDLE) {
-		goto out;
+		return -1;
 	}
 	{
 		VkImageMemoryBarrier b = { 0 };
@@ -711,7 +769,7 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = image;
+		b.image = rt->image;
 		b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		b.subresourceRange.levelCount = 1;
 		b.subresourceRange.layerCount = 1;
@@ -725,88 +783,26 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	region.imageExtent.width = width;
 	region.imageExtent.height = height;
 	region.imageExtent.depth = 1;
-	vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-	    readback, 1, &region);
-	if (vk->EndCommandBuffer(cmd) != VK_SUCCESS ||
-	    sweet_vk_cmd_submit(vk, cmd) != 0) {
-		goto out;
+	vk->CmdCopyImageToBuffer(cmd, rt->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	    rt->readback, 1, &region);
+	if (vk->EndCommandBuffer(cmd) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cmd) != 0) {
+		sweet_vk_cmd_free(vk, cmd);
+		return -1;
 	}
 	sweet_vk_cmd_free(vk, cmd);
-	cmd = VK_NULL_HANDLE;
 	*pixels = malloc(bytes);
 	if (*pixels == NULL) {
-		goto out;
+		return -1;
 	}
-	memcpy(*pixels, readback_map, bytes);
+	memcpy(*pixels, rt->readback_map, bytes);
 	{
 		const uint8_t *px = (const uint8_t *)*pixels;
-		const uint32_t *rb = (const uint32_t *)readback_map;
 		size_t centre = ((size_t)(height / 2) * width + width / 2) * 4;
 
-		smtl_log("SWEET VK: readback %p first words %08x %08x (magic 0x33335753 0x47344d54 still there = the copy did not run)",
-		    readback_map, rb[0], rb[1]);
-		smtl_log("SWEET VK: triangle pixels %ux%u: corner %u,%u,%u,%u centre %u,%u,%u,%u", width, height,
+		smtl_log("SWEET VK: triangle pixels %ux%u: corner %u,%u,%u,%u centre %u,%u,%u,%u (reused target)", width, height,
 		    px[0], px[1], px[2], px[3], px[centre], px[centre + 1], px[centre + 2], px[centre + 3]);
 	}
-	ret = 0;
-	/*
-	 * M4a gate: do not tear the Vulkan objects down here. Freeing the image BO walks the shim's
-	 * user mappings and the M4d/M4e runs crashed (EXC_GUARD, vm_deallocate over a gap) before the
-	 * test could check the pixels; the render result is logged above and the process exits right
-	 * after. The teardown fix belongs to the shim's BO map (docs/research/46).
-	 */
-	return ret;
-out:
-	if (cmd != VK_NULL_HANDLE) {
-		sweet_vk_cmd_free(vk, cmd);
-	}
-	if (readback != VK_NULL_HANDLE) {
-		sweet_vk_buffer_destroy(vk, readback, readback_mem);
-	}
-	if (pipeline != VK_NULL_HANDLE) {
-		PFN_vkDestroyPipeline destroy = (PFN_vkDestroyPipeline)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyPipeline");
-		if (destroy != NULL) destroy(vk->dev, pipeline, NULL);
-	}
-	if (layout != VK_NULL_HANDLE) {
-		PFN_vkDestroyPipelineLayout destroy = (PFN_vkDestroyPipelineLayout)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyPipelineLayout");
-		if (destroy != NULL) destroy(vk->dev, layout, NULL);
-	}
-	if (frag != VK_NULL_HANDLE) {
-		PFN_vkDestroyShaderModule destroy = (PFN_vkDestroyShaderModule)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
-		if (destroy != NULL) destroy(vk->dev, frag, NULL);
-	}
-	if (vert != VK_NULL_HANDLE) {
-		PFN_vkDestroyShaderModule destroy = (PFN_vkDestroyShaderModule)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
-		if (destroy != NULL) destroy(vk->dev, vert, NULL);
-	}
-	if (fb != VK_NULL_HANDLE) {
-		PFN_vkDestroyFramebuffer destroy = (PFN_vkDestroyFramebuffer)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyFramebuffer");
-		if (destroy != NULL) destroy(vk->dev, fb, NULL);
-	}
-	if (pass != VK_NULL_HANDLE) {
-		PFN_vkDestroyRenderPass destroy = (PFN_vkDestroyRenderPass)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyRenderPass");
-		if (destroy != NULL) destroy(vk->dev, pass, NULL);
-	}
-	if (view != VK_NULL_HANDLE) {
-		PFN_vkDestroyImageView destroy = (PFN_vkDestroyImageView)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyImageView");
-		if (destroy != NULL) destroy(vk->dev, view, NULL);
-	}
-	if (image != VK_NULL_HANDLE) {
-		PFN_vkDestroyImage destroy = (PFN_vkDestroyImage)
-		    vk_get(vk->gipa, vk->instance, "vkDestroyImage");
-		if (destroy != NULL) destroy(vk->dev, image, NULL);
-	}
-	if (image_mem != VK_NULL_HANDLE) {
-		vk->FreeMemory(vk->dev, image_mem, NULL);
-	}
-	return ret;
+	return 0;
 }
 
 int

@@ -441,6 +441,12 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   `RESULT: PASS Metal render into the panel surface`. The bytes reach the scanout buffer (BGRA vs the
   RGBA shader output swaps red/blue; the display then repaints with WindowServer's next present, so the
   integration into the twin/direct path is M5's CA work, not this gate).
+* **Per-frame path: reusable target + Metal Y flip (run `cycle-20261206T194942Z`) [repo-obs]:** the
+  1440x3120 per-frame path allocated an image + readback per frame (18 MB each) and killed the process
+  after ~200 frames (`EXC_GUARD`, arena > 15 GB). `sweet_vk_triangle` now caches the render target per
+  size (image, view, render pass, framebuffer, pipeline, readback); the same run renders 200 panel
+  frames without a fault, and the pipeline uses a negative viewport height so Metal's +Y-up clip space
+  maps correctly (the M4b-2 demo triangle pointed down before).
 * M5 next: CA/backboardd on the Metal device (allow-list), per-frame render into the display surface
   through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
   no split submit.
