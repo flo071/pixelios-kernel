@@ -286,9 +286,15 @@ the (large) translator dependency.
 * The gate (`sweetmetaltest`): create the library/function/pipeline, a 64-word shared buffer, dispatch
   1x1x1 groups of 64 threads, wait, and check every word equals `i*3+7`.
 
-The M3a device run is on the 300 s WDT cycle; the result is recorded below when it lands. The AIR
-translator (M3b) is the next large piece and can reuse the same Metal classes and `sweet_vk_compute_*`
-seam.
+* **M3a PASS run `cycle-20261206T110455Z` [repo-obs]:** after the M2 PASS the test logs
+  `library functions: buf_i3p7`, `newComputePipelineState: M3 pipeline (buf_i3p7) ready`, a 256-byte
+  buffer, `compute status 4 error none` and
+  `RESULT: PASS Metal compute (buf[i]=i*3+7) over PanVK (stage M3)`. Every one of the 64 words read
+  back as `i*3+7` from the G710 shader cores.
+* **M3b (AIR -> SPIR-V) is the next large piece:** M4/M5 need it because Apple's CA Metal libraries are
+  precompiled AIR. M3b can reuse the same `sweet_vk_compute_*` seam and Metal classes; only the
+  library/function translation changes (metal2vulkan or an own subset, licensing decision from doc 18
+  s.6(c)).
 
 ## 5. Safety and defaults
 
