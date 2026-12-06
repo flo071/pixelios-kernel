@@ -224,6 +224,10 @@ half is done and committed; the device run is the remaining step.
   lifetime is part of the first Metal object work.
 * **Next: M2** - `MTLBuffer`/`MTLCommandQueue`/`MTLCommandBuffer`/blit over `VkBuffer`, transfer-only,
   with the CPU read-back test. The Vulkan device gate is open; no further discovery work is needed.
+* **Cleanup after M1 (2026-12-06, `cycle-20261206T100201Z`) [repo-obs]:** the M1 overlay was reverted
+  with a boot carrying the same archive and `sweetdev=restore`; the log shows
+  `SWEET DEV: restore 4 entries` and the cached launchd.plist back to the standard root's job list
+  (the `sweetvktest` job no longer runs). The same 300 s WDT returns the phone to fastboot.
 
 The M1 run needs a launchd job, and this root's launchd only reads the monolithic cached plist, so the
 overlay carries a patched copy of the **flashed root's** `System/Library/xpc/launchd.plist`
