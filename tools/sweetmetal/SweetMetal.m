@@ -36,6 +36,7 @@
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
 #include "sweet_m3_spv.h"
+#include "sweet_m4_spv.h"
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
@@ -155,6 +156,31 @@ sweet_device_vk(id self)
 
 @class SweetMTLBlitEncoder;
 @class SweetMTLComputeEncoder;
+@class SweetMTLRenderEncoder;
+
+@interface SweetMTLTexture : SweetForward <MTLTexture> {
+@public
+	id dev;
+	NSString *label;
+	NSUInteger w;
+	NSUInteger h;
+	NSUInteger pixel_format;
+	NSUInteger usage;
+	uint8_t *pixels;
+}
+- (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
+    format:(NSUInteger)format;
+@end
+
+@interface SweetMTLRenderPipeline : SweetForward <MTLRenderPipelineState> {
+@public
+	id dev;
+	NSString *label;
+	NSString *vertex_name;
+	NSString *fragment_name;
+}
+- (id)initWithDevice:(id)d vertex:(NSString *)v fragment:(NSString *)f;
+@end
 
 @interface SweetMTLFunction : SweetForward <MTLFunction> {
 @public
@@ -201,6 +227,10 @@ sweet_device_vk(id self)
 	MTLSize groups;
 	MTLSize threads;
 	int has_compute;
+	id render_texture;
+	id render_pipeline;
+	float clear_color[4];
+	int has_render;
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
 @end
@@ -213,6 +243,13 @@ sweet_device_vk(id self)
 @end
 
 @interface SweetMTLComputeEncoder : SweetForward <MTLComputeCommandEncoder> {
+	SweetMTLCommandBuffer *command;
+	int ended;
+}
+- (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd;
+@end
+
+@interface SweetMTLRenderEncoder : SweetForward <MTLRenderCommandEncoder> {
 	SweetMTLCommandBuffer *command;
 	int ended;
 }
@@ -350,6 +387,28 @@ sweet_device_vk(id self)
 	return [[[SweetMTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease];
 }
 
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:
+    (MTLRenderPassDescriptor *)descriptor
+{
+	MTLRenderPassColorAttachmentDescriptor *att;
+
+	if (committed || descriptor == nil) {
+		return nil;
+	}
+	att = descriptor.colorAttachments[0];
+	[render_texture release];
+	render_texture = [att.texture retain];
+	{
+		MTLClearColor clear = att.clearColor;
+		clear_color[0] = (float)clear.red;
+		clear_color[1] = (float)clear.green;
+		clear_color[2] = (float)clear.blue;
+		clear_color[3] = (float)clear.alpha;
+	}
+	has_render = 1;
+	return [[[SweetMTLRenderEncoder alloc] initWithCommandBuffer:self] autorelease];
+}
+
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
 {
 	if (committed) {
@@ -382,6 +441,23 @@ sweet_device_vk(id self)
 			    (unsigned long)groups.width, (unsigned long)groups.height,
 			    (unsigned long)groups.depth, (unsigned long)threads.width,
 			    (unsigned long)threads.height, (unsigned long)threads.depth);
+		}
+	}
+	if (has_render && render_pipeline != nil && render_texture != nil) {
+		SweetMTLTexture *t = (SweetMTLTexture *)render_texture;
+		void *render_pixels = NULL;
+
+		if (sweet_vk_triangle(vk, (uint32_t)t->w, (uint32_t)t->h,
+		    sweet_m4_vert_spv, sweet_m4_vert_spv_size,
+		    sweet_m4_frag_spv, sweet_m4_frag_spv_size,
+		    clear_color, &render_pixels) != 0) {
+			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:4 userInfo:nil];
+			smtl_log("MTLCommandBuffer: render triangle failed");
+		} else {
+			free(t->pixels);
+			t->pixels = render_pixels;
+			smtl_log("MTLCommandBuffer: render triangle %lux%lu done",
+			    (unsigned long)t->w, (unsigned long)t->h);
 		}
 	}
 	completed = 1;
@@ -493,7 +569,16 @@ sweet_device_vk(id self)
 
 - (void)dealloc { [name release]; [dev release]; [super dealloc]; }
 - (NSString *)name { return name; }
-- (MTLFunctionType)functionType { return MTLFunctionTypeKernel; }
+- (MTLFunctionType)functionType
+{
+	if ([name isEqualToString:@"m4_vertex"]) {
+		return MTLFunctionTypeVertex;
+	}
+	if ([name isEqualToString:@"m4_fragment"]) {
+		return MTLFunctionTypeFragment;
+	}
+	return MTLFunctionTypeKernel;
+}
 - (id<MTLDevice>)device { return dev; }
 
 @end
@@ -517,13 +602,14 @@ sweet_device_vk(id self)
 
 - (NSArray<NSString *> *)functionNames
 {
-	return @[@"buf_i3p7"];
+	return @[@"buf_i3p7", @"m4_vertex", @"m4_fragment"];
 }
 
 - (id<MTLFunction>)newFunctionWithName:(NSString *)n
 {
-	if (n == nil || ![n isEqualToString:@"buf_i3p7"]) {
-		smtl_log("MTLLibrary: no function \"%s\" (M3 has buf_i3p7)",
+	if (n == nil || !([n isEqualToString:@"buf_i3p7"] ||
+	    [n isEqualToString:@"m4_vertex"] || [n isEqualToString:@"m4_fragment"])) {
+		smtl_log("MTLLibrary: no function \"%s\" (M3/M4: buf_i3p7, m4_vertex, m4_fragment)",
 		    n != nil ? [n UTF8String] : "(nil)");
 		return nil;
 	}
@@ -601,6 +687,144 @@ sweet_device_vk(id self)
 - (void)endEncoding { ended = 1; }
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }
 - (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
+
+@end
+
+
+@implementation SweetMTLTexture
+
+- (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
+    format:(NSUInteger)format
+{
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	dev = [d retain];
+	w = width;
+	h = height;
+	pixel_format = format;
+	pixels = calloc(w * h, 4);
+	if (width == 0 || height == 0 || pixels == NULL) {
+		[self release];
+		return nil;
+	}
+	smtl_log("MTLTexture: %lux%lu format %lu", (unsigned long)w, (unsigned long)h,
+	    (unsigned long)format);
+	return self;
+}
+
+- (void)dealloc { free(pixels); [label release]; [dev release]; [super dealloc]; }
+- (NSUInteger)width { return w; }
+- (NSUInteger)height { return h; }
+- (NSUInteger)depth { return 1; }
+- (NSUInteger)mipmapLevelCount { return 1; }
+- (NSUInteger)sampleCount { return 1; }
+- (NSUInteger)pixelFormat { return pixel_format; }
+- (NSUInteger)usage { return usage; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytes_per_row
+    fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
+{
+	(void)level;
+	if (bytes == NULL || region.origin.x + region.size.width > w ||
+	    region.origin.y + region.size.height > h) {
+		return;
+	}
+	for (NSUInteger row = 0; row < region.size.height; row++) {
+		memcpy((uint8_t *)bytes + row * bytes_per_row,
+		    pixels + ((region.origin.y + row) * w + region.origin.x) * 4,
+		    region.size.width * 4);
+	}
+}
+
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
+    withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytes_per_row
+{
+	(void)level;
+	if (bytes == NULL || region.origin.x + region.size.width > w ||
+	    region.origin.y + region.size.height > h) {
+		return;
+	}
+	for (NSUInteger row = 0; row < region.size.height; row++) {
+		memcpy(pixels + ((region.origin.y + row) * w + region.origin.x) * 4,
+		    (const uint8_t *)bytes + row * bytes_per_row, region.size.width * 4);
+	}
+}
+
+@end
+
+@implementation SweetMTLRenderPipeline
+
+- (id)initWithDevice:(id)d vertex:(NSString *)v fragment:(NSString *)f
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vertex_name = [v copy];
+		fragment_name = [f copy];
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[vertex_name release];
+	[fragment_name release];
+	[label release];
+	[dev release];
+	[super dealloc];
+}
+
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+
+@end
+
+@implementation SweetMTLRenderEncoder
+
+- (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd
+{
+	self = [super init];
+	if (self != nil) {
+		command = [cmd retain];
+	}
+	return self;
+}
+
+- (void)dealloc { [command release]; [super dealloc]; }
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state
+{
+	[command->render_pipeline release];
+	command->render_pipeline = [state retain];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start
+    vertexCount:(NSUInteger)count
+{
+	if (type != MTLPrimitiveTypeTriangle || start != 0 || count != 3) {
+		smtl_log("MTLRenderEncoder: only a 3-vertex triangle is supported");
+		return;
+	}
+	command->has_render = 1;
+}
+
+- (void)endEncoding { ended = 1; }
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
+{
+	(void)fence;
+	(void)stages;
+}
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+{
+	(void)fence;
+	(void)stages;
+}
 
 @end
 
@@ -989,6 +1213,49 @@ sweet_client_allowed(const char *name)
 	}
 	return [[SweetMTLBuffer alloc] initWithDevice:self vk:vk length:length
 	    options:options bytes:bytes];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	NSUInteger width, height, format;
+
+	if (vk == NULL || descriptor == nil) {
+		return nil;
+	}
+	width = [descriptor width];
+	height = [descriptor height];
+	format = [descriptor pixelFormat];
+	if (format != MTLPixelFormatRGBA8Unorm) {
+		smtl_log("newTextureWithDescriptor: only RGBA8Unorm is supported (got %lu)",
+		    (unsigned long)format);
+		return nil;
+	}
+	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
+	    format:format];
+}
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:
+    (MTLRenderPipelineDescriptor *)descriptor error:(NSError **)err
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	id<MTLFunction> vertex;
+	id<MTLFunction> fragment;
+
+	(void)err;
+	if (vk == NULL || descriptor == nil) {
+		return nil;
+	}
+	vertex = [descriptor vertexFunction];
+	fragment = [descriptor fragmentFunction];
+	if (vertex == nil || fragment == nil) {
+		smtl_log("newRenderPipelineState: missing vertex/fragment function");
+		return nil;
+	}
+	smtl_log("newRenderPipelineState: %s + %s (M4 triangle)",
+	    [[vertex name] UTF8String], [[fragment name] UTF8String]);
+	return [[SweetMTLRenderPipeline alloc] initWithDevice:self vertex:[vertex name]
+	    fragment:[fragment name]];
 }
 
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)err

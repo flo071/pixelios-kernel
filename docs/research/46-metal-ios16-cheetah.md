@@ -326,6 +326,27 @@ stencil, multisample). That is the actual M4/M5 input, not a toy shader.
 * Plugging the generated modules into `SweetMTLLibrary`/`newRenderPipelineState:` and presenting
   through IOSurfaces is M4.
 
+### 4f. M4a: the first Metal render triangle (2026-12-06)
+
+M4 splits like M3: **M4a** is the Metal render object graph over Vulkan with a plain RGBA8 target and
+a CPU read-back; **M4b** is the IOSurface import and the present path through `AppleCLCD`.
+
+* `m4.vert`/`m4.frag`: one triangle from `gl_VertexIndex`, RGB corners; `build.sh` compiles both to
+  SPIR-V and embeds them as `sweet_m4_vert_spv[]`/`sweet_m4_frag_spv[]`.
+* `sweet_vk_triangle`: creates an RGBA8 image (color attachment + transfer src), a render pass with a
+  clear, a framebuffer, a graphics pipeline (no vertex input, dynamic-free viewport/scissor), records
+  the draw, copies the image to a host-visible buffer and returns the pixels.
+* Metal objects: `SweetMTLTexture` (CPU pixels + `getBytes`/`replaceRegion`),
+  `SweetMTLRenderPipeline`, `SweetMTLRenderEncoder`; the device implements
+  `newTextureWithDescriptor:` and `newRenderPipelineStateWithDescriptor:error:`, and the command buffer
+  `renderCommandEncoderWithDescriptor:`. `commit` runs the triangle and stores the pixels in the
+  texture.
+* The gate (`sweetmetaltest`): 256x256 RGBA8 texture, clear to (0.1,0.2,0.3), draw the triangle,
+  `waitUntilCompleted`, `getBytes`, then check the corner is the clear colour and the centre is not.
+* M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
+  Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
+  point), and the present path must put the surface on the panel.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

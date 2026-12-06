@@ -14,6 +14,7 @@
 #import <objc/runtime.h>
 
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "sweetmetal_log.h"
 
@@ -164,6 +165,80 @@ main(void)
 				return 1;
 			}
 			smtl_log("RESULT: PASS Metal compute (buf[i]=i*3+7) over PanVK (stage M3)");
+		}
+
+		/* Stage M4a: render one triangle into a 256x256 RGBA8 texture and read it back. */
+		{
+			NSError *err = nil;
+			id<MTLLibrary> library;
+			id<MTLFunction> vfn;
+			id<MTLFunction> ffn;
+			id<MTLTexture> texture;
+			id<MTLRenderPipelineState> rpso;
+			MTLTextureDescriptor *td;
+			MTLRenderPipelineDescriptor *pd;
+			MTLRenderPassDescriptor *rpd;
+			id<MTLCommandBuffer> rcb;
+			id<MTLRenderCommandEncoder> renc;
+			uint8_t *px;
+			uint8_t *center;
+			int m4_ok = 1;
+
+			library = [device newLibraryWithFile:@"m4" error:&err];
+			vfn = [library newFunctionWithName:@"m4_vertex"];
+			ffn = [library newFunctionWithName:@"m4_fragment"];
+			td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+			    width:256 height:256 mipmapped:NO];
+			td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			texture = [device newTextureWithDescriptor:td];
+			pd = [[MTLRenderPipelineDescriptor alloc] init];
+			pd.vertexFunction = vfn;
+			pd.fragmentFunction = ffn;
+			pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+			rpso = [device newRenderPipelineStateWithDescriptor:pd error:&err];
+			rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+			rpd.colorAttachments[0].texture = texture;
+			rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+			rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+			rcb = [queue commandBuffer];
+			renc = [rcb renderCommandEncoderWithDescriptor:rpd];
+			if (texture == nil || rpso == nil || renc == nil) {
+				smtl_log("RESULT: FAIL M4 texture/pipeline/encoder");
+				return 1;
+			}
+			[renc setRenderPipelineState:rpso];
+			[renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[renc endEncoding];
+			[rcb commit];
+			[rcb waitUntilCompleted];
+			smtl_log("render status %d error %s", (int)[rcb status],
+			    [rcb error] != nil ? [[[rcb error] description] UTF8String] : "none");
+			px = malloc(256 * 256 * 4);
+			if (px == NULL) {
+				return 1;
+			}
+			[texture getBytes:px bytesPerRow:256 * 4
+			    fromRegion:MTLRegionMake2D(0, 0, 256, 256) mipmapLevel:0];
+			/* Clear is (0.1,0.2,0.3) -> (26,51,77); the triangle covers the centre. */
+			if (abs((int)px[0] - 26) > 4 || abs((int)px[1] - 51) > 4 ||
+			    abs((int)px[2] - 77) > 4) {
+				smtl_log("render: corner is %u,%u,%u expected ~26,51,77", px[0], px[1], px[2]);
+				m4_ok = 0;
+			}
+			center = px + (128 * 256 + 128) * 4;
+			if (abs((int)center[0] - 26) <= 4 && abs((int)center[1] - 51) <= 4 &&
+			    abs((int)center[2] - 77) <= 4) {
+				smtl_log("render: centre still the clear colour %u,%u,%u", center[0],
+				    center[1], center[2]);
+				m4_ok = 0;
+			}
+			free(px);
+			if (!m4_ok) {
+				smtl_log("RESULT: FAIL M4 triangle");
+				return 1;
+			}
+			smtl_log("RESULT: PASS Metal render triangle over PanVK (stage M4a)");
 		}
 		return 0;
 	}

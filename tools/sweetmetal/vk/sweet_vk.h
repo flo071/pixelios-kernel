@@ -51,6 +51,17 @@ struct sweet_vk {
 	PFN_vkCmdBindPipeline CmdBindPipeline;
 	PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets;
 	PFN_vkCmdDispatch CmdDispatch;
+	PFN_vkCreateImage CreateImage;
+	PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
+	PFN_vkBindImageMemory BindImageMemory;
+	PFN_vkCreateImageView CreateImageView;
+	PFN_vkCreateRenderPass CreateRenderPass;
+	PFN_vkCreateFramebuffer CreateFramebuffer;
+	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
+	PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
+	PFN_vkCmdEndRenderPass CmdEndRenderPass;
+	PFN_vkCmdDraw CmdDraw;
+	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
 };
 
@@ -83,6 +94,12 @@ int sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t byt
 int sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf);
 int sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
     uint32_t gy, uint32_t gz);
+
+/* Stage-M4 gate: render one triangle (the m4.vert/m4.frag SPIR-V) into a width x height RGBA8 image,
+ * copy it back and return a malloc'd RGBA8 buffer. 0 on success. */
+int sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
+    const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
+    const float clear[4], void **pixels);
 
 /* Synchronous transfer commands (submit + vkQueueWaitIdle). 0 on success. */
 int sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size,

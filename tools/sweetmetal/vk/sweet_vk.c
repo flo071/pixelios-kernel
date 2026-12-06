@@ -171,6 +171,17 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(CmdBindPipeline, "vkCmdBindPipeline");
 	GET_DEV(CmdBindDescriptorSets, "vkCmdBindDescriptorSets");
 	GET_DEV(CmdDispatch, "vkCmdDispatch");
+	GET_DEV(CreateImage, "vkCreateImage");
+	GET_DEV(GetImageMemoryRequirements, "vkGetImageMemoryRequirements");
+	GET_DEV(BindImageMemory, "vkBindImageMemory");
+	GET_DEV(CreateImageView, "vkCreateImageView");
+	GET_DEV(CreateRenderPass, "vkCreateRenderPass");
+	GET_DEV(CreateFramebuffer, "vkCreateFramebuffer");
+	GET_DEV(CreateGraphicsPipelines, "vkCreateGraphicsPipelines");
+	GET_DEV(CmdBeginRenderPass, "vkCmdBeginRenderPass");
+	GET_DEV(CmdEndRenderPass, "vkCmdEndRenderPass");
+	GET_DEV(CmdDraw, "vkCmdDraw");
+	GET_DEV(CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
 #undef GET_DEV
 
@@ -461,4 +472,284 @@ sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t g
 	r = sweet_vk_cmd_submit(vk, cb);
 	sweet_vk_cmd_free(vk, cb);
 	return r;
+}
+
+int
+sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
+    const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
+    const float clear[4], void **pixels)
+{
+	VkImageCreateInfo ici = { 0 };
+	VkMemoryRequirements req;
+	VkMemoryAllocateInfo mai = { 0 };
+	VkImageViewCreateInfo ivci = { 0 };
+	VkAttachmentDescription att = { 0 };
+	VkAttachmentReference att_ref = { 0 };
+	VkSubpassDescription sub = { 0 };
+	VkRenderPassCreateInfo rpci = { 0 };
+	VkFramebufferCreateInfo fbci = { 0 };
+	VkShaderModuleCreateInfo smci = { 0 };
+	VkPipelineShaderStageCreateInfo stages[2] = { { 0 } };
+	VkPipelineVertexInputStateCreateInfo vi = { 0 };
+	VkPipelineInputAssemblyStateCreateInfo ia = { 0 };
+	VkViewport viewport = { 0 };
+	VkRect2D scissor = { { 0, 0 }, { 0, 0 } };
+	VkPipelineViewportStateCreateInfo vp = { 0 };
+	VkPipelineRasterizationStateCreateInfo rs = { 0 };
+	VkPipelineMultisampleStateCreateInfo ms = { 0 };
+	VkPipelineColorBlendAttachmentState cba = { 0 };
+	VkPipelineColorBlendStateCreateInfo cb = { 0 };
+	VkPipelineLayoutCreateInfo plci = { 0 };
+	VkGraphicsPipelineCreateInfo gpci = { 0 };
+	VkRenderPassBeginInfo rpbi = { 0 };
+	VkBufferImageCopy region = { 0 };
+	VkClearValue clear_value = { 0 };
+	VkImage image = VK_NULL_HANDLE;
+	VkDeviceMemory image_mem = VK_NULL_HANDLE;
+	VkImageView view = VK_NULL_HANDLE;
+	VkRenderPass pass = VK_NULL_HANDLE;
+	VkFramebuffer fb = VK_NULL_HANDLE;
+	VkShaderModule vert = VK_NULL_HANDLE;
+	VkShaderModule frag = VK_NULL_HANDLE;
+	VkPipelineLayout layout = VK_NULL_HANDLE;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkBuffer readback = VK_NULL_HANDLE;
+	VkDeviceMemory readback_mem = VK_NULL_HANDLE;
+	void *readback_map = NULL;
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	uint32_t type;
+	VkDeviceSize bytes = (VkDeviceSize)width * height * 4;
+	int ret = -1;
+
+	memset(&ici, 0, sizeof(ici));
+	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ici.extent.width = width;
+	ici.extent.height = height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vk->CreateImage(vk->dev, &ici, NULL, &image) != VK_SUCCESS) {
+		smtl_log("SWEET VK: vkCreateImage failed");
+		goto out;
+	}
+	vk->GetImageMemoryRequirements(vk->dev, image, &req);
+	if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) != 0 &&
+	    vk_memory_type(vk, req.memoryTypeBits, 0, &type) != 0) {
+		goto out;
+	}
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = req.size;
+	mai.memoryTypeIndex = type;
+	if (vk->AllocateMemory(vk->dev, &mai, NULL, &image_mem) != VK_SUCCESS ||
+	    vk->BindImageMemory(vk->dev, image, image_mem, 0) != VK_SUCCESS) {
+		goto out;
+	}
+	ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	ivci.image = image;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	if (vk->CreateImageView(vk->dev, &ivci, NULL, &view) != VK_SUCCESS) {
+		goto out;
+	}
+
+	att.format = VK_FORMAT_R8G8B8A8_UNORM;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	att_ref.attachment = 0;
+	att_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sub.colorAttachmentCount = 1;
+	sub.pColorAttachments = &att_ref;
+	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpci.attachmentCount = 1;
+	rpci.pAttachments = &att;
+	rpci.subpassCount = 1;
+	rpci.pSubpasses = &sub;
+	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, &pass) != VK_SUCCESS) {
+		goto out;
+	}
+	fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+	fbci.renderPass = pass;
+	fbci.attachmentCount = 1;
+	fbci.pAttachments = &view;
+	fbci.width = width;
+	fbci.height = height;
+	fbci.layers = 1;
+	if (vk->CreateFramebuffer(vk->dev, &fbci, NULL, &fb) != VK_SUCCESS) {
+		goto out;
+	}
+
+	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	smci.codeSize = vert_bytes;
+	smci.pCode = vert_spv;
+	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &vert) != VK_SUCCESS) {
+		goto out;
+	}
+	smci.codeSize = frag_bytes;
+	smci.pCode = frag_spv;
+	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &frag) != VK_SUCCESS) {
+		goto out;
+	}
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vert;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = frag;
+	stages[1].pName = "main";
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	viewport.width = (float)width;
+	viewport.height = (float)height;
+	viewport.maxDepth = 1.0f;
+	scissor.extent.width = width;
+	scissor.extent.height = height;
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = 1;
+	vp.pViewports = &viewport;
+	vp.scissorCount = 1;
+	vp.pScissors = &scissor;
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE;
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	rs.lineWidth = 1.0f;
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+	    VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cba;
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &layout) != VK_SUCCESS) {
+		goto out;
+	}
+	gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	gpci.stageCount = 2;
+	gpci.pStages = stages;
+	gpci.pVertexInputState = &vi;
+	gpci.pInputAssemblyState = &ia;
+	gpci.pViewportState = &vp;
+	gpci.pRasterizationState = &rs;
+	gpci.pMultisampleState = &ms;
+	gpci.pColorBlendState = &cb;
+	gpci.layout = layout;
+	gpci.renderPass = pass;
+	gpci.subpass = 0;
+	if (vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL,
+	    &pipeline) != VK_SUCCESS) {
+		smtl_log("SWEET VK: vkCreateGraphicsPipelines failed");
+		goto out;
+	}
+
+	if (sweet_vk_buffer_create(vk, bytes, &readback, &readback_mem, &readback_map) != 0) {
+		goto out;
+	}
+	cmd = sweet_vk_cmd_begin(vk);
+	if (cmd == VK_NULL_HANDLE) {
+		goto out;
+	}
+	clear_value.color.float32[0] = clear[0];
+	clear_value.color.float32[1] = clear[1];
+	clear_value.color.float32[2] = clear[2];
+	clear_value.color.float32[3] = clear[3];
+	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	rpbi.renderPass = pass;
+	rpbi.framebuffer = fb;
+	rpbi.renderArea.extent.width = width;
+	rpbi.renderArea.extent.height = height;
+	rpbi.clearValueCount = 1;
+	rpbi.pClearValues = &clear_value;
+	vk->CmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+	vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	vk->CmdDraw(cmd, 3, 1, 0, 0);
+	vk->CmdEndRenderPass(cmd);
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = width;
+	region.imageExtent.height = height;
+	region.imageExtent.depth = 1;
+	vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	    readback, 1, &region);
+	if (vk->EndCommandBuffer(cmd) != VK_SUCCESS ||
+	    sweet_vk_cmd_submit(vk, cmd) != 0) {
+		goto out;
+	}
+	sweet_vk_cmd_free(vk, cmd);
+	cmd = VK_NULL_HANDLE;
+	*pixels = malloc(bytes);
+	if (*pixels == NULL) {
+		goto out;
+	}
+	memcpy(*pixels, readback_map, bytes);
+	ret = 0;
+out:
+	if (cmd != VK_NULL_HANDLE) {
+		sweet_vk_cmd_free(vk, cmd);
+	}
+	if (readback != VK_NULL_HANDLE) {
+		sweet_vk_buffer_destroy(vk, readback, readback_mem);
+	}
+	if (pipeline != VK_NULL_HANDLE) {
+		PFN_vkDestroyPipeline destroy = (PFN_vkDestroyPipeline)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyPipeline");
+		if (destroy != NULL) destroy(vk->dev, pipeline, NULL);
+	}
+	if (layout != VK_NULL_HANDLE) {
+		PFN_vkDestroyPipelineLayout destroy = (PFN_vkDestroyPipelineLayout)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyPipelineLayout");
+		if (destroy != NULL) destroy(vk->dev, layout, NULL);
+	}
+	if (frag != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule destroy = (PFN_vkDestroyShaderModule)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (destroy != NULL) destroy(vk->dev, frag, NULL);
+	}
+	if (vert != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule destroy = (PFN_vkDestroyShaderModule)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (destroy != NULL) destroy(vk->dev, vert, NULL);
+	}
+	if (fb != VK_NULL_HANDLE) {
+		PFN_vkDestroyFramebuffer destroy = (PFN_vkDestroyFramebuffer)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyFramebuffer");
+		if (destroy != NULL) destroy(vk->dev, fb, NULL);
+	}
+	if (pass != VK_NULL_HANDLE) {
+		PFN_vkDestroyRenderPass destroy = (PFN_vkDestroyRenderPass)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyRenderPass");
+		if (destroy != NULL) destroy(vk->dev, pass, NULL);
+	}
+	if (view != VK_NULL_HANDLE) {
+		PFN_vkDestroyImageView destroy = (PFN_vkDestroyImageView)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyImageView");
+		if (destroy != NULL) destroy(vk->dev, view, NULL);
+	}
+	if (image != VK_NULL_HANDLE) {
+		PFN_vkDestroyImage destroy = (PFN_vkDestroyImage)
+		    vk_get(vk->gipa, vk->instance, "vkDestroyImage");
+		if (destroy != NULL) destroy(vk->dev, image, NULL);
+	}
+	if (image_mem != VK_NULL_HANDLE) {
+		vk->FreeMemory(vk->dev, image_mem, NULL);
+	}
+	return ret;
 }
