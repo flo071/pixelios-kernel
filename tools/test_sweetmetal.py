@@ -109,6 +109,7 @@ class T(unittest.TestCase):
             "0007": ("dynamic_lookup", "panvk_link_args"),
             "0008": ("build_id_len", "LC_UUID"),
             "0009": ("darwin_drm_weak", "vulkan-drivers"),
+            "0010": ("ctr_el0", "hw.cachelinesize"),
         }
         for num, needles in patches.items():
             names = [n for n in os.listdir(mesa) if n.startswith(num + "-")]

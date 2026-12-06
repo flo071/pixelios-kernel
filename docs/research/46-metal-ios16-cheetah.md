@@ -170,6 +170,8 @@ half is done and committed; the device run is the remaining step.
   * **0009** stops compiling the weak `darwin_drm_weak.c` ENOSYS stubs into the ICD: they are defined
     inside the dylib, so dyld binds PanVK's `drm*` calls to them instead of the strong shim in the
     embedding app, and every physical device is skipped as incompatible. Found by the second run.
+  * **0010** derives the cache line fields from `hw.cachelinesize` on Apple instead of reading
+    `CTR_EL0`: the `mrs` traps from EL0 under XNU on this port (SIGILL). Found by the third run.
 * The driver builds as `libvulkan_panfrost.dylib` (20.9 MB, arm64, `ldid -S`) and exports
   `vk_icdGetInstanceProcAddr`; `tools/sweetmetal/vk/sweetvktest` opens it directly (no Vulkan loader),
   enumerates the physical device, prints its properties and creates a `VkDevice` with one queue.
@@ -187,6 +189,14 @@ half is done and committed; the device run is the remaining step.
   `pan_kmod_dev_create` fails and the device is skipped as incompatible. Patch 0009 removes those weak
   definitions from the Vulkan build; after that the dylib has undefined `drm*` symbols again (the test
   supplied them at load in the first run too). The next run is staged.
+* **Third device run 2026-12-06 (`cycle-20261206T084746Z`) [repo-obs]:** with 0009 the ICD logs
+  `Found compatible device '/dev/null'` (the panthor device opens), then the process takes SIGILL.
+  The symbolized backtrace is `vk_common_EnumeratePhysicalDevices -> enumerate_physical_devices ->
+  panvk_physical_device_try_create -> panvk_v10_get_physical_device_properties ->
+  util_cache_granularity`; the faulting instruction is the `mrs x9, CTR_EL0`, which XNU does not allow
+  from EL0 here. Patch 0010 replaces it with a `hw.cachelinesize` derived value. The same run also
+  proved the 300 s WDT return: `sweetwdt_stop: no more pets after 300 s`, the CL0 reset ~59 s later,
+  and the phone came back to fastboot by itself (after the shim handover fix, commit a61e960).
 * What the next run must show: one physical device named `Mali-G710`, then `vkCreateDevice ->
   VK_SUCCESS`. `VK_ERROR_INCOMPATIBLE_DRIVER` means PanVK refused the model or `sweet_drm_csf` did not
   answer the DEV_QUERY; no physical device means the fake DRM device or the user client failed.

@@ -1,0 +1,48 @@
+PanVK on iOS (stage M1, docs/research/46): no CTR_EL0 read from EL0 on Apple.
+
+util_cache_granularity()/get_dmin_line() read CTR_EL0 with mrs; under XNU on this port the access
+traps and the process takes SIGILL (observed on cheetah, sweetvktest run: pc on the mrs, backtrace
+vk_common_EnumeratePhysicalDevices -> panvk_physical_device_try_create ->
+panvk_v10_get_physical_device_properties -> util_cache_granularity). Derive the CWG/DminLine fields
+from hw.cachelinesize (64 bytes here) instead; the dc-based flush helpers are unchanged.
+
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -23,15 +23,36 @@
+ 
+ #include "cache_ops.h"
+ 
++#include "util/detect_os.h"
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
+ 
++#if DETECT_OS_APPLE
++#include <sys/sysctl.h>
++#include <sys/types.h>
++#endif
++
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if DETECT_OS_APPLE
++   /* CTR_EL0 is not readable from EL0 under XNU on this port: the mrs traps with SIGILL
++    * (observed on cheetah, sweetvktest 2026-12-06). Derive the same CWG/DminLine fields
++    * from hw.cachelinesize, which is 64 bytes on this CPU. */
++   uint32_t line = 64;
++   size_t len = sizeof(line);
++   uint32_t log2words = 0;
++
++   if (sysctlbyname("hw.cachelinesize", &line, &len, NULL, 0) != 0 || line < 4)
++      line = 64;
++   while ((4u << log2words) < line && log2words < 15)
++      log2words++;
++   return (log2words << 24) | (log2words << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t

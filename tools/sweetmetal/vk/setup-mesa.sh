@@ -26,7 +26,7 @@ fi
 if [ ! -d "$VK" ]; then
 	git -C "$SRC" worktree add -q "$VK" HEAD
 fi
-for p in "$PATCHES"/000[4-9]-*.patch; do
+for p in "$PATCHES"/00*.patch; do
 	[ -f "$p" ] || { echo "RESULT: FAIL missing $p" >&2; exit 2; }
 	if git -C "$VK" apply --check "$p" 2>/dev/null; then
 		git -C "$VK" apply "$p"
