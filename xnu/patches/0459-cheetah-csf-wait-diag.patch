@@ -1,15 +1,15 @@
-Cheetah (2026-12-06, TEMPORARY DIAGNOSTICS - drop before review): per-wait timing, per-CS state, BO map identity.
+Cheetah (2026-12-06, TEMPORARY DIAGNOSTICS - drop before review): per-wait timing, per-CS state, BO map and VM bind identity.
 
 The M4d run (cycle-20261206T123233Z) showed the render job fences: group 1 cs 2 seq 6 got one 20 ms kick and
 then the userspace process died, with no kernel timeout dump, so it is unclear whether the CS finished. Under
 sweetcsfloud=1 the kernel now prints one start/done pair per real wait (>= 1 s, i.e. a client fence, not the
-0/short polls Mesa does), the first 8 kicks of each CS instead of a global counter, and every CS slot of the
-group (insert/extract/req/ack/blocked/kicks) after a stuck dump. Off by default: the per-wait lines would flood
-the USB console under backboardd's GL waits.
+0/short polls Mesa does) with the finished job's CS/CSG req/ack and blocked reason, the first 8 kicks of each CS
+instead of a global counter, and every CS slot of the group (insert/extract/req/ack/blocked/kicks) after a stuck
+dump. Off by default: the per-wait lines would flood the USB console under backboardd's GL waits.
 
-clientMemoryForType() logs the memory descriptor and length it hands to IOConnectMapMemory64: the shim sees two
-live BOs at the same user address (M4e/M4f EXC_GUARD when an image is freed), and the md identity tells whether
-IOKit reuses the mapping of one descriptor or maps two descriptors at one address.
+clientMemoryForType() logs the memory descriptor and length it hands to IOConnectMapMemory64, and selector 3 logs
+every GPU-VA binding (bo, offset, va, size, flags, result) so an overlapping or partial image/readback mapping
+shows up; the M4 gate once read the clear colour only from the second half of the readback.
 
 No new hardware writes: reads and printf only. Host: the stack applies and the kernel builds.
 
@@ -67,19 +67,20 @@ No new hardware writes: reads and printf only. Host: the stack applies and the k
  	nanoseconds_to_absolutetime(20 * NSEC_PER_MSEC, &kick_ns);
  	lck_mtx_lock(csf.lock);
  	if (cs->kick_since == 0 || sh_rd64(sync) != cs->kick_sync) {
-@@ -1134,6 +1147,11 @@
+@@ -1134,6 +1147,12 @@
  		uint64_t ex;
  
  		if (sh_rd64(sync) >= seqno) {
 +			if (loud) {
 +				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &waited_ns);
-+				printf("SWEET CSF: wait group %u cs %u seq %llu done in %llu us (sync %llu)\n", g->slot, c, seqno,
-+				    waited_ns / 1000, sh_rd64(sync));
++				printf("SWEET CSF: wait group %u cs %u seq %llu done in %llu us (sync %llu; CS req %#x ack %#x blocked %u extract %#llx; CSG req %#x ack %#x)\n",
++				    g->slot, c, seqno, waited_ns / 1000, sh_rd64(sync), sh_rd(cs->cs_in + CS_IN_REQ), sh_rd(cs->cs_out + CS_OUT_ACK),
++				    sh_rd(cs->cs_out + CS_OUT_BLOCKED), sh_rd64(io_out), sh_rd(g->csg_in + CSG_IN_REQ), sh_rd(g->csg_out + CSG_OUT_ACK));
 +			}
  			return 0;
  		}
  		lck_mtx_lock(csf.lock);
-@@ -1170,7 +1188,7 @@
+@@ -1170,7 +1189,7 @@
  				__builtin_arm_dmb(0x3);
  				csf_ring_csg(g->slot);
  			}
@@ -88,7 +89,7 @@ No new hardware writes: reads and printf only. Host: the stack applies and the k
  				uint64_t fl_ns = 0;
  
  				if (csf_host_flush_at) {
-@@ -1720,6 +1738,11 @@
+@@ -1720,6 +1739,11 @@
  		return;
  	}
  	started = 1;
@@ -111,3 +112,16 @@ No new hardware writes: reads and printf only. Host: the stack applies and the k
  	}
  	ulk();
  	CSF_UC_TRACE("SWEET CSF uc: map bo %u -> %#x\n", (unsigned)type, ret);
+@@ -582,6 +584,12 @@
+ 
+ 			CSF_UC_TRACE("SWEET CSF uc: vmBind bo %llu off %#llx va %#llx size %#llx flags %#llx enter\n", in[0], in[1], in[2], in[3], in[4]);
+ 			ret = vmBind(in[0], in[1], in[2], in[3], (uint32_t)in[4]);
++			{
++				static unsigned nbinds;
++
++				if (nbinds++ < 200)
++					IOLog("SWEET CSF bind: bo %llu off %#llx va %#llx size %#llx flags %#llx -> %#x\n", in[0], in[1], in[2], in[3], in[4], ret);
++			}
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 			CSF_UC_TRACE("SWEET CSF uc: vmBind va %#llx -> %#x in %llu us\n", in[2], ret, ns / 1000);
+ 		}
