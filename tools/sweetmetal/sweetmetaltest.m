@@ -13,6 +13,7 @@
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <IOKit/IOReturn.h>
+#import <IOKit/IOKitLib.h>
 
 /* the bundle's private hook (SweetMetal.m); declared here so the test binary needs no shim link */
 @interface NSObject (SweetPanelSurface)
@@ -25,6 +26,58 @@
 #include <stdlib.h>
 
 #include "sweetmetal_log.h"
+
+/* ---- framebuffer present (AppleCLCD user client, patch 0046/0427): the CA swap path ---- */
+#define FB_SWAP_REC 0x46c
+
+static void
+put32(uint8_t *rec, size_t off, uint32_t v)
+{
+	memcpy(rec + off, &v, 4);
+}
+
+static io_connect_t
+fb_open(void)
+{
+	io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("AppleCLCD"));
+	io_connect_t conn = 0;
+
+	if (svc == 0) {
+		return 0;
+	}
+	if (IOServiceOpen(svc, mach_task_self(), 0, &conn) != KERN_SUCCESS) {
+		conn = 0;
+	}
+	IOObjectRelease(svc);
+	return conn;
+}
+
+/* SwapBegin + SwapEnd with one layer: our surface, src rect a -> dst rect b in the panel memory. */
+static int
+fb_present(io_connect_t conn, uint32_t surface_id, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph)
+{
+	uint8_t rec[FB_SWAP_REC] = { 0 };
+	uint64_t out[1] = { 0 };
+	uint32_t n = 1;
+	uint32_t swap_id;
+
+	if (IOConnectCallMethod(conn, 4, NULL, 0, NULL, 0, out, &n, NULL, NULL) != KERN_SUCCESS) {
+		return -1;
+	}
+	swap_id = (uint32_t)out[0];
+	put32(rec, 0x50, swap_id);
+	put32(rec, 0x54, surface_id);		/* layer 0 surface */
+	put32(rec, 0x64 + 0, 0);		/* a: sx, sy, w, h */
+	put32(rec, 0x64 + 4, 0);
+	put32(rec, 0x64 + 8, sw);
+	put32(rec, 0x64 + 12, sh);
+	put32(rec, 0xc4 + 0, 0);		/* b: dx, dy, w, h */
+	put32(rec, 0xc4 + 4, 0);
+	put32(rec, 0xc4 + 8, pw);
+	put32(rec, 0xc4 + 12, ph);
+	put32(rec, 0x104, 1);			/* layer 0 enabled */
+	return IOConnectCallMethod(conn, 5, NULL, 0, rec, sizeof(rec), NULL, NULL, NULL, NULL) == KERN_SUCCESS ? 0 : -1;
+}
 
 static int
 all_bytes(const void *p, size_t n, uint8_t v)
@@ -392,6 +445,62 @@ main(void)
 									usleep(100000);
 								}
 								smtl_log("M4b-2b: %d panel frames rendered", frames);
+
+								/* Stage M4b-3: present through the framebuffer's layer swap (the CA
+								 * path) instead of writing the scanout buffer: our own surface is
+								 * layer 0 and SwapEnd copies it into the panel memory. The swap skips
+								 * the panel surface itself, so this uses a fresh IOSurface. */
+								{
+									io_connect_t fb = fb_open();
+									NSDictionary *pprops = @{ (id)kIOSurfaceWidth: @(pw), (id)kIOSurfaceHeight: @(ph),
+									    (id)kIOSurfaceBytesPerElement: @4,
+									    (id)kIOSurfacePixelFormat: @(0x41424752) /* 'RGBA' */ };
+									IOSurfaceRef own = IOSurfaceCreate((CFDictionaryRef)pprops);
+
+									if (fb == 0) {
+										smtl_log("RESULT: FAIL M4b-3 no AppleCLCD client");
+									} else if (own == NULL) {
+										smtl_log("RESULT: FAIL M4b-3 IOSurfaceCreate");
+										IOServiceClose(fb);
+									} else {
+										MTLTextureDescriptor *otd =
+										    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+											width:pw height:ph mipmapped:NO];
+										id<MTLTexture> otex = [device newTextureWithDescriptor:otd iosurface:own plane:0];
+
+										if (otex == nil) {
+											smtl_log("RESULT: FAIL M4b-3 texture from the present surface");
+										} else {
+											MTLRenderPassDescriptor *opd = [MTLRenderPassDescriptor renderPassDescriptor];
+											id<MTLCommandBuffer> ocb = [queue commandBuffer];
+											id<MTLRenderCommandEncoder> oenc;
+
+											opd.colorAttachments[0].texture = otex;
+											opd.colorAttachments[0].loadAction = MTLLoadActionClear;
+											opd.colorAttachments[0].storeAction = MTLStoreActionStore;
+											opd.colorAttachments[0].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 1.0);
+											oenc = [ocb renderCommandEncoderWithDescriptor:opd];
+											[oenc setRenderPipelineState:rpso];
+											[oenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+											[oenc endEncoding];
+											[ocb commit];
+											[ocb waitUntilCompleted];
+											if ([ocb status] != MTLCommandBufferStatusCompleted) {
+												smtl_log("RESULT: FAIL M4b-3 render");
+											} else {
+												int r = fb_present(fb, (uint32_t)IOSurfaceGetID(own), pw, ph, pw, ph);
+
+												smtl_log("M4b-3: framebuffer swap of surface %u %zux%zu -> %s",
+												    (unsigned)IOSurfaceGetID(own), pw, ph, r == 0 ? "ok" : "refused");
+												if (r == 0) {
+													smtl_log("RESULT: PASS Metal surface presented through the framebuffer swap (stage M4b-3)");
+												}
+											}
+										}
+										CFRelease(own);
+										IOServiceClose(fb);
+									}
+								}
 							}
 						} else {
 							smtl_log("M4b-2: panel texture refused (%zux%zu, row %zu)", pw, ph,

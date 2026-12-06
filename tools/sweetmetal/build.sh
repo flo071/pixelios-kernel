@@ -75,7 +75,7 @@ PYGEN
 cp "$here/Info.plist" "$O/SweetMetal.bundle/Info.plist"
 
 "$CC" "${CF[@]}" -o "$O/sweetmetaltest" "$here/sweetmetaltest.m" \
-	-framework Foundation -framework Metal -framework IOSurface -lobjc
+	-framework Foundation -framework Metal -framework IOSurface -framework IOKit -lobjc
 
 "$TC/ldid" -S "$O/SweetMetal.bundle/SweetMetal"
 "$TC/ldid" -S "$O/sweetmetaltest"

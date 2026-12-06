@@ -447,6 +447,12 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   size (image, view, render pass, framebuffer, pipeline, readback); the same run renders 200 panel
   frames without a fault, and the pipeline uses a negative viewport height so Metal's +Y-up clip space
   maps correctly (the M4b-2 demo triangle pointed down before).
+* **M4b-3 PASS: present through the framebuffer swap (run `cycle-20261206T215615Z`) [repo-obs]:** a
+  client opens `AppleCLCD`, renders into its own 1440x3120 IOSurface and presents it as layer 0
+  (`SwapBegin` 4 -> `SwapEnd` 5 with the 0x46c record: swap id, surface id, rect a/b, layer mask 1),
+  which copies the surface into the panel memory. Log: `M4b-3: framebuffer swap of surface 563
+  1440x3120 -> ok` / `RESULT: PASS Metal surface presented through the framebuffer swap`. That is the
+  same path CoreAnimation drives through WindowServer, so M5 can reuse it.
 * M5 next: CA/backboardd on the Metal device (allow-list), per-frame render into the display surface
   through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
   no split submit.
