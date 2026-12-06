@@ -688,6 +688,38 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 		vk->CmdDraw(cmd, 3, 1, 0, 0);
 	}
 	vk->CmdEndRenderPass(cmd);
+	/*
+	 * M4a bisect: submit the render pass on its own and wait for it before the copy. A single
+	 * command buffer submits the render pass to the vertex/tiler + fragment subqueues and the copy
+	 * to the compute subqueue; if the copy can overtake the fragment job it reads a half-written
+	 * image (runs cycle-20261206T154734Z / ...160330Z: the first render pass lost the first 0x8000
+	 * bytes, the second pass nothing).
+	 */
+	if (vk->EndCommandBuffer(cmd) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cmd) != 0) {
+		goto out;
+	}
+	sweet_vk_cmd_free(vk, cmd);
+	cmd = sweet_vk_cmd_begin(vk);
+	if (cmd == VK_NULL_HANDLE) {
+		goto out;
+	}
+	{
+		VkImageMemoryBarrier b = { 0 };
+
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = image;
+		b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		b.subresourceRange.levelCount = 1;
+		b.subresourceRange.layerCount = 1;
+		b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+		    0, NULL, 0, NULL, 1, &b);
+	}
 	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.layerCount = 1;
 	region.imageExtent.width = width;

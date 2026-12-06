@@ -424,9 +424,17 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   0, and no `TILER_OOM` (CS `req 0x501`) is seen. The vertex/tiler -> fragment handoff (how many
   fragment jobs a render pass spawns) is the remaining suspect; the next step is a CS-stream dump
   (PANVK_DEBUG) decoded with pandecode rather than more device probes.
-* M4b next: make the whole frame land (fragment-job/tiler handoff), then
-  `newTextureWithDescriptor:iosurface:plane:` binds the IOSurface's memory as the Vulkan image and the
-  present path puts the surface on the panel.
+* **The partial frames were a cross-subqueue ordering race [repo-obs, fix]:** the copy runs on the
+  compute subqueue while the render pass runs on the vertex/tiler + fragment subqueues. With both in
+  one command buffer the copy read the image before the fragment job had written it (first pass lost
+  part, later passes all of it). Submitting the render pass alone, waiting, and copying in a second
+  command buffer makes every pass complete: run `cycle-20261206T163824Z` gives 64,128,191 for the
+  clear bisect, 26,51,76 / 63,64,128 for the triangle, and the same pixels *in the IOSurface* ->
+  **RESULT: PASS Metal render triangle into an IOSurface (stage M4b-1)**. The proper fix belongs in the
+  kernel/firmware path (the scoreboard dependency PanVK puts in the copy stream must be honoured);
+  the split submit is the gate's workaround.
+* M4b-2 next: put the surface on the panel (the framebuffer's panel-twin/direct path), then CA's
+  `newTextureWithDescriptor:iosurface:plane:` can use the same object graph per frame.
 
 ## 5. Safety and defaults
 
