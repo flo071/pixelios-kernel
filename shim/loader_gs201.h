@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include "console.h"
 #include "dvfs201.h"
+#include "ramlog.h"
 
 #define kBootFlagsSweetGS201	(1ULL << 61)	/* xnu osfmk/arm64/sweet_early.h; bit 62 is kBootFlagsSweetEL2 */
 
@@ -64,6 +65,10 @@ static inline void loader_gs201_before_jump(void)
 			con_hex2("WDT CL0 reloaded before jump", "WTDAT=", dat, "WTCNT=", wdt[2]);
 		}
 	}
+	/* After this line the shim's per-log-line pet must stop: the kernel's keepalive thread (xnu
+	 * patch 0410) owns the watchdog from the jump on, and its sweetwdt_stop has to be able to end
+	 * the run (observed 2026-12-06: a 480 s cycle image never reset because iOS kept logging). */
+	ramlog_wdt_handover();
 #endif
 }
 #define LOADER_GS201_PAYLOAD(pa)	((pa) = loader_gs201_image_payload(pa))

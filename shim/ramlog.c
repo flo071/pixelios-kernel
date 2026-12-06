@@ -12,6 +12,13 @@ static char ramlog_buf[RAMLOG_SIZE];
 static unsigned ramlog_head;
 static unsigned ramlog_used;
 static unsigned ramlog_appended;	/* lines ever appended: stable cursor across eviction */
+static int ramlog_wdt_pet = 1;		/* WDT_ARMED gs201: 0 after the XNU handover */
+
+void
+ramlog_wdt_handover(void)
+{
+	ramlog_wdt_pet = 0;
+}
 /*
  * Sequential-read cursor for ramlog_copy_line: the byte offset (from head)
  * where retained line cur_idx starts. Every reader walks the lines in order
@@ -63,8 +70,11 @@ void ramlog_line(const char *line)
 	/* gs201 WDT_ARMED builds: every logged line pets ABL's CL0 watchdog (WTCNT := WTDAT, the
 	 * kp_pet / loader.c write, only with WTCON.ENABLE set and a plausible WTDAT). Long shim steps
 	 * (the gs201 Wi-Fi link table) outlast its period: observed 2026-11-19, --wlan-link=36 reset
-	 * mid-S33 and a slower-logging run mid-S28. A hang stops the lines, so a hang still resets. */
-	{
+	 * mid-S33 and a slower-logging run mid-S28. A hang stops the lines, so a hang still resets.
+	 * After the XNU handover the kernel's own keepalive thread (xnu patch 0410) owns the watchdog:
+	 * from there the per-line pet would defeat sweetwdt_stop (observed 2026-12-06, the 480 s cycle
+	 * image never reset), so ramlog_wdt_handover() turns it off. */
+	if (ramlog_wdt_pet) {
 		volatile uint32_t *wdt = (volatile uint32_t *)WDT_CL0_BASE;
 		uint32_t con = wdt[0], dat = wdt[1];
 		if ((con & (1u << 5)) && dat != 0 && dat != 0xffffffffu)

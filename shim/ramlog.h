@@ -17,6 +17,10 @@
 /* Append one complete line (no '\n'); lines longer than the cap truncate. */
 void ramlog_line(const char *line);
 
+/* WDT_ARMED gs201 builds: stop petting the CL0 watchdog from log lines (called at the XNU handover;
+ * the kernel's keepalive thread owns the watchdog from there). No-op on other builds. */
+void ramlog_wdt_handover(void);
+
 /* Drop everything (host tests only; the device never resets the log). */
 void ramlog_reset(void);
 
