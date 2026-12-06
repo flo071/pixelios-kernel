@@ -355,6 +355,32 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   `JOB_RAW` bit. 0457 acks `cs_irq_req` for every used group, services CSG events when pending even without
   the raw bit, and rings the CSG doorbell in the 20 ms stall kick (the queue doorbell alone did not wake the
   idle group). HARDWARE WRITER, unreviewed (rule 8); the M4a rerun is the hardware check.
+* **Root cause of the render stall: one CS for three subqueues [repo-obs + src].** PanVK creates a
+  CSF group with three queues (`PANVK_SUBQUEUE_VERTEX_TILER`, `_FRAGMENT`, `_COMPUTE`,
+  `panvk_vX_gpu_queue.c create_group`) and submits the vertex/tiler and fragment command streams
+  separately. The kernel user client created one CS per group and routed every `queue_index` to it
+  (kernel 0426), so the tiler stream's `cs_vt_end(cs_defer(..., SB_ID(DEFERRED_SYNC)))` — a wait for a
+  scoreboard the *fragment* queue signals — could never be satisfied: the fragment stream was queued
+  behind the tiler stream on the same CS. That is exactly the observed dump (CSG idle, `JOB_RAW=0`,
+  `blocked 0`, extract frozen at the `CALL` of the tiler job, `cmd_ptr 0`), and it is why compute-only
+  workloads (M2/M3) worked.
+* **Kernel 0458 (2026-12-06): one CS slot per queue.** `csf_group` now holds `ncs` (1..`CORE_CS_MAX`
+  3) CS slots, each with its own ring page, sync page, io line (`io in/out +0`, one 64-byte line per
+  CS), `insert`/`submitted` counters and stall timer; `csf_group_create(vm, ncs)` programs each slot
+  from the CSG `stream_stride` (`CSG_CTL + 0x40 + cs*stride`), maps ring+sync per CS at
+  `CORE_KVA + slot*0x10000 + cs*0x2000` and toggles all queue bits of the CSG doorbell.
+  `csf_submit`/`csf_wait`/`csf_dump_stuck` take the CS index, and the IOUserClient (0426) passes the
+  queue count on group create (selector 5) and the queue index on submit/wait (selectors 7/8);
+  `fLastSeq` is per (group, queue). The userland `sweet_drm_csf` shim passes `queues.count`,
+  `queue_index` and the queue in every sync point. HARDWARE WRITER, unreviewed (rule 8): local wip.
+* **Run `cycle-20261206T122212Z` (kernel 0458, shim with queue indices) [repo-obs]:** group 1 comes up
+  with three CS slots (`group 1 started with 3 of 8 CS slots`), the three PanVK init streams complete
+  on queues 0/1/2 (seqno 1 each) and the M2 blit submits to queue 2 as seqno 3. The wait then spins in
+  userspace: Vulkan's fence arrives through a `SYNCOBJ_TRANSFER` from the queue's syncobj, and the
+  shim's transfer copied `grp`/`seq` but not the new queue index, so the kernel saw
+  `(group 1, queue 0, seq 3)` against queue 0's counter 2 and answered `EINVAL` in a tight loop. The
+  shim now carries the queue through transfer/query/export/import and fails instead of spinning when
+  the kernel refuses a point; the next run is the render check.
 * M4b next: `newTextureWithDescriptor:iosurface:plane:` must bind the IOSurface's memory as the
   Vulkan image (the existing `sweet_drm_csf` surface import / prime-fd emulation is the starting
   point), and the present path must put the surface on the panel.

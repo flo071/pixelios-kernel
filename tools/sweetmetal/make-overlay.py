@@ -47,7 +47,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True, help="root-relative overlay directory to create")
     ap.add_argument("--launchd-plist", help="the root's System/Library/xpc/launchd.plist (binary plist)")
+    ap.add_argument("--job-env", action="append", default=[], metavar="KEY=VALUE",
+                    help="extra environment variable for the launchd job (repeatable; e.g. SWEET_DRM_TRACE=1)")
     a = ap.parse_args()
+    job_env = {}
+    for kv in a.job_env:
+        key, sep, val = kv.partition("=")
+        if not sep or not key:
+            die("--job-env wants KEY=VALUE, got %r" % kv)
+        job_env[key] = val
 
     here = os.path.dirname(os.path.abspath(__file__))
     src = os.path.join(here, "out")
@@ -75,9 +83,14 @@ def main():
         f.write("# processes that may see the stage-M0 Metal device (one name per line)\n")
         f.write("sweetmetaltest\n")
 
+    job = dict(JOB)
+    if job_env:
+        env = dict(job.get("EnvironmentVariables", {}))
+        env.update(job_env)
+        job["EnvironmentVariables"] = env
     os.makedirs(os.path.join(out, "System/Library/LaunchDaemons"), exist_ok=True)
     with open(os.path.join(out, "System/Library/LaunchDaemons/org.pixelios.sweetmetaltest.plist"), "wb") as f:
-        plistlib.dump(JOB, f, fmt=plistlib.FMT_XML)
+        plistlib.dump(job, f, fmt=plistlib.FMT_XML)
 
     if a.launchd_plist:
         with open(a.launchd_plist, "rb") as f:
@@ -85,7 +98,7 @@ def main():
         jobs = pl.get("LaunchDaemons")
         if not isinstance(jobs, dict):
             die("%s has no LaunchDaemons dictionary" % a.launchd_plist)
-        jobs[JOB_FILE] = JOB
+        jobs[JOB_FILE] = job
         os.makedirs(os.path.join(out, "System/Library/xpc"), exist_ok=True)
         with open(os.path.join(out, "System/Library/xpc/launchd.plist"), "wb") as f:
             plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
