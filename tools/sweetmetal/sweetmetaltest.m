@@ -415,7 +415,9 @@ main(void)
 							 * this short: every frame allocates a fresh 1440x3120 image + readback (18 MB
 							 * each), and 200 frames grew the shim's mapping arena past 15 GB and ended in an
 							 * EXC_GUARD. The render target is now reused (one image + readback per size), so the
-							 * loop is cheap and longer again. */
+							 * loop is cheap again, but each frame still creates two command buffers whose pool
+							 * BOs are not reused: 250+ frames (run cycle-20261206T220633Z) grow the shim's
+							 * arena past ~110 MB and end in EXC_GUARD again. 200 frames is the safe gate. */
 							if ([pcb status] == MTLCommandBufferStatusCompleted) {
 								int frames = 0;
 
