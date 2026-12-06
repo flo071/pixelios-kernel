@@ -214,6 +214,10 @@ half is done and committed; the device run is the remaining step.
   VK_SUCCESS`. With the three emulation fixes the trace shows `GROUP_CREATE group 1`, a submit to the
   fragment/compute subqueue, and a complete `VkDevice` on `Mali-G710 MC7`. **M1 is met: PanVK opens
   the G710 through the emulated panthor ABI and creates a device.**
+* **Clean PASS run 2026-12-06 (`cycle-20261206T095246Z`) [repo-obs]:** the test logs
+  `vkCreateDevice -> 0 VK_SUCCESS` and then
+  `RESULT: PASS PanVK opened the G710 and created a VkDevice (stage M1)` (the PASS is recorded before
+  the known teardown issue). The 300 s WDT returned the phone to fastboot by itself again.
 * **Known teardown bug (M2 item):** `vkDestroyDevice` then dies with EXC_GUARD on the ring buffer's
   CPU mapping (`map bo 9 -> 0x107204000 size 0xa00000`; the guard object is that mapping). The M1 test
   now logs PASS before teardown and lets process exit tear the client down; fixing the BO mapping
