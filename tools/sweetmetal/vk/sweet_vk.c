@@ -1257,7 +1257,10 @@ sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelin
 	PFN_vkDestroyRenderPass dr = (PFN_vkDestroyRenderPass)vk_get(vk->gipa, vk->instance, "vkDestroyRenderPass");
 
 	if (pipeline != VK_NULL_HANDLE && dp != NULL) dp(vk->dev, pipeline, NULL);
-	if (layout != VK_NULL_HANDLE && dl != NULL) dl(vk->dev, layout, NULL);
+	/* the CA pipeline layout is shared by every CA pipeline and lives for the device's lifetime: destroying
+	 * it here left the next vkCreateGraphicsPipelines with a stale handle (object-type assertion, run
+	 * cycle-20261207T030107Z) */
+	if (layout != VK_NULL_HANDLE && layout != ca_layout && dl != NULL) dl(vk->dev, layout, NULL);
 	if (pass != VK_NULL_HANDLE && dr != NULL) dr(vk->dev, pass, NULL);
 }
 
@@ -1355,11 +1358,13 @@ sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w
 	    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	smtl_log("%s: tex_create %ux%u fmt %d bpp %u enter", SWEET_VK_TAG, w, h, vk_format, bpp);
 	r = vk->CreateImage(vk->dev, &ici, NULL, &t->image);
 	if (r != VK_SUCCESS) {
 		smtl_log("%s: vkCreateImage %ux%u fmt %d -> %d", SWEET_VK_TAG, w, h, vk_format, r);
 		return -1;
 	}
+	smtl_log("%s: tex_create image %p", SWEET_VK_TAG, t->image);
 	vk->GetImageMemoryRequirements(vk->dev, t->image, &req);
 	if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) != 0) {
 		return -1;
@@ -1367,8 +1372,12 @@ sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w
 	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	mai.allocationSize = req.size;
 	mai.memoryTypeIndex = type;
-	if (vk->AllocateMemory(vk->dev, &mai, NULL, &t->mem) != VK_SUCCESS ||
-	    vk->BindImageMemory(vk->dev, t->image, t->mem, 0) != VK_SUCCESS) {
+	if (vk->AllocateMemory(vk->dev, &mai, NULL, &t->mem) != VK_SUCCESS) {
+		smtl_log("%s: tex_create allocate failed", SWEET_VK_TAG);
+		return -1;
+	}
+	smtl_log("%s: tex_create memory %p size %llu", SWEET_VK_TAG, t->mem, (unsigned long long)req.size);
+	if (vk->BindImageMemory(vk->dev, t->image, t->mem, 0) != VK_SUCCESS) {
 		return -1;
 	}
 	vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1378,9 +1387,11 @@ sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w
 	vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	vci.subresourceRange.levelCount = 1;
 	vci.subresourceRange.layerCount = 1;
+	smtl_log("%s: tex_create view enter", SWEET_VK_TAG);
 	if (vk->CreateImageView(vk->dev, &vci, NULL, &t->view) != VK_SUCCESS) {
 		return -1;
 	}
+	smtl_log("%s: tex_create view %p", SWEET_VK_TAG, t->view);
 	t->stage_size = (VkDeviceSize)w * h * bpp;
 	if (sweet_vk_buffer_create(vk, t->stage_size, &t->stage, &t->stage_mem, &t->stage_map) != 0) {
 		return -1;
@@ -1396,6 +1407,12 @@ sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	PFN_vkDestroyImage di = (PFN_vkDestroyImage)vk_get(vk->gipa, vk->instance, "vkDestroyImage");
 	PFN_vkDestroyImageView dv = (PFN_vkDestroyImageView)vk_get(vk->gipa, vk->instance, "vkDestroyImageView");
 
+	if (t->fb != VK_NULL_HANDLE) {
+		PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa, vk->instance,
+		    "vkDestroyFramebuffer");
+
+		if (df != NULL) df(vk->dev, t->fb, NULL);
+	}
 	if (t->view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->view, NULL);
 	if (t->image != VK_NULL_HANDLE && di != NULL) di(vk->dev, t->image, NULL);
 	if (t->mem != VK_NULL_HANDLE) vk->FreeMemory(vk->dev, t->mem, NULL);
@@ -1412,15 +1429,20 @@ sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pix
 	if (pixels == NULL || bpr < t->width * t->bpp) {
 		return -1;
 	}
+	smtl_log("%s: tex_upload %ux%u enter (layout %d, bpr %u)", SWEET_VK_TAG, t->width, t->height,
+	    t->layout, bpr);
 	for (uint32_t row = 0; row < t->height; row++) {
 		memcpy((uint8_t *)t->stage_map + (VkDeviceSize)row * t->width * t->bpp,
 		    (const uint8_t *)pixels + (VkDeviceSize)row * bpr, (size_t)t->width * t->bpp);
 	}
+	smtl_log("%s: tex_upload rows copied", SWEET_VK_TAG);
 	cb = sweet_vk_cmd_begin(vk);
 	if (cb == VK_NULL_HANDLE) {
 		return -1;
 	}
+	smtl_log("%s: tex_upload cmd %p", SWEET_VK_TAG, cb);
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	smtl_log("%s: tex_upload barrier 1 done (layout %d)", SWEET_VK_TAG, t->layout);
 	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.layerCount = 1;
 	region.imageExtent.width = t->width;
@@ -1428,11 +1450,14 @@ sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pix
 	region.imageExtent.depth = 1;
 	vk->CmdCopyBufferToImage(cb, t->stage, t->image,
 	    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	smtl_log("%s: tex_upload copy recorded", SWEET_VK_TAG);
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	if (sweet_vk_cmd_submit(vk, cb) != 0) {
+	smtl_log("%s: tex_upload barrier 2 done", SWEET_VK_TAG);
+	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cb) != 0) {
 		sweet_vk_cmd_free(vk, cb);
 		return -1;
 	}
+	smtl_log("%s: tex_upload submitted", SWEET_VK_TAG);
 	sweet_vk_cmd_free(vk, cb);
 	return 0;
 }
@@ -1446,6 +1471,7 @@ sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels,
 	if (pixels == NULL || bpr < t->width * t->bpp) {
 		return -1;
 	}
+	smtl_log("%s: tex_download %ux%u (layout %d)", SWEET_VK_TAG, t->width, t->height, t->layout);
 	cb = sweet_vk_cmd_begin(vk);
 	if (cb == VK_NULL_HANDLE) {
 		return -1;
@@ -1459,7 +1485,7 @@ sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels,
 	vk->CmdCopyImageToBuffer(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 	    t->stage, 1, &region);
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	if (sweet_vk_cmd_submit(vk, cb) != 0) {
+	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cb) != 0) {
 		sweet_vk_cmd_free(vk, cb);
 		return -1;
 	}
@@ -1523,6 +1549,8 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
 	rpci.pAttachments = &att;
 	rpci.subpassCount = 1;
 	rpci.pSubpasses = &sub;
+	smtl_log("%s: ca_pipeline2 enter fmt %d attrs %u bufs %u topo %d", SWEET_VK_TAG, vk_format,
+	    attr_count, buf_count, topology);
 	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
 		return -1;
 	}
@@ -1537,6 +1565,7 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
 	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &fs) != VK_SUCCESS) {
 		goto out;
 	}
+	smtl_log("%s: ca_pipeline2 modules ok", SWEET_VK_TAG);
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 	stages[0].module = vs;
@@ -1592,6 +1621,7 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
 	if (ca_pipeline_layout(vk, layout) != 0) {
 		goto out;
 	}
+	smtl_log("%s: ca_pipeline2 layout %p renderpass %p", SWEET_VK_TAG, *layout, *pass);
 	gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 	gpci.stageCount = 2;
 	gpci.pStages = stages;
@@ -1612,6 +1642,7 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
 			goto out;
 		}
 	}
+	smtl_log("%s: ca_pipeline2 pipeline %p", SWEET_VK_TAG, *pipeline);
 	ret = 0;
 out:
 	if (vs != VK_NULL_HANDLE) {
@@ -1681,17 +1712,33 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	if (vk->CreateFramebuffer2 == NULL || vk->CreateSampler == NULL) {
 		return -1;
 	}
-	fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-	fci.renderPass = d->pass;
-	fci.attachmentCount = 1;
-	fci.pAttachments = &d->target->view;
-	fci.width = d->target->width;
-	fci.height = d->target->height;
-	fci.layers = 1;
-	if (d->pass == VK_NULL_HANDLE ||
-	    vk->CreateFramebuffer2(vk->dev, &fci, NULL, &fb) != VK_SUCCESS) {
+	if (d->pass == VK_NULL_HANDLE) {
 		return -1;
 	}
+	/* One framebuffer per target and render pass, kept until the texture goes away: CA draws the same
+	 * target many times per frame, and destroying it per draw was the first suspect for the abort after
+	 * the pass (run cycle-20261207T030905Z). */
+	if (d->target->fb == VK_NULL_HANDLE || d->target->fb_pass != d->pass) {
+		if (d->target->fb != VK_NULL_HANDLE) {
+			PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
+			    vk->instance, "vkDestroyFramebuffer");
+
+			if (df != NULL) df(vk->dev, d->target->fb, NULL);
+			d->target->fb = VK_NULL_HANDLE;
+		}
+		fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+		fci.renderPass = d->pass;
+		fci.attachmentCount = 1;
+		fci.pAttachments = &d->target->view;
+		fci.width = d->target->width;
+		fci.height = d->target->height;
+		fci.layers = 1;
+		if (vk->CreateFramebuffer2(vk->dev, &fci, NULL, &d->target->fb) != VK_SUCCESS) {
+			return -1;
+		}
+		d->target->fb_pass = d->pass;
+	}
+	fb = d->target->fb;
 	if (ca_desc_pool == VK_NULL_HANDLE) {
 		VkDescriptorPoolSize sizes[2];
 		VkDescriptorPoolCreateInfo pci = { 0 };
@@ -1750,6 +1797,7 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	writes[1].pImageInfo = samplers;
 	vk->UpdateDescriptorSets(vk->dev, 2, writes, 0, NULL);
+	smtl_log("%s: ca_draw descriptor set %p (%u textures)", SWEET_VK_TAG, set, d->tex_count);
 
 	cb = sweet_vk_cmd_begin(vk);
 	if (cb == VK_NULL_HANDLE) {
@@ -1796,6 +1844,7 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 		    1, &range);
 	}
 	vk->CmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+	smtl_log("%s: ca_draw recording (pipeline %p layout %p)", SWEET_VK_TAG, d->pipeline, d->layout);
 	vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipeline);
 	vk->CmdSetViewport(cb, 0, 1, &vp);
 	vk->CmdSetScissor(cb, 0, 1, &sc);
@@ -1823,12 +1872,8 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 		goto out;
 	}
 	sweet_vk_cmd_free(vk, cb);
+	smtl_log("%s: ca_draw submitted", SWEET_VK_TAG);
 	ret = 0;
 out:
-	if (fb != VK_NULL_HANDLE) {
-		PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa, vk->instance,
-		    "vkDestroyFramebuffer");
-		if (df != NULL) df(vk->dev, fb, NULL);
-	}
 	return ret;
 }

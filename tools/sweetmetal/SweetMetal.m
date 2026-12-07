@@ -1742,6 +1742,22 @@ smtl_metallib_names(NSData *data)
 	return names;
 }
 
+/* M5: the bundle's Mach-O base, once; a crash log's addresses inside the bundle symbolize with
+ * llvm-addr2line -e out/SweetMetal.bundle/SweetMetal <addr - base>. */
+static void
+smtl_log_image_base(void)
+{
+	static int done;
+
+	if (!done++) {
+		Dl_info info;
+
+		if (dladdr((void *)smtl_log_image_base, &info) != 0) {
+			smtl_log("M5: bundle base %p", info.dli_fbase);
+		}
+	}
+}
+
 /* ---- M5: CA's translated pipelines ---- */
 static const struct ca_spv_entry *
 ca_spv_find(NSString *name, int stage)
@@ -2353,6 +2369,107 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 		sweet_vk_ca_pipeline_destroy(vk, p, l, rp);
 	}
 	return r == 0 ? 1 : 0;
+}
+
+/* M5: end-to-end draw check without CA: the same ca_draw path (VkImage target, render pass, vertex
+ * attributes/none, download) with the known-good M4 modules. Returns 1 when the draw changed pixels. */
+- (unsigned)sweetCaDrawSelfTest
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	VkPipeline p = VK_NULL_HANDLE;
+	VkPipelineLayout l = VK_NULL_HANDLE;
+	VkRenderPass rp = VK_NULL_HANDLE;
+	struct ca_draw cd;
+	struct sweet_vk_tex *g;
+	unsigned changed = 0;
+	unsigned char clear_r, clear_g, clear_b;
+
+	if (vk == NULL) {
+		return 0;
+	}
+	if (sweet_vk_ca_pipeline2(vk, 44 /* B8G8R8A8_UNORM */, 0, 1, 1,
+	    sweet_m4_vert_spv, sweet_m4_vert_spv_size, sweet_m4_frag_spv, sweet_m4_frag_spv_size,
+	    NULL, 0, NULL, 0, 4 /* TRIANGLE_LIST */, &p, &l, &rp) != 0) {
+		smtl_log("M5: selftest draw - pipeline failed");
+		return 0;
+	}
+	{
+		SweetMTLTexture *t = [[SweetMTLTexture alloc] initWithDevice:self width:64 height:64
+		    format:80 /* BGRA8Unorm */];
+
+		g = [t gpuTexture];
+		if (g == NULL) {
+			smtl_log("M5: selftest draw - no GPU texture");
+			return 0;
+		}
+		memset(&cd, 0, sizeof(cd));
+		cd.pipeline = p;
+		cd.layout = l;
+		cd.pass = rp;
+		cd.target = g;
+		cd.clear = 1;
+		cd.clear_color[0] = 0.0f;
+		cd.clear_color[1] = 0.0f;
+		cd.clear_color[2] = 0.0f;
+		cd.clear_color[3] = 1.0f;
+		cd.viewport_w = 64;
+		cd.viewport_h = 64;
+		cd.scissor_w = 64;
+		cd.scissor_h = 64;
+		cd.vertex_count = 3;
+		cd.topology = 4;
+		smtl_log_image_base();
+		/* transfer round trip first: upload a pattern, download it, compare */
+		if ([t syncToGpu] != 0) {
+			smtl_log("M5: selftest draw - upload failed");
+		} else {
+			uint8_t *check = malloc((size_t)t->w * t->h * t->bpp);
+
+			memset(check, 0, (size_t)t->w * t->h * t->bpp);
+			if (check != NULL && sweet_vk_tex_download(vk, g, check, (unsigned)t->bpr) == 0) {
+				if (memcmp(check, t->pixels, (size_t)t->w * t->h * t->bpp) == 0) {
+					smtl_log("M5: selftest transfer upload+download -> PASS");
+				} else {
+					smtl_log("M5: selftest transfer upload+download -> MISMATCH");
+				}
+			} else {
+				smtl_log("M5: selftest transfer download failed");
+			}
+			free(check);
+		}
+		smtl_log("M5: selftest draw - starting the draw");
+		{
+			int dr = sweet_vk_ca_draw(vk, &cd);
+
+			smtl_log("M5: selftest draw - ca_draw returned %d", dr);
+			if (dr != 0) {
+				[t release];
+				return 0;
+			}
+		}
+		smtl_log("M5: selftest draw - downloading");
+		if (sweet_vk_tex_download(vk, g, t->pixels, (unsigned)t->bpr) != 0) {
+			smtl_log("M5: selftest draw - download failed");
+			[t release];
+			return 0;
+		}
+		clear_r = ((unsigned char *)t->pixels)[0];
+		clear_g = ((unsigned char *)t->pixels)[1];
+		clear_b = ((unsigned char *)t->pixels)[2];
+		for (NSUInteger i = 0; i < t->w * t->h; i++) {
+			const unsigned char *px = (const unsigned char *)t->pixels + i * t->bpp;
+
+			if (px[0] != clear_r || px[1] != clear_g || px[2] != clear_b) {
+				changed++;
+			}
+		}
+		smtl_log("M5: selftest draw 64x64 -> %u pixels changed (corner %u,%u,%u), clear %u,%u,%u",
+		    changed, ((unsigned char *)t->pixels)[0], ((unsigned char *)t->pixels)[1],
+		    ((unsigned char *)t->pixels)[2], clear_r, clear_g, clear_b);
+		[t release];
+	}
+	sweet_vk_ca_pipeline_destroy(vk, p, l, rp);
+	return changed > 0 ? 1 : 0;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor

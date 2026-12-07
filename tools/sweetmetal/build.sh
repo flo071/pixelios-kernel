@@ -27,7 +27,7 @@ for need in "$CC" "$TC/ld" "$TC/ldid" "$IOS/System/Library/Frameworks/Foundation
 done
 
 CF=(-target arm64-apple-ios16.0 -isysroot "$IOS" -B "$TC" --ld-path="$TC/ld"
-    -O2 -Wall -Wextra -Wno-unused-parameter -fno-objc-arc)
+    -O2 -g -Wall -Wextra -Wno-unused-parameter -fno-objc-arc)
 O=$here/out
 rm -rf "$O"
 mkdir -p "$O/SweetMetal.bundle"

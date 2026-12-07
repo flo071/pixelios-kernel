@@ -134,6 +134,8 @@ struct sweet_vk_tex {
 	VkImage image;
 	VkDeviceMemory mem;
 	VkImageView view;
+	VkFramebuffer fb;		/* cached for the render pass it was made for */
+	VkRenderPass fb_pass;
 	VkBuffer stage;
 	VkDeviceMemory stage_mem;
 	void *stage_map;
