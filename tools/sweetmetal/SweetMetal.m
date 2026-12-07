@@ -201,6 +201,16 @@ sweet_device_vk(id self)
 - (void)setCompletionQueue:(id)q;
 @end
 
+/* M5: an MTLSamplerState over a VkSampler (CA/apps create these before binding textures). */
+@interface SweetMTLSamplerState : SweetForward <MTLSamplerState> {
+@public
+	id dev;
+	VkSampler vk_sampler;
+	NSString *label;
+}
+- (id)initWithDevice:(id)d sampler:(VkSampler)s;
+@end
+
 @class SweetMTLBlitEncoder;
 
 /* M5: CA allocates through an MTLHeap (newHeapWithDescriptor:). The heaps here are virtual: every buffer or
@@ -1147,6 +1157,37 @@ struct smtl_draw {
 @end
 
 
+@implementation SweetMTLSamplerState
+
+- (id)initWithDevice:(id)d sampler:(VkSampler)s
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		vk_sampler = s;
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	struct sweet_vk *vk = sweet_device_vk(dev);
+
+	if (vk_sampler != VK_NULL_HANDLE && vk != NULL) {
+		sweet_vk_sampler_destroy(vk, vk_sampler);
+	}
+	[label release];
+	[dev release];
+	[super dealloc];
+}
+
+- (id<MTLDevice>)device { return dev; }
+- (MTLSamplerDescriptor *)descriptor { return nil; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
+
+@end
+
 @implementation SweetMTLHeap
 
 - (id)initWithDevice:(id)d size:(NSUInteger)size
@@ -1475,6 +1516,8 @@ struct smtl_draw {
 	[command release];
 	[super dealloc];
 }
+
+- (id<MTLDevice>)device { return command != nil ? [command device] : nil; }
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state
 {
@@ -2092,6 +2135,38 @@ sweet_client_allowed(const char *name)
 /* M5: CA read these and got zero through the forwarding stub. */
 - (NSUInteger)maxTextureLayers { return 2048; }
 - (NSUInteger)maxComputeThreadgroupMemory { return 64 * 1024; }
+
+- (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	struct sweet_vk_sampler_params sp;
+	VkSampler s = VK_NULL_HANDLE;
+
+	if (vk == NULL || descriptor == nil) {
+		return nil;
+	}
+	memset(&sp, 0, sizeof(sp));
+	sp.min_filter = [descriptor minFilter] == MTLSamplerMinMagFilterNearest ? 0 : 1;
+	sp.mag_filter = [descriptor magFilter] == MTLSamplerMinMagFilterNearest ? 0 : 1;
+	sp.mip_filter = [descriptor mipFilter] == MTLSamplerMipFilterNearest ? 0 :
+	    ([descriptor mipFilter] == MTLSamplerMipFilterNotMipmapped ? 0 : 1);
+	sp.address_u = (int)[descriptor sAddressMode];
+	sp.address_v = (int)[descriptor tAddressMode];
+	sp.address_w = (int)[descriptor rAddressMode];
+	sp.max_lod = (float)[descriptor lodMaxClamp];
+	sp.min_lod = (float)[descriptor lodMinClamp];
+	sp.lod_bias = 0.0f;
+	sp.compare = -1;
+	if (sweet_vk_sampler_create(vk, &sp, &s) != 0) {
+		smtl_log("newSamplerStateWithDescriptor: Vulkan sampler failed (min %lu mag %lu)",
+		    (unsigned long)[descriptor minFilter], (unsigned long)[descriptor magFilter]);
+		return nil;
+	}
+	return [[[SweetMTLSamplerState alloc] initWithDevice:self sampler:s] autorelease];
+}
+
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { (void)count; return NO; }
+- (BOOL)supportsExtendedXRNFormats { return NO; }
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
 {

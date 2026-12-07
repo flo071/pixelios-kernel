@@ -1877,3 +1877,41 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 out:
 	return ret;
 }
+
+int
+sweet_vk_sampler_create(struct sweet_vk *vk, const struct sweet_vk_sampler_params *p, VkSampler *out)
+{
+	VkSamplerCreateInfo sci = { 0 };
+
+	if (vk->CreateSampler == NULL) {
+		return -1;
+	}
+	sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+	sci.magFilter = (VkFilter)p->mag_filter;
+	sci.minFilter = (VkFilter)p->min_filter;
+	sci.mipmapMode = (VkSamplerMipmapMode)p->mip_filter;
+	sci.addressModeU = (VkSamplerAddressMode)p->address_u;
+	sci.addressModeV = (VkSamplerAddressMode)p->address_v;
+	sci.addressModeW = (VkSamplerAddressMode)p->address_w;
+	sci.maxLod = p->max_lod;
+	sci.minLod = p->min_lod;
+	sci.mipLodBias = p->lod_bias;
+	if (p->compare >= 0) {
+		sci.compareEnable = VK_TRUE;
+		sci.compareOp = (VkCompareOp)p->compare;
+	}
+	if (vk->CreateSampler(vk->dev, &sci, NULL, out) != VK_SUCCESS) {
+		return -1;
+	}
+	return 0;
+}
+
+void
+sweet_vk_sampler_destroy(struct sweet_vk *vk, VkSampler s)
+{
+	PFN_vkDestroySampler ds = (PFN_vkDestroySampler)vk_get(vk->gipa, vk->instance, "vkDestroySampler");
+
+	if (s != VK_NULL_HANDLE && ds != NULL) {
+		ds(vk->dev, s, NULL);
+	}
+}

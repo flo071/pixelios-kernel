@@ -121,6 +121,8 @@ int sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, i
     const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
     VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass);
 void sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelineLayout layout, VkRenderPass pass);
+/* M5: destroy a sampler created by sweet_vk_sampler_create. */
+void sweet_vk_sampler_destroy(struct sweet_vk *vk, VkSampler s);
 
 /* M4a bisect: clear an image with vkCmdClearColorImage, copy it back, return the pixels (no render pass). */
 int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels);
@@ -195,6 +197,15 @@ int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, 
     unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout,
     VkRenderPass *pass);
 int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d);
+
+/* M5: a sampler from Metal's descriptor fields (filter/address modes/max LOD). 0 on success. */
+struct sweet_vk_sampler_params {
+	int min_filter, mag_filter, mip_filter;
+	int address_u, address_v, address_w;
+	float max_lod, min_lod, lod_bias;
+	int compare;
+};
+int sweet_vk_sampler_create(struct sweet_vk *vk, const struct sweet_vk_sampler_params *p, VkSampler *out);
 
 /* Stage-M4 gate: render one triangle (the m4.vert/m4.frag SPIR-V) into a width x height RGBA8 image,
  * copy it back and return a malloc'd RGBA8 buffer. 0 on success. */
