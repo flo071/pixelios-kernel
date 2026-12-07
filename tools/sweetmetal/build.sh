@@ -75,6 +75,15 @@ else
 	printf '%s\n' 'static const char *sweet_ca_function_names[] = { 0 };' \
 		'static const unsigned sweet_ca_function_names_count = 0;' > "$O/ca_function_names.h"
 fi
+# M5: the SPIR-V of CA's pipelines, translated offline when the metallib and the metal2vulkan CLI are given.
+if [ -n "${CA_METALLIB:-}" ] && [ -n "${METAL2VULKAN:-}" ] && [ -n "${M2V_PROFILE:-}" ] && [ -f "$CA_METALLIB" ]; then
+	python3 "$here/gen-ca-spv.py" --metal2vulkan "$METAL2VULKAN" --metallib "$CA_METALLIB" --profile "$M2V_PROFILE" \
+		--out "$O/ca_spv.h" --workdir "$O/ca_spv.work" >/dev/null
+else
+	printf '%s\n' 'struct ca_spv_entry { const char *name; int stage; const uint32_t *words; unsigned size; };' \
+		'static const struct ca_spv_entry ca_spv[] = { { 0, 0, 0, 0 } };' \
+		'static const unsigned ca_spv_count = 0;' > "$O/ca_spv.h"
+fi
 
 "$CC" "${CF[@]}" "${VKINC[@]}" -I"$O" -dynamiclib \
 	-install_name /usr/local/lib/SweetMetal.bundle/SweetMetal \

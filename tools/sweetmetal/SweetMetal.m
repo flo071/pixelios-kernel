@@ -40,6 +40,7 @@
 #include "sweet_m3_spv.h"
 #include "sweet_m4_spv.h"
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
+#include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
@@ -192,8 +193,12 @@ sweet_device_vk(id self)
 	NSString *label;
 	NSString *vertex_name;
 	NSString *fragment_name;
+	VkPipeline vk_pipeline;		/* M5: built from CA's translated SPIR-V; VK_NULL_HANDLE for the M4 test pipeline */
+	VkPipelineLayout vk_layout;
+	VkRenderPass vk_pass;
 }
 - (id)initWithDevice:(id)d vertex:(NSString *)v fragment:(NSString *)f;
+- (void)setVk:(VkPipeline)p layout:(VkPipelineLayout)l pass:(VkRenderPass)rp;
 @end
 
 @interface SweetMTLFunction : SweetForward <MTLFunction> {
@@ -919,8 +924,20 @@ sweet_device_vk(id self)
 	return self;
 }
 
+- (void)setVk:(VkPipeline)p layout:(VkPipelineLayout)l pass:(VkRenderPass)rp
+{
+	vk_pipeline = p;
+	vk_layout = l;
+	vk_pass = rp;
+}
+
 - (void)dealloc
 {
+	struct sweet_vk *vk = sweet_device_vk(dev);
+
+	if (vk != NULL) {
+		sweet_vk_ca_pipeline_destroy(vk, vk_pipeline, vk_layout, vk_pass);
+	}
 	[vertex_name release];
 	[fragment_name release];
 	[label release];
@@ -976,6 +993,62 @@ sweet_device_vk(id self)
 }
 
 @end
+
+/* ---- M5: CA's translated pipelines ---- */
+static const struct ca_spv_entry *
+ca_spv_find(NSString *name, int stage)
+{
+	const char *n;
+
+	if (name == nil) {
+		return NULL;
+	}
+	n = [name UTF8String];
+	for (unsigned i = 0; i < ca_spv_count; i++) {
+		if (ca_spv[i].stage == stage && ca_spv[i].name != NULL && strcmp(ca_spv[i].name, n) == 0) {
+			return &ca_spv[i];
+		}
+	}
+	return NULL;
+}
+
+/* MTLPixelFormat -> VkFormat of the color attachment CA builds its pipeline for. */
+static int
+ca_vk_format(NSUInteger fmt)
+{
+	switch (fmt) {
+	case MTLPixelFormatBGRA8Unorm: return 44;	/* VK_FORMAT_B8G8R8A8_UNORM */
+	case MTLPixelFormatBGRA8Unorm_sRGB: return 50;	/* VK_FORMAT_B8G8R8A8_SRGB */
+	case MTLPixelFormatRGBA8Unorm: return 37;	/* VK_FORMAT_R8G8B8A8_UNORM */
+	case MTLPixelFormatRGBA8Unorm_sRGB: return 43;	/* VK_FORMAT_R8G8B8A8_SRGB */
+	case MTLPixelFormatRGBA16Float: return 97;	/* VK_FORMAT_R16G16B16A16_SFLOAT */
+	default: return 0;
+	}
+}
+
+/* MTLBlendFactor -> VkBlendFactor (the numeric spaces differ from SRC_ALPHA on). */
+static int
+ca_vk_blend(NSUInteger f)
+{
+	switch (f) {
+	case MTLBlendFactorZero: return 0;
+	case MTLBlendFactorOne: return 1;
+	case MTLBlendFactorSourceColor: return 2;
+	case MTLBlendFactorOneMinusSourceColor: return 3;
+	case MTLBlendFactorDestinationColor: return 4;
+	case MTLBlendFactorOneMinusDestinationColor: return 5;
+	case MTLBlendFactorSourceAlpha: return 6;
+	case MTLBlendFactorOneMinusSourceAlpha: return 7;
+	case MTLBlendFactorDestinationAlpha: return 8;
+	case MTLBlendFactorOneMinusDestinationAlpha: return 9;
+	case MTLBlendFactorBlendColor: return 10;
+	case MTLBlendFactorOneMinusBlendColor: return 11;
+	case MTLBlendFactorBlendAlpha: return 12;
+	case MTLBlendFactorOneMinusBlendAlpha: return 13;
+	case MTLBlendFactorSourceAlphaSaturated: return 14;
+	default: return 1;	/* One */
+	}
+}
 
 /* Is this process allowed to see the stage-M0 device? Default: only the smoke test. */
 static int
@@ -1468,11 +1541,33 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	}
 	{
 		MTLRenderPipelineColorAttachmentDescriptor *att = descriptor.colorAttachments[0];
+		const struct ca_spv_entry *ve = ca_spv_find([vertex name], 0);
+		const struct ca_spv_entry *fe = ca_spv_find([fragment name], 1);
+		int vfmt = ca_vk_format([att pixelFormat]);
 
-		smtl_log("newRenderPipelineState: %s + %s (M4 triangle; format %lu blend %d src %lu dst %lu op %lu)",
+		smtl_log("newRenderPipelineState: %s + %s (format %lu blend %d src %lu dst %lu op %lu)",
 		    [[vertex name] UTF8String], [[fragment name] UTF8String], (unsigned long)[att pixelFormat],
 		    (int)[att isBlendingEnabled], (unsigned long)[att sourceRGBBlendFactor],
 		    (unsigned long)[att destinationRGBBlendFactor], (unsigned long)[att rgbBlendOperation]);
+		smtl_log("M5: lookup v=%d f=%d count=%u vfmt=%d", ve != NULL, fe != NULL, ca_spv_count, vfmt);
+		if (ve != NULL && fe != NULL && vfmt != 0) {	/* M5: CA's own pipeline */
+			VkPipeline p = VK_NULL_HANDLE;
+			VkPipelineLayout l = VK_NULL_HANDLE;
+			VkRenderPass rp = VK_NULL_HANDLE;
+			SweetMTLRenderPipeline *ret = [[SweetMTLRenderPipeline alloc] initWithDevice:self
+			    vertex:[vertex name] fragment:[fragment name]];
+
+			if (sweet_vk_ca_pipeline(vk, vfmt, (int)[att isBlendingEnabled],
+			    ca_vk_blend([att sourceRGBBlendFactor]), ca_vk_blend([att destinationRGBBlendFactor]),
+			    ve->words, ve->size, fe->words, fe->size, &p, &l, &rp) == 0) {
+				[ret setVk:p layout:l pass:rp];
+				smtl_log("M5: pipeline %s + %s -> VkPipeline %p (vk format %d)",
+				    [[vertex name] UTF8String], [[fragment name] UTF8String], p, vfmt);
+			} else {
+				smtl_log("M5: pipeline %s + %s failed", [[vertex name] UTF8String], [[fragment name] UTF8String]);
+			}
+			return ret;
+		}
 	}
 	return [[SweetMTLRenderPipeline alloc] initWithDevice:self vertex:[vertex name]
 	    fragment:[fragment name]];

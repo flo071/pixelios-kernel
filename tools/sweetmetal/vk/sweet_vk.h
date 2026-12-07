@@ -101,6 +101,13 @@ int sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuf
 int sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
     uint32_t gy, uint32_t gz);
 
+/* M5: one CA-style graphics pipeline: two SPIR-V modules, one color attachment of `vk_format`, optional
+ * blending, a four-Float4 vertex input (the descriptor the CA modules were translated with). */
+int sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor,
+    const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
+    VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass);
+void sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelineLayout layout, VkRenderPass pass);
+
 /* M4a bisect: clear an image with vkCmdClearColorImage, copy it back, return the pixels (no render pass). */
 int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels);
 

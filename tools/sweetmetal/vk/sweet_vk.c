@@ -937,3 +937,157 @@ out:
 	}
 	return ret;
 }
+
+int
+sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor,
+    const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
+    VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass)
+{
+	VkAttachmentDescription att = { 0 };
+	VkAttachmentReference att_ref = { 0 };
+	VkSubpassDescription sub = { 0 };
+	VkRenderPassCreateInfo rpci = { 0 };
+	VkShaderModuleCreateInfo smci = { 0 };
+	VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+	VkPipelineShaderStageCreateInfo stages[2] = { { 0 } };
+	VkVertexInputBindingDescription bind = { 0 };
+	VkVertexInputAttributeDescription attr[4] = { { 0 } };
+	VkPipelineVertexInputStateCreateInfo vi = { 0 };
+	VkPipelineInputAssemblyStateCreateInfo ia = { 0 };
+	VkViewport viewport = { 0 };
+	VkRect2D scissor = { { 0, 0 }, { 1, 1 } };
+	VkPipelineViewportStateCreateInfo vp = { 0 };
+	VkPipelineRasterizationStateCreateInfo rs = { 0 };
+	VkPipelineMultisampleStateCreateInfo ms = { 0 };
+	VkPipelineColorBlendAttachmentState cba = { 0 };
+	VkPipelineColorBlendStateCreateInfo cb = { 0 };
+	VkPipelineLayoutCreateInfo plci = { 0 };
+	VkGraphicsPipelineCreateInfo gpci = { 0 };
+	int ret = -1;
+
+	att.format = (VkFormat)vk_format;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	att_ref.attachment = 0;
+	att_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sub.colorAttachmentCount = 1;
+	sub.pColorAttachments = &att_ref;
+	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpci.attachmentCount = 1;
+	rpci.pAttachments = &att;
+	rpci.subpassCount = 1;
+	rpci.pSubpasses = &sub;
+	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
+		return -1;
+	}
+	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	smci.codeSize = vert_bytes;
+	smci.pCode = vert;
+	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &vs) != VK_SUCCESS) {
+		goto out;
+	}
+	smci.codeSize = frag_bytes;
+	smci.pCode = frag;
+	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &fs) != VK_SUCCESS) {
+		goto out;
+	}
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vs;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = fs;
+	stages[1].pName = "main";
+	bind.binding = 0;
+	bind.stride = 32;
+	bind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+	for (unsigned i = 0; i < 4; i++) {
+		attr[i].location = i;
+		attr[i].binding = 0;
+		attr[i].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+		attr[i].offset = i * 16;
+	}
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+	vi.vertexBindingDescriptionCount = 1;
+	vi.pVertexBindingDescriptions = &bind;
+	vi.vertexAttributeDescriptionCount = 4;
+	vi.pVertexAttributeDescriptions = attr;
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	viewport.width = 1.0f;
+	viewport.height = 1.0f;
+	viewport.maxDepth = 1.0f;
+	scissor.extent.width = 1;
+	scissor.extent.height = 1;
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = 1;
+	vp.pViewports = &viewport;
+	vp.scissorCount = 1;
+	vp.pScissors = &scissor;
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE;
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	rs.lineWidth = 1.0f;
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	cba.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
+	cba.srcColorBlendFactor = (VkBlendFactor)src_factor;
+	cba.dstColorBlendFactor = (VkBlendFactor)dst_factor;
+	cba.colorBlendOp = VK_BLEND_OP_ADD;
+	cba.srcAlphaBlendFactor = (VkBlendFactor)src_factor;
+	cba.dstAlphaBlendFactor = (VkBlendFactor)dst_factor;
+	cba.alphaBlendOp = VK_BLEND_OP_ADD;
+	cba.colorWriteMask = 0xF;
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cba;
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, layout) != VK_SUCCESS) {
+		goto out;
+	}
+	gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	gpci.stageCount = 2;
+	gpci.pStages = stages;
+	gpci.pVertexInputState = &vi;
+	gpci.pInputAssemblyState = &ia;
+	gpci.pViewportState = &vp;
+	gpci.pRasterizationState = &rs;
+	gpci.pMultisampleState = &ms;
+	gpci.pColorBlendState = &cb;
+	gpci.layout = *layout;
+	gpci.renderPass = *pass;
+	if (vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline) != VK_SUCCESS) {
+		goto out;
+	}
+	ret = 0;
+out:
+	if (vs != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (d != NULL) d(vk->dev, vs, NULL);
+	}
+	if (fs != VK_NULL_HANDLE) {
+		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
+		if (d != NULL) d(vk->dev, fs, NULL);
+	}
+	return ret;
+}
+
+void
+sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelineLayout layout, VkRenderPass pass)
+{
+	PFN_vkDestroyPipeline dp = (PFN_vkDestroyPipeline)vk_get(vk->gipa, vk->instance, "vkDestroyPipeline");
+	PFN_vkDestroyPipelineLayout dl = (PFN_vkDestroyPipelineLayout)vk_get(vk->gipa, vk->instance, "vkDestroyPipelineLayout");
+	PFN_vkDestroyRenderPass dr = (PFN_vkDestroyRenderPass)vk_get(vk->gipa, vk->instance, "vkDestroyRenderPass");
+
+	if (pipeline != VK_NULL_HANDLE && dp != NULL) dp(vk->dev, pipeline, NULL);
+	if (layout != VK_NULL_HANDLE && dl != NULL) dl(vk->dev, layout, NULL);
+	if (pass != VK_NULL_HANDLE && dr != NULL) dr(vk->dev, pass, NULL);
+}
