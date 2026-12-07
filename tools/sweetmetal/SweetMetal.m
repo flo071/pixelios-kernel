@@ -43,6 +43,33 @@
 #include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
+
+/*
+ * M5: bytes per pixel of the MTLPixelFormats CoreAnimation allocates on our device (run
+ * cycle-20261207T014628Z asked for 23 R16Uint, 25 R16Float, 43 BGR5A1Unorm, 55 R32Float, 80 BGRA8Unorm
+ * and 105 RG32Float). The textures are CPU memory, so only the row layout matters; 0 = not supported.
+ */
+static unsigned
+smtl_format_bpp(NSUInteger fmt)
+{
+	if (fmt >= 10 && fmt <= 14) {
+		return 1;			/* R8 */
+	}
+	if ((fmt >= 20 && fmt <= 25) || (fmt >= 30 && fmt <= 34) || (fmt >= 40 && fmt <= 43)) {
+		return 2;			/* R16, RG8, B5G6R5/A1BGR5/ABGR4/BGR5A1 */
+	}
+	if ((fmt >= 53 && fmt <= 55) || (fmt >= 60 && fmt <= 65) || (fmt >= 70 && fmt <= 74) ||
+	    (fmt >= 80 && fmt <= 81) || (fmt >= 90 && fmt <= 94)) {
+		return 4;			/* R32, RG16, RGBA8, BGRA8, RGB10A2/RG11B10/RGB9E5/BGR10A2 */
+	}
+	if ((fmt >= 103 && fmt <= 105) || (fmt >= 110 && fmt <= 115) || (fmt >= 252 && fmt <= 255)) {
+		return 8;			/* RG32, RGBA16, depth/stencil */
+	}
+	if (fmt >= 123 && fmt <= 125) {
+		return 16;			/* RGBA32 */
+	}
+	return 0;
+}
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
 #define SMTL_DEFAULT_CLIENT "sweetmetaltest"
 
@@ -179,12 +206,14 @@ sweet_device_vk(id self)
 	NSUInteger usage;
 	uint8_t *pixels;
 	NSUInteger bpr;		/* row stride of `pixels` (an IOSurface's may be padded) */
+	unsigned bpp;		/* bytes per pixel of `pixel_format` (M5: CA uses 1/2/4/8/16 bytes) */
 	int owns_pixels;	/* 0: `pixels` is an IOSurface's base address */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format base:(void *)base bytesPerRow:(NSUInteger)bytes_per_row;
+- (unsigned)bytesPerPixel;
 @end
 
 @interface SweetMTLRenderPipeline : SweetForward <MTLRenderPipelineState> {
@@ -206,6 +235,7 @@ sweet_device_vk(id self)
 	struct sweet_vk *vk;
 	id dev;
 	NSString *name;
+	NSString *label;
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v name:(NSString *)n;
 @end
@@ -622,6 +652,66 @@ sweet_device_vk(id self)
 	}
 }
 
+/*
+ * M5: the CA textures are CPU memory (tools/sweetmetal/SweetMetal.m, SweetMTLTexture), so a texture copy is a
+ * row copy. Only regions inside both textures are copied; a format mismatch copies the common prefix of the
+ * two row spans (CoreAnimation copies same-format surfaces). GPU-side copies arrive with the VkImage texture
+ * path.
+ */
+- (void)copyFromTexture:(id<MTLTexture>)source_texture sourceSlice:(NSUInteger)source_slice
+    sourceLevel:(NSUInteger)source_level sourceOrigin:(MTLOrigin)source_origin
+    sourceSize:(MTLSize)source_size toTexture:(id<MTLTexture>)destination_texture
+    destinationSlice:(NSUInteger)destination_slice destinationLevel:(NSUInteger)destination_level
+    destinationOrigin:(MTLOrigin)destination_origin
+{
+	SweetMTLTexture *src = (SweetMTLTexture *)source_texture;
+	SweetMTLTexture *dst = (SweetMTLTexture *)destination_texture;
+	NSUInteger rows, src_pitch, dst_pitch, bytes;
+
+	if (command == nil || ![src isKindOfClass:[SweetMTLTexture class]] ||
+	    ![dst isKindOfClass:[SweetMTLTexture class]]) {
+		smtl_log("MTLBlitEncoder: texture copy refused (not our textures)");
+		return;
+	}
+	(void)source_slice; (void)source_level; (void)destination_slice; (void)destination_level;
+	if (source_origin.x + source_size.width > src->w || source_origin.y + source_size.height > src->h ||
+	    destination_origin.x + source_size.width > dst->w || destination_origin.y + source_size.height > dst->h ||
+	    source_size.width == 0 || source_size.height == 0) {
+		smtl_log("MTLBlitEncoder: texture copy out of bounds (%lux%lu at %lu,%lu -> %lu,%lu)",
+		    (unsigned long)source_size.width, (unsigned long)source_size.height,
+		    (unsigned long)source_origin.x, (unsigned long)source_origin.y,
+		    (unsigned long)destination_origin.x, (unsigned long)destination_origin.y);
+		return;
+	}
+	rows = source_size.height;
+	src_pitch = src->bpp * source_size.width;
+	dst_pitch = dst->bpp * source_size.width;
+	bytes = src_pitch < dst_pitch ? src_pitch : dst_pitch;
+	if (src->bpp != dst->bpp) {
+		static int once;
+
+		if (!once++) {
+			smtl_log("MTLBlitEncoder: texture copy between %u and %u byte pixels (copying %lu bytes per row)",
+			    src->bpp, dst->bpp, (unsigned long)bytes);
+		}
+	}
+	for (NSUInteger row = 0; row < rows; row++) {
+		memcpy(dst->pixels + (destination_origin.y + row) * dst->bpr + destination_origin.x * dst->bpp,
+		    src->pixels + (source_origin.y + row) * src->bpr + source_origin.x * src->bpp, bytes);
+	}
+	smtl_log("MTLBlitEncoder: texture copy %lux%lu (format %lu -> %lu)", (unsigned long)source_size.width,
+	    (unsigned long)source_size.height, (unsigned long)src->pixel_format, (unsigned long)dst->pixel_format);
+}
+
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture
+{
+	static int once;
+
+	if (!once++) {
+		smtl_log("MTLBlitEncoder: generateMipmapsForTexture no-op (our textures are single-level)");
+	}
+}
+
 - (void)endEncoding
 {
 	ended = 1;
@@ -646,8 +736,10 @@ sweet_device_vk(id self)
 	return self;
 }
 
-- (void)dealloc { [name release]; [dev release]; [super dealloc]; }
+- (void)dealloc { [label release]; [name release]; [dev release]; [super dealloc]; }
 - (NSString *)name { return name; }
+- (NSString *)label { return label; }
+- (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
 - (MTLFunctionType)functionType
 {
 	if ([name isEqualToString:@"m4_vertex"]) {
@@ -824,15 +916,21 @@ sweet_device_vk(id self)
 	w = width;
 	h = height;
 	pixel_format = format;
-	bpr = w * 4;
+	bpp = smtl_format_bpp(format);
+	if (bpp == 0) {
+		smtl_log("MTLTexture: format %lu has no known pixel size", (unsigned long)format);
+		[self release];
+		return nil;
+	}
+	bpr = w * bpp;
 	owns_pixels = 1;
-	pixels = calloc(w * h, 4);
+	pixels = calloc(w * h, bpp);
 	if (width == 0 || height == 0 || pixels == NULL) {
 		[self release];
 		return nil;
 	}
-	smtl_log("MTLTexture: %lux%lu format %lu", (unsigned long)w, (unsigned long)h,
-	    (unsigned long)format);
+	smtl_log("MTLTexture: %lux%lu format %lu (%u bytes per pixel)", (unsigned long)w, (unsigned long)h,
+	    (unsigned long)format, bpp);
 	return self;
 }
 
@@ -848,10 +946,11 @@ sweet_device_vk(id self)
 	w = width;
 	h = height;
 	pixel_format = format;
-	bpr = bytes_per_row ? bytes_per_row : width * 4;
+	bpp = smtl_format_bpp(format);
+	bpr = bytes_per_row ? bytes_per_row : width * bpp;
 	owns_pixels = 0;
 	pixels = base;
-	if (width == 0 || height == 0 || pixels == NULL || bpr < width * 4) {
+	if (bpp == 0 || width == 0 || height == 0 || pixels == NULL || bpr < width * bpp) {
 		[self release];
 		return nil;
 	}
@@ -875,6 +974,7 @@ sweet_device_vk(id self)
 - (NSUInteger)mipmapLevelCount { return 1; }
 - (NSUInteger)sampleCount { return 1; }
 - (NSUInteger)pixelFormat { return pixel_format; }
+- (unsigned)bytesPerPixel { return bpp; }
 - (NSUInteger)usage { return usage; }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
@@ -890,8 +990,8 @@ sweet_device_vk(id self)
 	}
 	for (NSUInteger row = 0; row < region.size.height; row++) {
 		memcpy((uint8_t *)bytes + row * bytes_per_row,
-		    pixels + (region.origin.y + row) * bpr + region.origin.x * 4,
-		    region.size.width * 4);
+		    pixels + (region.origin.y + row) * bpr + region.origin.x * bpp,
+		    region.size.width * bpp);
 	}
 }
 
@@ -904,8 +1004,8 @@ sweet_device_vk(id self)
 		return;
 	}
 	for (NSUInteger row = 0; row < region.size.height; row++) {
-		memcpy(pixels + (region.origin.y + row) * bpr + region.origin.x * 4,
-		    (const uint8_t *)bytes + row * bytes_per_row, region.size.width * 4);
+		memcpy(pixels + (region.origin.y + row) * bpr + region.origin.x * bpp,
+		    (const uint8_t *)bytes + row * bytes_per_row, region.size.width * bpp);
 	}
 }
 
@@ -1448,8 +1548,8 @@ sweet_client_allowed(const char *name)
 	width = [descriptor width];
 	height = [descriptor height];
 	format = [descriptor pixelFormat];
-	if (format != MTLPixelFormatRGBA8Unorm) {
-		smtl_log("newTextureWithDescriptor: only RGBA8Unorm is supported (got %lu)",
+	if (smtl_format_bpp(format) == 0) {
+		smtl_log("newTextureWithDescriptor: format %lu has no known pixel size",
 		    (unsigned long)format);
 		return nil;
 	}
@@ -1531,6 +1631,24 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	IOSurfaceUnlock(iosurface, kIOSurfaceLockAvoidSync, NULL);
 	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
 	    format:format base:base bytesPerRow:bpr];
+}
+
+- (void)setGPUPriority:(NSUInteger)priority
+{
+	smtl_log("M5: setGPUPriority %lu (no-op)", (unsigned long)priority);
+}
+
+/* CA's binary pipeline archive (M5): we have no archives, and nil makes CA fall back to compiling. */
+- (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)err
+{
+	static int logged;
+
+	(void)err;
+	if (!logged++) {
+		smtl_log("M5: newPipelineLibraryWithFilePath: %s -> nil (no archives; CA compiles instead)",
+		    path != nil ? [path UTF8String] : "(nil)");
+	}
+	return nil;
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor
