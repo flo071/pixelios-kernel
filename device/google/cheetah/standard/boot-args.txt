@@ -35,7 +35,7 @@ sweetfb_alpha=1
 # 2026-11-28: the bootloader splash stays until iOS draws its boot logo (patch 0450: no kernel progress meter)
 sweetnoprogress=1
 sweetfb_hz=60
-sweetsurf_rowalign=0
+sweetsurf_rowalign=1
 sweetjetsam_skip=driverkitd,sweetcomputetest
 sweetenv=backboardd:DYLD_INSERT_LIBRARIES=/usr/lib/sweetprobe.dylib:/usr/lib/libsweetgl.dylib,SWEETGL_PANELTWIN=1,SWEETGL_LIVECOPY=1,MESA_SHADER_CACHE_DIR=/var/mobile/Library/Caches/com.pixelios.mesa,CA_FORCE_TIMER=1
 
