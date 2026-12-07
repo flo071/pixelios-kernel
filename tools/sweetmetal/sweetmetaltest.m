@@ -382,9 +382,15 @@ main(void)
 				}
 				smtl_log("RESULT: PASS Metal render triangle into an IOSurface (stage M4b-1)");
 
-				/* Stage M4b-2: the same object graph, but the target is the framebuffer's panel surface
-				 * (its scanout buffer), so the display shows what Metal rendered. */
-				{
+				/*
+				 * Stage M4b-2: the same object graph, but the target is the framebuffer's panel surface
+				 * (its scanout buffer), so the display shows what Metal rendered. This draws over the live
+				 * UI (and the 200-frame animation flashes for ~20 s), so it runs only when asked for:
+				 * job env SWEETMETAL_PANEL=1 (make-overlay.py --job-env SWEETMETAL_PANEL=1).
+				 */
+				if (getenv("SWEETMETAL_PANEL") == NULL) {
+					smtl_log("M4b-2: panel stages skipped (SWEETMETAL_PANEL not set)");
+				} else {
 					uint32_t pid = [(id)device sweetPanelSurfaceID];
 					IOSurfaceRef panel = pid ? IOSurfaceLookup((IOSurfaceID)pid) : NULL;
 
