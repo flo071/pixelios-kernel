@@ -510,6 +510,86 @@ be forwarded silently (run `cycle-20261206T230209Z`):
   the CPU. The 2026-12-03 boots won that race -> GLES + GPU-scaled panel twin -> sharp UI. M5 removes
   the race by giving backboardd a working Metal device.
 
+### 4h. M5: CoreAnimation loads, builds pipelines, and what stopped it (2026-12-07 night)
+
+Sequence of hardware runs (`sweetmetal=1`, `backboardd` + `SpringBoard` in `sweetmetal-clients`,
+300 s watchdog image, root restored after each):
+
+1. **Function lookup is by descriptor.** CA calls `newFunctionWithDescriptor:error:`
+   (`MTLFunctionDescriptor`), not `newFunctionWithName:`; while that was forwarded, backboardd aborted
+   with "Metal failed to load fragment function" (SIGABRT, restart loop, run `cycle-20261206T232109Z`).
+2. **Libraries report their own functions.** CA opens `QuartzCore.framework/default.metallib` (141
+   functions) and `HDRProcessing.framework/default.metallib` (166). `SweetMTLLibrary` now parses the
+   MTLB container at runtime (`smtl_metallib_names()`, same walk as `tools/sweetmetal/gen-ca-names.py`)
+   and `functionNames` returns exactly those names. Run `cycle-20261207T020731Z` logs both counts on
+   the device.
+3. **Pipelines need CA's set-1 layout.** The translated modules use set 1, binding 0 = runtime array of
+   sampled images, binding 2 = runtime array of samplers, and 36 bytes of push constants. With an
+   empty pipeline layout `vkCreateGraphicsPipelines` SIGSEGVs inside the bundle; the layout (set 0
+   empty, set 1 with 32+32 entries, 64-byte push-constant range) fixed it. Since then CA's pipelines
+   are created for real: `M5: pipeline downsample_blur_vert_lph + narrow_blur_23_frag_lph ->
+   VkPipeline ... (vk format 97)`.
+4. **Textures: every format CA allocates.** It asked for 23 R16Uint, 25 R16Float, 43 BGR5A1Unorm, 55
+   R32Float, 80 BGRA8Unorm and 105 RG32Float, and only RGBA8Unorm was accepted; the refusal was what
+   stopped CA. `smtl_format_bpp()` gives each a pixel size, textures size their rows from it, and the
+   blit encoder now does `copyFromTexture:` (row copy) and `generateMipmapsForTexture:` (no-op).
+5. **Capability answers decided the renderer.** With `supportsFamily:`/`supportsFeatureSet:` returning
+   NO for everything (the M0 default) CA finished its shader setup (blur tables, HDR library) and never
+   encoded a frame. Claiming MTLGPUFamilyApple1..3 + Common1..3 and
+   MTLFeatureSet_iOS_GPUFamily{1,2,3}_vN changed nothing observable yet (run
+   `cycle-20261207T021527Z`), but the queries are now logged: CA asks 1001-1008, feature set 4, 11, 16,
+   17.
+6. **SpringBoard cannot open the device.** Its `MTLCreateSystemDefaultDevice` returns nil because
+   0426's user-client check allows only `backboardd` by name ("SWEET VK: no physical device (.., count
+   0)" in `cycle-20261207T020731Z`), so SpringBoard runs CA's CPU renderer and the window server has
+   nothing to composite. Patch 0461 extends the check to a two-name table (`backboardd`,
+   `SpringBoard`); the kernel builds with it (`sha 8fbc92d1...`) and the next run boots it.
+7. **The shim must keep BO mappings on close.** Closing a CPU-mapped BO ended in `EXC_GUARD` with the
+   subcode at that BO's mapping address, deterministically on the first close of each process (16 KB
+   BOs from CA's churn, run `cycle-20261207T013007Z`). XNU's `IOMemoryDescriptor::doUnmap` skips the
+   deallocation for `kIOMapOverwrite` mappings (ours are `MAP_OPTS_FIXED`), so the guard comes out of
+   `vm_map_delete` finding a sentinel (`GUARD_TYPE_VIRT_MEMORY`, `kGUARD_EXC_DEALLOC_GAP`), most likely
+   one of the task's guard-object slabs. Keeping the mapping until the user client closes removes the
+   crash (run `cycle-20261207T014628Z`: backboardd and CA stay up for the whole boot), at the cost of a
+   monotonic arena that never gets the range back - a probe workaround, not the fix.
+
+Next: the draw path itself (VkImages for CA's textures, descriptor sets for set 1, vertex buffers,
+push constants, and the buffer device addresses CA's shaders read), then present through the M4b-3
+swap.
+
+### 4i. M5: the GPU draw path works; CA still has nobody to draw for (2026-12-07 night)
+
+Kernel/shim/bundle state that booted cleanly at the end of the night (run `cycle-20261207T034844Z`, no
+crash in backboardd, SpringBoard or the gate, all M3/M4 gates PASS):
+
+* **0461** lets SpringBoard open the CSF user client (the kernel was rebuilt locally with
+  `tools/gate-xnu-build --label cheetah-metal-m0`, `sha 68d3fded...`; the first 0461 body had a malformed
+  hunk and was silently skipped by the stack, which cost one run). With it SpringBoard gets a real Metal
+  device: it loads its bundle's `default.metallib` (new `newDefaultLibraryWithBundle:`), SiriUICore's
+  library and creates `siriChipVert + siriChipFrag` pipelines.
+* **Capabilities decide the renderer.** Claiming MTLGPUFamilyApple1..3 + Common1..3 and
+  MTLFeatureSet_iOS_GPUFamily{1,2,3}_vN is what made CoreAnimation use its Metal renderer at all; before
+  that it built its shader library and stopped. The queries CA makes are logged
+  (`supportsFamily 1001-1008`, `supportsFeatureSet 4/11/16/17`).
+* **PanVK has everything the translated CA shaders need**: `bufferDeviceAddress 1
+  runtimeDescriptorArray 1 sampledImageArrayNonUniform 1 descriptorIndexing 1` on a Mali-G710 MC7
+  (Vulkan 1.4.363), so the device create enables them.
+* **The draw path is verified on hardware** (`M5: selftest: ca_draw (image, render pass, download) ->
+  PASS`, `M5: selftest draw 64x64 -> 1352 pixels changed`): VkImage creation, staging upload/download,
+  a render pass with dynamic viewport/scissor, push constants, descriptor set 1 (32 sampled images + 32
+  samplers), vertex/index buffers and `draw`/`drawIndexed`.
+* **Three device-only bugs, found with `-g` + `llvm-addr2line` against the logged bundle base**: the
+  shared CA pipeline layout was destroyed with the first pipeline (object-type assertion), upload and
+  download submitted a command buffer that was still recording (abort inside the ICD), and the per-draw
+  framebuffer is now cached per target/pass.
+* **Still missing: a drawable for CA.** Neither backboardd nor SpringBoard ever calls
+  `renderCommandEncoderWithDescriptor:` in these runs: CA completes its Metal setup (queues, libraries,
+  pipelines, textures, blit copies) and waits. The display path we have is the M4b one (the panel
+  IOSurface imported through the shim plus the AppleCLCD `SwapBegin`/`SwapEnd` swap), and CA does not
+  know about it: on a real device CA asks IOMobileFramebuffer/IOGPU for the display surface. Giving CA
+  that surface (or presenting CA's own layer surfaces ourselves) is the next M5 step, then the draws
+  already recorded by the encoder run through `sweet_vk_ca_draw`.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
