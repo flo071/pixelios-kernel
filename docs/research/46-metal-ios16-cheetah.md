@@ -670,6 +670,29 @@ So: blurs (and any Metal compositing) need that display-surface path, not more `
 Until then the GLES + panel-twin path is the UI: sharp, race-free, no leftover triangle, and smooth
 (15-16 swaps with no CSF stalls) - but without CA's backdrop blur.
 
+### 4m. UI quality: the surface pitch is the blur switch (2026-12-07 afternoon)
+
+The missing app-drawer/folder blur was **not** a Metal problem at all: it was the IOSurface row pitch.
+
+* The standard boot-args carried `sweetsurf_rowalign=0`, an old escape hatch that disables patch 0159's
+  64-byte rounding. CoreAnimation's surfaces then kept pitches Mali cannot import as linear resources
+  (1x1 pitch 32, 650x683 pitch 2608, 1125x2436 pitch 4512, 18 distinct shapes in
+  `cycle-20261207T120953Z`). libsweetgl copied every one of them, and the copies are exactly the
+  backdrop/blur targets - so CA rendered its blur into a copy while the presented surface stayed black.
+* With the rounding on (`sweetsurf_rowalign=1`, run `cycle-20261207T123604Z`): 0 unaligned creates, 0
+  import failures, 0 copy fallbacks, 16 swaps and 39-46 swaps per FPS window with 165-510 ms worst gaps
+  (was up to 8.8 s). User confirms the App Library and folder views show the blurred wallpaper.
+* Rounding *everything* broke the lock-screen Control Center: its glyph/LUT atlases are CPU-filled and
+  were sheared by the new stride. Skipping every client-memory surface (0466) removed the blur again -
+  the backdrop targets carry `IOSurfaceAddress` too. **Size separates them** (0467): blur/backdrop
+  targets are 650x683..1440x3120, atlases/LUTs 1x1..256x1. Only surfaces >= 512 KiB get the rounded
+  pitch; smaller ones keep theirs and take the copy path with the true stride. Glyphs and blur are both
+  correct now (`cycle-20261207T130157Z`).
+* Blank virtual-address-space drawing after the fix: the folder view still shows a black band across the
+  status-bar area; the presented surfaces are full-frame (`a 0,0 .. b 0,0`, no source offset), so the
+  band is inside CA's GLES composite, and the panel-twin refusals ("surface created by pid 26, not by
+  the caller", patch 0443) are the next candidate.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
