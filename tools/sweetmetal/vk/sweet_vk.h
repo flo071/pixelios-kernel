@@ -25,6 +25,9 @@ struct sweet_vk {
 	VkQueue queue;
 	uint32_t qfam;
 	VkCommandPool pool;
+	int bda;			/* M5: bufferDeviceAddress supported (the CA shaders read buffers by address) */
+	int runtime_arrays;		/* M5: runtimeDescriptorArray supported (CA's set 1 image/sampler arrays) */
+	int f12_checked;
 #define SWEET_VK_CMDS 4
 	VkCommandBuffer cmds[SWEET_VK_CMDS];	/* reused: allocating per frame grew the shim mapping arena (M4 panel runs) */
 	unsigned cmd_next;
@@ -64,6 +67,15 @@ struct sweet_vk {
 	PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
 	PFN_vkCmdEndRenderPass CmdEndRenderPass;
 	PFN_vkCmdDraw CmdDraw;
+	PFN_vkCmdDrawIndexed CmdDrawIndexed;
+	PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
+	PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
+	PFN_vkCmdPushConstants CmdPushConstants;
+	PFN_vkCmdSetViewport CmdSetViewport;
+	PFN_vkCmdSetScissor CmdSetScissor;
+	PFN_vkCreateFramebuffer CreateFramebuffer2;
+	PFN_vkCreateSampler CreateSampler;
+	PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
 	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 	PFN_vkResetCommandPool ResetCommandPool;
@@ -79,6 +91,8 @@ int sweet_vk_open(struct sweet_vk *vk, const char *icd_path);
 int sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,
     VkDeviceMemory *mem, void **out_map);
 void sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem);
+/* M5: the buffer's device address (bufferDeviceAddress), 0 when unsupported. */
+uint64_t sweet_vk_buffer_address(struct sweet_vk *vk, VkBuffer buf);
 
 /* Command-buffer helpers for the Metal blit encoder: begin records ONE_TIME, submit waits. */
 VkCommandBuffer sweet_vk_cmd_begin(struct sweet_vk *vk);
@@ -110,6 +124,75 @@ void sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPi
 
 /* M4a bisect: clear an image with vkCmdClearColorImage, copy it back, return the pixels (no render pass). */
 int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels);
+
+/*
+ * M5: a texture as a VkImage with a persistent host-visible staging buffer. The Metal object keeps a CPU
+ * mirror; upload() pushes it into the image before a draw, download() pulls the image back after a render
+ * pass (so getBytes/replaceRegion and the IOSurface copies stay coherent).
+ */
+struct sweet_vk_tex {
+	VkImage image;
+	VkDeviceMemory mem;
+	VkImageView view;
+	VkBuffer stage;
+	VkDeviceMemory stage_mem;
+	void *stage_map;
+	VkDeviceSize stage_size;
+	uint32_t width, height;
+	int vk_format;
+	int layout;			/* current image layout (VkImageLayout) */
+	unsigned bpp;
+};
+
+int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
+    struct sweet_vk_tex *t);
+void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t);
+int sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr);
+int sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr);
+
+/* M5: one CA draw with its own vertex layout and dynamic viewport/scissor. */
+struct ca_vertex_attr {
+	int location;
+	int vk_format;
+	uint32_t offset;
+	uint32_t buffer;
+};
+
+struct ca_vertex_buf {
+	uint32_t stride;
+	int per_instance;
+};
+
+struct ca_draw {
+	VkPipeline pipeline;
+	VkPipelineLayout layout;
+	VkRenderPass pass;		/* the pass the pipeline was built for (per attachment format) */
+	struct sweet_vk_tex *target;
+	int clear;			/* loadOp clear instead of load */
+	float clear_color[4];
+	int32_t viewport_x, viewport_y;
+	uint32_t viewport_w, viewport_h;
+	uint32_t scissor_x, scissor_y, scissor_w, scissor_h;
+	const void *push;
+	uint32_t push_len;
+	struct { VkBuffer buf; uint64_t offset; } vbo[8];
+	unsigned vbo_count;
+	VkBuffer ibo;
+	uint64_t ibo_offset;
+	uint32_t index_count;
+	int index_type;			/* VkIndexType */
+	uint32_t vertex_count;
+	int topology;			/* VkPrimitiveTopology */
+	struct sweet_vk_tex *tex[8];
+	unsigned tex_count;
+};
+
+int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
+    int dst_factor, const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
+    const struct ca_vertex_attr *attrs, unsigned attr_count, const struct ca_vertex_buf *bufs,
+    unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout,
+    VkRenderPass *pass);
+int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d);
 
 /* Stage-M4 gate: render one triangle (the m4.vert/m4.frag SPIR-V) into a width x height RGBA8 image,
  * copy it back and return a malloc'd RGBA8 buffer. 0 on success. */
