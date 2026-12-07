@@ -645,6 +645,31 @@ mirror). The UI sharpness comes from the GLES + panel-twin path, which is now ra
 * Remaining for app content through Metal: the pipeline archive reader (`.pipelinelib`) or translating
   the app libraries' vertex/fragment pairs offline and serving them from `ca_spv[]`.
 
+### 4l. M5: the app-drawer blur is CA's Metal compositor, and CA will not encode it (2026-12-07)
+
+The missing app-drawer blur (black backdrop) was traced to its cause, with five hardware runs:
+
+* `SWEETGL_TRACE=1` while the drawer was open (`cycle-20261207T101557Z`) shows **no blur pass at all**:
+  137 draws into a 194x237 target (icons), LUT draws into 256x1, and full-frame draws that sample small
+  textures. CoreAnimation's GLES/CPU renderer never runs a downsample/blur chain.
+* With a Metal device for backboardd it builds exactly those pipelines (`downsample_blur_vert_lph` with
+  `downsample_4/8`, `narrow_blur_7..27`, `single_pass_blur_3`) and **encodes no render pass**; with the
+  device for SpringBoard too it builds `siriChip`, `sphere`, `shadowGen`, `quadGen` pipelines and also
+  encodes nothing. The only process that ever encoded CA draws is a widget with its own precompiled
+  `.pipelinelib` archive.
+* Disabling the GLES shim (`SWEETGL_DISABLE=1`) and giving both processes Metal does not change that:
+  16 swaps (the CPU renderer keeps the UI alive), 0 Metal draws - CA does not fall back to our Metal
+  compositor either.
+* Answering **every** private `supports…` query with YES (probe, `cycle-20261207T112543Z`) still gives 0
+  draws and crashes SpringBoard (it then uses features we do not have). **The blocker is not a
+  capability flag but the interface** CA expects for its Metal compositor - the display-surface /
+  drawable hand-over (the IOMFB selectors whose structures we do not map yet: CA calls 5 with a
+  1132-byte record, 17 with 3084 bytes, 79 with a 1580-byte reply, 84 with 4 bytes).
+
+So: blurs (and any Metal compositing) need that display-surface path, not more `supports…` answers.
+Until then the GLES + panel-twin path is the UI: sharp, race-free, no leftover triangle, and smooth
+(15-16 swaps with no CSF stalls) - but without CA's backdrop blur.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
