@@ -1,0 +1,32 @@
+Cheetah (2026-12-07): never round the pitch of a surface that wraps client memory.
+
+Turning the row rounding back on (0465 + sweetsurf_rowalign=1) brought the backdrop blur back but broke
+the lock-screen Control Center icons: those surfaces are created with IOSurfaceAddress, i.e. the client
+brings its own buffer laid out with its own pitch, and it keeps writing with that pitch. Rounding ours to
+64 bytes made the GPU read the buffer with a different stride, so the icons sheared (user report).
+
+The rounding now skips any surface whose create carries IOSurfaceAddress; libsweetgl's copy path samples
+those with their true pitch. Surfaces we allocate ourselves (the backdrop/blur targets) keep the rounded
+pitch, so the blur stays.
+
+Memory layout only; no register, no hardware access, no boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -427,7 +427,13 @@
+ 	 * e.g. 1271x1823 pitch 5088, 650x683 pitch 2608, 1x1 pitch 32, all "planes 0"). */
+ 	OSArray *planeProbe = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+ 
+-	if (rowalign != 0 && (planeProbe == NULL || planeProbe->getCount() == 0)) {
++	/* Patch 0466: never round a surface that wraps CLIENT memory ("IOSurfaceAddress"): the client's buffer
++	 * is laid out with its own pitch and it keeps writing with it, so a rounded pitch shears whatever the
++	 * GPU later reads (lock-screen Control Center icons, user report 2026-12-07). libsweetgl copies such
++	 * surfaces instead, which needs the true pitch. */
++	uint64_t clientAddress = sweet_dict_u32(props, "IOSurfaceAddress", 0);
++
++	if (rowalign != 0 && clientAddress == 0 && (planeProbe == NULL || planeProbe->getCount() == 0)) {
+ 		uint64_t ap = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
+ 		if (ap != s->bytesPerRow && ap <= 0x7fffffffULL) {
+ 			s->bytesPerRow = (uint32_t)ap;
