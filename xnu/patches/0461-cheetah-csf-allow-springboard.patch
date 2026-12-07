@@ -1,0 +1,36 @@
+Cheetah (2026-12-07): let SpringBoard open the CSF user client.
+
+M5 (CoreAnimation on the Metal device) found that only backboardd can open SweetMaliCSF: every other
+unprivileged process is refused by name, so SpringBoard's MTLCreateSystemDefaultDevice returns nil
+("SWEET VK: no physical device (.., count 0)", run cycle-20261207T020731Z) and SpringBoard falls back to
+CA's CPU renderer. This patch replaces the single name with a small table: backboardd and SpringBoard
+may open the client without root. The check itself (clientHasPrivilege, process name in the caller's
+thread) is unchanged; the log line names the table. No register, no memory, no boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetMaliCSF.cpp
++++ b/iokit/Kernel/arm/SweetMaliCSF.cpp
+@@ -150,11 +150,19 @@
+ 		return false;
+ 	}
+ 	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		/* M5: CA's renderer runs in backboardd AND SpringBoard; both are unprivileged and open by name. */
++		static const char *const allowed[] = { "backboardd", "SpringBoard" };
+ 		char pname[32] = { 0 };
++		bool ok = false;
+ 
+ 		proc_selfname(pname, sizeof(pname));
+-		if (strcmp(pname, "backboardd") != 0) {
+-			IOLog("SWEET CSF: open refused, not root and not backboardd (%s)\n", pname);
++		for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++			if (strcmp(pname, allowed[i]) == 0) {
++				ok = true;
++				break;
++			}
++		}
++		if (!ok) {
++			IOLog("SWEET CSF: open refused, not root and not in the client list (%s)\n", pname);
+ 			return false;
+ 		}
+ 	}

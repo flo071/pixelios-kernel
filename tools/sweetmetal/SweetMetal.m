@@ -70,6 +70,9 @@ smtl_format_bpp(NSUInteger fmt)
 	}
 	return 0;
 }
+/* M5: function names of an MTLB container (defined next to the CA pipeline helpers, used by SweetMTLLibrary). */
+static NSArray<NSString *> *smtl_metallib_names(NSData *data);
+
 #define SMTL_CLIENTS      "/usr/local/etc/sweetmetal-clients"
 #define SMTL_DEFAULT_CLIENT "sweetmetaltest"
 
@@ -144,7 +147,7 @@ sweet_device_vk(id self)
 {
 	NSUInteger size = invocation.methodSignature.methodReturnLength;
 
-	smtl_log("unsupported %s", sel_getName(invocation.selector));
+	smtl_log("unsupported %s on %s", sel_getName(invocation.selector), object_getClassName(self));
 	if (size != 0) {
 		void *zero = calloc(1, size);
 		if (zero != NULL) {
@@ -245,6 +248,7 @@ sweet_device_vk(id self)
 	id dev;
 	NSString *label;
 	NSString *path;		/* M5: the metallib CA asked for (logged on function lookup) */
+	NSArray *names;		/* M5: that metallib's function names, parsed from the MTLB container */
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v path:(NSString *)p;
@@ -303,6 +307,15 @@ sweet_device_vk(id self)
 @interface SweetMTLRenderEncoder : SweetForward <MTLRenderCommandEncoder> {
 	SweetMTLCommandBuffer *command;
 	int ended;
+	id pipeline;			/* M5: the CA pipeline of this pass (sweet_vk_pipeline set = CA's) */
+	id vertex_buffers[8];		/* M5 probe: what CA binds, so the next step knows the surface it needs */
+	NSUInteger vertex_offsets[8];
+	unsigned vertex_buffer_count;
+	id fragment_textures[8];
+	unsigned fragment_texture_count;
+	MTLViewport viewport;
+	MTLScissorRect scissor;
+	unsigned draws;
 }
 - (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd;
 @end
@@ -383,6 +396,17 @@ sweet_device_vk(id self)
 
 	if (!once++) {
 		smtl_log("MTLQueue: setCompletionQueue %p accepted (no IOGPU completion path in M5)", q);
+	}
+}
+
+/* CA sets the queue's GPU priority (M5 trace: setGPUPriority: on SweetMTLQueue); we schedule nothing, so
+ * accept it and say so once. */
+- (void)setGPUPriority:(NSUInteger)priority
+{
+	static int once;
+
+	if (!once++) {
+		smtl_log("MTLQueue: setGPUPriority %lu accepted (no-op)", (unsigned long)priority);
 	}
 }
 
@@ -512,7 +536,17 @@ sweet_device_vk(id self)
 			    (unsigned long)threads.height, (unsigned long)threads.depth);
 		}
 	}
-	if (has_render && render_pipeline != nil && render_texture != nil) {
+	if (has_render && render_pipeline != nil && render_texture != nil &&
+	    [render_pipeline isKindOfClass:[SweetMTLRenderPipeline class]] &&
+	    ((SweetMTLRenderPipeline *)render_pipeline)->vk_pipeline != VK_NULL_HANDLE) {
+		/* M5: CA's own render pass. The M4 bisect/draw below is the gate's; CA's draws are recorded by the
+		 * render encoder and executed here once the texture/BDA path exists. */
+		static int logged;
+
+		if (!logged++) {
+			smtl_log("M5: CA command buffer committed (render pass recorded, GPU path next)");
+		}
+	} else if (has_render && render_pipeline != nil && render_texture != nil) {
 		SweetMTLTexture *t = (SweetMTLTexture *)render_texture;
 		void *render_pixels = NULL;
 		{
@@ -775,13 +809,27 @@ sweet_device_vk(id self)
 	return self;
 }
 
-- (void)dealloc { [label release]; [dev release]; [super dealloc]; }
+- (id)initWithDevice:(id)d vk:(struct sweet_vk *)v path:(NSString *)p data:(NSData *)data
+{
+	self = [self initWithDevice:d vk:v path:p];
+	if (self != nil && data != nil) {
+		names = [smtl_metallib_names(data) retain];
+		smtl_log("MTLLibrary: %s has %lu functions", p != nil ? [p UTF8String] : "(data)",
+		    (unsigned long)[names count]);
+	}
+	return self;
+}
+
+- (void)dealloc { [names release]; [path release]; [label release]; [dev release]; [super dealloc]; }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
 - (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
 
 - (NSArray<NSString *> *)functionNames
 {
+	if ([names count] != 0) {	/* M5: the metallib's own names, parsed from its MTLB container */
+		return names;
+	}
 	if (path != nil) {	/* M5 probe: CA's own library - report the names we generated from the metallib */
 		NSMutableArray *names = [NSMutableArray arrayWithCapacity:sweet_ca_function_names_count];
 		static int logged;
@@ -800,6 +848,9 @@ sweet_device_vk(id self)
 - (id<MTLFunction>)newFunctionWithName:(NSString *)n
 {
 	if (path != nil) {
+		if ([names count] != 0 && n != nil && ![names containsObject:n]) {
+			smtl_log("M5: function \"%s\" is not in %s", [n UTF8String], [path UTF8String]);
+		}
 		smtl_log("M5: function \"%s\" from %s", n != nil ? [n UTF8String] : "(nil)", [path UTF8String]);
 		if (n == nil) {
 			return nil;
@@ -995,6 +1046,16 @@ sweet_device_vk(id self)
 	}
 }
 
+/* CA uploads through the slice variant (M5 run cycle-20261207T015830Z); our textures are 2D. */
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+    withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytes_per_row
+    bytesPerImage:(NSUInteger)bytes_per_image
+{
+	(void)slice;
+	(void)bytes_per_image;
+	[self replaceRegion:region mipmapLevel:level withBytes:bytes bytesPerRow:bytes_per_row];
+}
+
 - (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
     withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytes_per_row
 {
@@ -1058,29 +1119,141 @@ sweet_device_vk(id self)
 	self = [super init];
 	if (self != nil) {
 		command = [cmd retain];
+		viewport.width = 0;
+		viewport.height = 0;
 	}
 	return self;
 }
 
-- (void)dealloc { [command release]; [super dealloc]; }
+- (void)dealloc
+{
+	for (unsigned i = 0; i < 8; i++) {
+		[vertex_buffers[i] release];
+		[fragment_textures[i] release];
+	}
+	[pipeline release];
+	[command release];
+	[super dealloc];
+}
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state
 {
+	[pipeline release];
+	pipeline = [state retain];
 	[command->render_pipeline release];
 	command->render_pipeline = [state retain];
+}
+
+- (void)setViewport:(MTLViewport)vp
+{
+	viewport = vp;
+}
+
+- (void)setScissorRect:(MTLScissorRect)rect
+{
+	scissor = rect;
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index >= 8) {
+		return;
+	}
+	[vertex_buffers[index] release];
+	vertex_buffers[index] = [buffer retain];
+	vertex_offsets[index] = offset;
+	if (index + 1 > vertex_buffer_count) {
+		vertex_buffer_count = (unsigned)index + 1;
+	}
+}
+
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [_Nonnull])buffers
+    offsets:(const NSUInteger [_Nonnull])offsets withRange:(NSRange)range
+{
+	for (NSUInteger i = 0; i < range.length; i++) {
+		[self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+	}
+}
+
+- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+	if (index >= 8) {
+		return;
+	}
+	[fragment_textures[index] release];
+	fragment_textures[index] = [texture retain];
+	if (index + 1 > fragment_texture_count) {
+		fragment_texture_count = (unsigned)index + 1;
+	}
+}
+
+/* One line per draw: the M5 probe records CA's command stream; the GPU side follows once we know it. */
+- (void)logDraw:(const char *)what type:(MTLPrimitiveType)type count:(NSUInteger)count
+    indexCount:(NSUInteger)index_count
+{
+	SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)pipeline;
+	SweetMTLBuffer *vb = vertex_buffer_count > 0 ? (SweetMTLBuffer *)vertex_buffers[0] : nil;
+	SweetMTLTexture *ft = fragment_texture_count > 0 ? (SweetMTLTexture *)fragment_textures[0] : nil;
+
+	draws++;
+	smtl_log("M5: %s %lu%s%s (pipeline %s%s%s, viewport %.0fx%.0f at %.0f,%.0f, scissor %lux%lu, "
+	    "vertex buffers %u [%lu bytes%s], fragment textures %u [%lux%lu fmt %lu])",
+	    what, (unsigned long)(index_count ? index_count : count),
+	    index_count ? " indices" : " vertices",
+	    [p isKindOfClass:[SweetMTLRenderPipeline class]] && p->vk_pipeline != VK_NULL_HANDLE ? "" : " (M4 stub)",
+	    [p isKindOfClass:[SweetMTLRenderPipeline class]] && p->vertex_name != nil ?
+	    [p->vertex_name UTF8String] : "?", [p isKindOfClass:[SweetMTLRenderPipeline class]] &&
+	    p->fragment_name != nil ? " + " : "", [p isKindOfClass:[SweetMTLRenderPipeline class]] &&
+	    p->fragment_name != nil ? [p->fragment_name UTF8String] : "",
+	    viewport.width, viewport.height, viewport.originX, viewport.originY,
+	    (unsigned long)scissor.width, (unsigned long)scissor.height, vertex_buffer_count,
+	    (unsigned long)(vb != nil ? vb->length : 0), vertex_offsets[0] ? " with offset" : "",
+	    fragment_texture_count, ft != nil ? (unsigned long)ft->w : 0, ft != nil ? (unsigned long)ft->h : 0,
+	    ft != nil ? (unsigned long)ft->pixel_format : 0);
+	(void)type;
+	if (vb != nil) {
+		smtl_log("M5:   vertex buffer 0: %lu bytes at offset %lu", (unsigned long)vb->length,
+		    (unsigned long)vertex_offsets[0]);
+	}
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start
     vertexCount:(NSUInteger)count
 {
-	if (type != MTLPrimitiveTypeTriangle || start != 0 || count != 3) {
-		smtl_log("MTLRenderEncoder: only a 3-vertex triangle is supported");
-		return;
-	}
 	command->has_render = 1;
+	[self logDraw:"draw" type:type count:count indexCount:0];
 }
 
-- (void)endEncoding { ended = 1; }
+- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start
+    vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instances
+{
+	command->has_render = 1;
+	[self logDraw:"draw" type:type count:count indexCount:0];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)index_count
+    indexType:(MTLIndexType)index_type indexBuffer:(id<MTLBuffer>)index_buffer
+    indexBufferOffset:(NSUInteger)index_buffer_offset
+{
+	command->has_render = 1;
+	[self logDraw:"drawIndexed" type:type count:0 indexCount:index_count];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)index_count
+    indexType:(MTLIndexType)index_type indexBuffer:(id<MTLBuffer>)index_buffer
+    indexBufferOffset:(NSUInteger)index_buffer_offset instanceCount:(NSUInteger)instances
+{
+	command->has_render = 1;
+	[self logDraw:"drawIndexed" type:type count:0 indexCount:index_count];
+}
+
+- (void)endEncoding
+{
+	ended = 1;
+	if (draws > 0) {
+		smtl_log("M5: render encoder ended (%u draws)", draws);
+	}
+}
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
 {
 	(void)fence;
@@ -1093,6 +1266,59 @@ sweet_device_vk(id self)
 }
 
 @end
+
+/*
+ * M5: the function names of an Apple Metal library, parsed from the MTLB container at runtime (same walk as
+ * tools/sweetmetal/gen-ca-names.py). CoreAnimation opens several of the system's metallibs by path; each has to
+ * report its own [functionNames], or CA stops at the library (run cycle-20261207T015830Z ended after loading
+ * HDRProcessing.framework/default.metallib, whose functions our three-name stub did not have).
+ */
+static NSArray<NSString *> *
+smtl_metallib_names(NSData *data)
+{
+	const uint8_t *d = (const uint8_t *)[data bytes];
+	NSUInteger len = [data length];
+	NSMutableArray *names = [NSMutableArray array];
+	NSUInteger i = 0;
+
+	if (d == NULL || len < 8 || memcmp(d, "MTLB", 4) != 0) {
+		return names;
+	}
+	while (i + 6 <= len) {
+		/* find the next NAME record */
+		while (i + 4 <= len && memcmp(d + i, "NAME", 4) != 0) {
+			i++;
+		}
+		if (i + 6 > len) {
+			break;
+		}
+		NSUInteger n = (NSUInteger)d[i + 4] | ((NSUInteger)d[i + 5] << 8);
+		if (i + 6 + n > len) {
+			break;
+		}
+		NSString *name = [[NSString alloc] initWithBytes:d + i + 6 length:n
+		    encoding:NSUTF8StringEncoding];
+		if (name != nil) {
+			NSRange nul = [name rangeOfString:@"\0"];
+
+			[names addObject:nul.location == NSNotFound ? name : [name substringToIndex:nul.location]];
+			[name release];
+		}
+		NSUInteger o = i + 6 + n;
+		while (o + 6 <= len) {
+			if (memcmp(d + o, "NAME", 4) == 0) {
+				break;
+			}
+			if (memcmp(d + o, "ENDT", 4) == 0) {
+				o += 8;
+				break;
+			}
+			o += 6 + ((NSUInteger)d[o + 4] | ((NSUInteger)d[o + 5] << 8));
+		}
+		i = o > i ? o : i + 1;
+	}
+	return names;
+}
 
 /* ---- M5: CA's translated pipelines ---- */
 static const struct ca_spv_entry *
@@ -1341,17 +1567,56 @@ sweet_client_allowed(const char *name)
 	return NO;
 }
 
-/* No family, feature set or optional capability is claimed in M0. */
+/*
+ * M5: what the device claims. PanVK on the Mali-G710 provides the classic Metal 2 feature sets (the
+ * Vulkan 1.1/1.2 core, BGRA8 render targets, indirect draws, 32-bit indices), so claim the iOS GPU
+ * families 1-3 and the Common families; do NOT claim family 4/5 (Apple-specific wide colour, lossless
+ * compression, SIMD-scoped) and not Metal 3. Every query is logged once - CoreAnimation's choice of its
+ * Metal compositor depends on these answers.
+ */
+#define SMTL_FAMILY_LOG 64
+static struct { NSUInteger v; int yes; } smtl_family_seen[SMTL_FAMILY_LOG];
+static unsigned smtl_family_n;
+
+static void
+smtl_log_capability(const char *what, NSUInteger v, int yes)
+{
+	for (unsigned i = 0; i < smtl_family_n; i++) {
+		if (smtl_family_seen[i].v == v && strcmp(what, "family") == 0) {
+			return;
+		}
+	}
+	if (smtl_family_n < SMTL_FAMILY_LOG) {
+		smtl_family_seen[smtl_family_n].v = v;
+		smtl_family_seen[smtl_family_n].yes = yes;
+		smtl_family_n++;
+	}
+	smtl_log("M5: supports%s %lu -> %s", what, (unsigned long)v, yes ? "YES" : "no");
+}
+
 - (BOOL)supportsFamily:(NSUInteger)family
 {
-	(void)family;
-	return NO;
+	int yes = (family >= 1001 && family <= 1003) ||		/* MTLGPUFamilyApple1..3 */
+	    (family >= 3001 && family <= 3003);			/* MTLGPUFamilyCommon1..3 */
+
+	smtl_log_capability("Family", family, yes);
+	return yes;
 }
 
 - (BOOL)supportsFeatureSet:(NSUInteger)set
 {
-	(void)set;
-	return NO;
+	/* MTLFeatureSet_iOS_GPUFamily{1,2,3}_vN: 0-10 except the GLES-3-only 4; iOS families 1-3 all editions */
+	static const NSUInteger supported[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14 };
+	int yes = 0;
+
+	for (unsigned i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+		if (supported[i] == set) {
+			yes = 1;
+			break;
+		}
+	}
+	smtl_log_capability("FeatureSet", set, yes);
+	return yes;
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count
@@ -1722,36 +1987,38 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	if (vk == NULL) {
 		return nil;
 	}
-	smtl_log("newLibraryWithFile: %s (M3 uses the embedded SPIR-V; the file is not read)",
+	smtl_log("newLibraryWithFile: %s (M5: functions from the file's own MTLB table)",
 	    path != nil ? [path UTF8String] : "(nil)");
-	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk path:path
+	    data:(path != nil ? [NSData dataWithContentsOfFile:path] : nil)];
 }
 
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err
 {
 	struct sweet_vk *vk = sweet_device_vk(self);
+	NSString *p = url != nil ? [url path] : nil;
 
 	(void)err;
 	if (vk == NULL) {
 		return nil;
 	}
 	smtl_log("newLibraryWithURL: %s (M5 probe: functions are logged, no SPIR-V yet)",
-	    url != nil ? [[url path] UTF8String] : "(nil)");
-	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk
-	    path:(url != nil ? [url path] : nil)];
+	    p != nil ? [p UTF8String] : "(nil)");
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk path:p
+	    data:(p != nil ? [NSData dataWithContentsOfFile:p] : nil)];
 }
 
 - (id<MTLLibrary>)newLibraryWithData:(NSData *)data error:(NSError **)err
 {
 	struct sweet_vk *vk = sweet_device_vk(self);
 
-	(void)data;
 	(void)err;
 	if (vk == NULL) {
 		return nil;
 	}
-	smtl_log("newLibraryWithData: M3 uses the embedded SPIR-V");
-	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
+	smtl_log("newLibraryWithData: %lu bytes (M5: functions from the data's own MTLB table)",
+	    (unsigned long)[data length]);
+	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk path:nil data:data];
 }
 
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options
