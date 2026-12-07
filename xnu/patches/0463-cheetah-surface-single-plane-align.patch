@@ -1,0 +1,46 @@
+Cheetah (2026-12-07): round a single plane's pitch too (blur/backdrop surfaces).
+
+Patch 0159 rounds the row pitch of a single-plane surface to 64 bytes, but it skips any surface that
+carries IOSurfacePlaneInfo. CoreAnimation creates its backdrop and blur surfaces with one plane in that
+array, so they kept their unaligned pitches (run cycle-20261207T093244Z: 1125x2436 pitch 4512, 97x76
+pitch 388, 103x103 pitch 412, 101x101 pitch 404, 28x28 pitch 112, 20x20 pitch 80). Mali cannot import a
+linear resource whose pitch is not 64-byte aligned, libsweetgl dropped those binds, and the app drawer
+stayed black without its blur.
+
+This rounds the pitch of a surface that has exactly one plane (and grows the plane size when needed);
+multi-plane surfaces (display 'b3a8' etc.) are untouched, and sweetsurf_rowalign=0 still disables it.
+Memory layout only; no register, no hardware access, no boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -462,6 +462,28 @@
+ 			}
+ 		}
+ 		s->planeCount = planes->getCount();
++		/*
++		 * Patch 0463: round a SINGLE plane's pitch too. CoreAnimation creates its backdrop/blur surfaces with
++		 * IOSurfacePlaneInfo even when there is one plane, which skipped patch 0159's rounding; Mali cannot
++		 * import a linear resource whose pitch is not 64-aligned, so those surfaces failed to import and the
++		 * app drawer stayed black without its blur (run cycle-20261207T093244Z: 1125x2436 pitch 4512, 97x76
++		 * pitch 388, 103x103 pitch 412, 101x101 pitch 404, 28x28 pitch 112, 20x20 pitch 80).
++		 */
++		if (rowalign != 0 && s->planeCount == 1) {
++			struct sweet_surface_plane *p = &s->planes[0];
++			uint64_t ap = ((uint64_t)p->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++			if (ap != p->bytesPerRow && ap <= 0x7fffffffULL) {
++				uint64_t need = ap * sweet_div_up(p->height, p->elementHeight);
++				p->bytesPerRow = (uint32_t)ap;
++				if (p->size < need) {
++					p->size = (uint32_t)need;
++				}
++				if ((uint64_t)p->offset + p->size > end) {
++					end = (uint64_t)p->offset + p->size;
++				}
++				s->bytesPerRow = (uint32_t)ap;
++			}
++		}
+ 	}
+ 
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
