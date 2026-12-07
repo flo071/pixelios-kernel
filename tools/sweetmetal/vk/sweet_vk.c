@@ -983,9 +983,11 @@ sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int s
 	rpci.pAttachments = &att;
 	rpci.subpassCount = 1;
 	rpci.pSubpasses = &sub;
+	smtl_log("SWEET VK: ca_pipeline %d enter (rp)", vk_format);
 	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
 		return -1;
 	}
+	smtl_log("SWEET VK: ca_pipeline rp %p (sm)", *pass);
 	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	smci.codeSize = vert_bytes;
 	smci.pCode = vert;
@@ -997,6 +999,7 @@ sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int s
 	if (vk->CreateShaderModule(vk->dev, &smci, NULL, &fs) != VK_SUCCESS) {
 		goto out;
 	}
+	smtl_log("SWEET VK: ca_pipeline shaders %p %p", vs, fs);
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
 	stages[0].module = vs;
@@ -1053,6 +1056,7 @@ sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int s
 	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, layout) != VK_SUCCESS) {
 		goto out;
 	}
+	smtl_log("SWEET VK: ca_pipeline layout %p (create)", *layout);
 	gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
 	gpci.stageCount = 2;
 	gpci.pStages = stages;
@@ -1064,10 +1068,18 @@ sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int s
 	gpci.pColorBlendState = &cb;
 	gpci.layout = *layout;
 	gpci.renderPass = *pass;
-	if (vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline) != VK_SUCCESS) {
-		goto out;
+	{
+		VkResult pr = vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline);
+
+		smtl_log("SWEET VK: ca_pipeline create -> %d (pipeline %p)", pr, *pipeline);
+		if (pr != VK_SUCCESS) {
+			goto out_no_destroy;
+		}
 	}
 	ret = 0;
+	return ret;
+out_no_destroy:
+	return ret;
 out:
 	if (vs != VK_NULL_HANDLE) {
 		PFN_vkDestroyShaderModule d = (PFN_vkDestroyShaderModule)vk_get(vk->gipa, vk->instance, "vkDestroyShaderModule");
