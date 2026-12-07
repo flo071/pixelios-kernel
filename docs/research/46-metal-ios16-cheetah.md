@@ -472,9 +472,18 @@ a CPU read-back; **M4b** is the IOSurface import and the present path through `A
   home_affordance_base_lph, all BGRA8Unorm) into 14 SPIR-V modules (metal2vulkan, generic four-Float4
   vertex descriptor, `spirv-val` PASS). The header is generated into out/ when `CA_METALLIB` and
   `METAL2VULKAN` are set; the bundle-side table and real VkPipelines are the next step.
-* M5 next: CA/backboardd on the Metal device (allow-list), per-frame render into the display surface
-  through the panel twin, and the cross-subqueue dependency in the kernel so the per-frame copy needs
-  no split submit.
+* **CA's Metal pipelines build on our device (run `cycle-20261207T011113Z`) [repo-obs]:** CA loads its
+  functions, our table returns translated SPIR-V, and `sweet_vk_ca_pipeline` creates real VkPipelines
+  (`M5: pipeline downsample_blur_vert_lph + narrow_blur_23_frag_lph -> VkPipeline 0x10701d200 (vk format
+  97)`). The pieces that made it work: the known-good selftest (same builder with the M4 modules) and a
+  pipeline layout that matches the translated modules - set 0 empty, set 1 with a 32-entry sampled-image
+  array at binding 0 and a 32-entry sampler array at binding 2, 64 bytes of push constants (the modules
+  use 36). Without that layout the builder crashed with SIGSEGV inside vkCreateGraphicsPipelines.
+* The next crash is the shim's mapping arena again: backboardd dies with `EXC_GUARD` at 0x601600000
+  (22 MB into the arena) while creating/closing CA's BOs. The arena free-list alone does not help; the
+  unmap must not leave a hole (per-page bookkeeping, or a single arena BO for all mappings).
+* M5 next: fix the mapping/close bookkeeping for CA's BO churn, then the encoder subset (CA's draws,
+  textures from IOSurfaces), present through the M4b-3 swap, and the cross-subqueue dependency.
 
 ### 4g. M5 probe: what CoreAnimation asks the Metal device for (2026-12-06 night)
 

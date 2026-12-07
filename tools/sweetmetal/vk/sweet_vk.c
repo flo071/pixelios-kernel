@@ -938,6 +938,76 @@ out:
 	return ret;
 }
 
+/*
+ * The CA modules (translated by gen-ca-spv.py) use set 1: binding 0 = a runtime array of sampled images and
+ * binding 2 = a runtime array of samplers, plus 36 bytes of push constants. A pipeline layout has to declare
+ * sets consecutively from 0, so set 0 is an empty layout. Built once per device.
+ */
+#define CA_TEX_BINDINGS 32
+static VkPipelineLayout ca_layout;
+static VkDescriptorSetLayout ca_set1;
+
+static int
+ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
+{
+	VkDescriptorSetLayoutBinding binds[2] = { { 0 } };
+	VkDescriptorSetLayoutCreateInfo slci = { 0 };
+	VkDescriptorSetLayout layouts[2];
+	VkPushConstantRange pc = { 0 };
+	VkPipelineLayoutCreateInfo plci = { 0 };
+	VkDescriptorSetLayout empty = VK_NULL_HANDLE;
+
+	if (ca_layout != VK_NULL_HANDLE) {
+		*out = ca_layout;
+		return 0;
+	}
+	slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	if (vk->CreateDescriptorSetLayout == NULL || vk->CreateDescriptorSetLayout(vk->dev, &slci, NULL, &empty) != VK_SUCCESS) {
+		return -1;
+	}
+	binds[0].binding = 0;
+	binds[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	binds[0].descriptorCount = CA_TEX_BINDINGS;
+	binds[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	binds[1].binding = 2;
+	binds[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	binds[1].descriptorCount = CA_TEX_BINDINGS;
+	binds[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	slci.bindingCount = 2;
+	slci.pBindings = binds;
+	if (vk->CreateDescriptorSetLayout(vk->dev, &slci, NULL, &ca_set1) != VK_SUCCESS) {
+		PFN_vkDestroyDescriptorSetLayout d = (PFN_vkDestroyDescriptorSetLayout)vk_get(vk->gipa, vk->instance, "vkDestroyDescriptorSetLayout");
+		if (d != NULL) d(vk->dev, empty, NULL);
+		return -1;
+	}
+	layouts[0] = empty;
+	layouts[1] = ca_set1;
+	pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	pc.offset = 0;
+	pc.size = 64;
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	plci.setLayoutCount = 2;
+	plci.pSetLayouts = layouts;
+	plci.pushConstantRangeCount = 1;
+	plci.pPushConstantRanges = &pc;
+	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &ca_layout) != VK_SUCCESS) {
+		ca_layout = VK_NULL_HANDLE;
+		PFN_vkDestroyDescriptorSetLayout d = (PFN_vkDestroyDescriptorSetLayout)vk_get(vk->gipa, vk->instance, "vkDestroyDescriptorSetLayout");
+		if (d != NULL) {
+			d(vk->dev, ca_set1, NULL);
+			d(vk->dev, empty, NULL);
+		}
+		ca_set1 = VK_NULL_HANDLE;
+		return -1;
+	}
+	{
+		PFN_vkDestroyDescriptorSetLayout d = (PFN_vkDestroyDescriptorSetLayout)vk_get(vk->gipa, vk->instance, "vkDestroyDescriptorSetLayout");
+		if (d != NULL) d(vk->dev, empty, NULL);	/* the pipeline layout keeps its own reference */
+	}
+	*out = ca_layout;
+	return 0;
+}
+
 int
 sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor,
     const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
@@ -1053,7 +1123,7 @@ sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int s
 	cb.attachmentCount = 1;
 	cb.pAttachments = &cba;
 	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, layout) != VK_SUCCESS) {
+	if (ca_pipeline_layout(vk, layout) != 0) {
 		goto out;
 	}
 	smtl_log("SWEET VK: ca_pipeline layout %p (create)", *layout);

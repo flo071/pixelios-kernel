@@ -19,6 +19,7 @@
 @interface NSObject (SweetPanelSurface)
 - (unsigned)sweetPanelSurfaceID;
 - (unsigned long long)sweetMappingArenaUsed;
+- (unsigned)sweetCaPipelineSelfTest;
 @end
 #import <objc/runtime.h>
 
@@ -108,6 +109,8 @@ main(void)
 
 		smtl_log("test start (pid %d, uid %d)", (int)getpid(), (int)geteuid());
 		device = MTLCreateSystemDefaultDevice();
+		(void)device;
+
 		smtl_log("MTLCreateSystemDefaultDevice -> %p class %s", device,
 		    device != nil ? class_getName(object_getClass(device)) : "(nil)");
 		if (device == nil) {
@@ -123,6 +126,9 @@ main(void)
 			smtl_log("RESULT: FAIL newCommandQueue returned nil");
 			return 1;
 		}
+		/* M5 bisect: the CA pipeline builder with the known-good M4 modules (a crash here means the
+		 * builder, not CA's descriptors). */
+		smtl_log("M5 selftest: ca_pipeline with M4 modules -> %s", [(id)device sweetCaPipelineSelfTest] ? "PASS" : "refused");
 		src = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
 		dst = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
 		if (src == nil || dst == nil) {

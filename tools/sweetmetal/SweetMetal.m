@@ -1472,6 +1472,29 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	return sweet_drm_csf_arena_used();
 }
 
+/* M5 bisect: run the CA pipeline builder with the known-good M4 modules. 1 = built and destroyed,
+ * 0 = the builder refused, and a crash here means the builder itself is at fault. */
+- (unsigned)sweetCaPipelineSelfTest
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	VkPipeline p = VK_NULL_HANDLE;
+	VkPipelineLayout l = VK_NULL_HANDLE;
+	VkRenderPass rp = VK_NULL_HANDLE;
+	int r;
+
+	if (vk == NULL) {
+		return 0;
+	}
+	r = sweet_vk_ca_pipeline(vk, 44 /* B8G8R8A8_UNORM */, 0, 1, 1,
+	    sweet_m4_vert_spv, sweet_m4_vert_spv_size, sweet_m4_frag_spv, sweet_m4_frag_spv_size,
+	    &p, &l, &rp);
+	smtl_log("M5: selftest ca_pipeline -> %d (pipeline %p layout %p pass %p)", r, p, l, rp);
+	if (r == 0) {
+		sweet_vk_ca_pipeline_destroy(vk, p, l, rp);
+	}
+	return r == 0 ? 1 : 0;
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
     iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane
 {
