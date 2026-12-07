@@ -20,6 +20,7 @@
 - (unsigned)sweetPanelSurfaceID;
 - (unsigned long long)sweetMappingArenaUsed;
 - (unsigned)sweetCaPipelineSelfTest;
+- (unsigned)sweetCaDrawSelfTest;
 @end
 #import <objc/runtime.h>
 
@@ -129,6 +130,7 @@ main(void)
 		/* M5 bisect: the CA pipeline builder with the known-good M4 modules (a crash here means the
 		 * builder, not CA's descriptors). */
 		smtl_log("M5 selftest: ca_pipeline with M4 modules -> %s", [(id)device sweetCaPipelineSelfTest] ? "PASS" : "refused");
+		smtl_log("M5 selftest: ca_draw (image, render pass, download) -> %s", [(id)device sweetCaDrawSelfTest] ? "PASS" : "FAIL");
 		src = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
 		dst = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
 		if (src == nil || dst == nil) {
