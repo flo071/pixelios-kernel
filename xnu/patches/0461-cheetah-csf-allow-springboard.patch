@@ -11,7 +11,7 @@ Host: the stack applies and the kernel builds.
 
 --- a/iokit/Kernel/arm/SweetMaliCSF.cpp
 +++ b/iokit/Kernel/arm/SweetMaliCSF.cpp
-@@ -150,11 +150,19 @@
+@@ -149,11 +149,20 @@
  		return false;
  	}
  	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
