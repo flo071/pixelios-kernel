@@ -1,0 +1,45 @@
+Cheetah (2026-12-07): log surface creates whose pitch is still not 64-byte aligned.
+
+Diagnostic only (read-only, no hardware access, no boot-arg). Patch 0159/0463 round the pitch of
+single-plane surfaces to 64 bytes because Mali cannot import a linear resource otherwise, but
+libsweetgl still sees surfaces with unaligned pitches (run cycle-20261207T115655Z: 1125x2436 pitch 4512,
+97x76 pitch 388, 53x53 pitch 212, 23x23 pitch 92 ...), which means some create path bypasses the
+rounding. This logs each distinct size/pitch/plane count once ("SWEET SURF: unaligned pitch ...") so the
+path can be fixed instead of copied.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -486,6 +486,31 @@
+ 		}
+ 	}
+ 
++	/*
++	 * Patch 0464 (diagnostic, read-only): a pitch that is still not 64-aligned after 0159/0463 cannot be
++	 * imported by Mali as a linear resource. Log which creates leave one (size/planes), once per distinct
++	 * size, to find the surfaces libsweetgl then has to copy (run cycle-20261207T115655Z: 1125x2436 pitch
++	 * 4512, 20x20 pitch 80, 53x53 pitch 212 ...).
++	 */
++	if (s->bytesPerRow % SWEET_SURFACE_ROW_ALIGN) {
++		static struct { uint32_t w, h, bpr, planes; } seen[16];
++		static unsigned nseen;
++		unsigned i;
++
++		for (i = 0; i < nseen; i++) {
++			if (seen[i].w == s->width && seen[i].h == s->height && seen[i].bpr == (uint32_t)s->bytesPerRow) {
++				break;
++			}
++		}
++		if (i == nseen && nseen < 16) {
++			seen[nseen].w = s->width; seen[nseen].h = s->height;
++			seen[nseen].bpr = (uint32_t)s->bytesPerRow; seen[nseen].planes = s->planeCount;
++			nseen++;
++			IOLog("SWEET SURF: unaligned pitch %u for %ux%u planes %u (cannot be imported as linear)\n",
++			    (uint32_t)s->bytesPerRow, s->width, s->height, s->planeCount);
++		}
++	}
++
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
+ 	if (alloc < end) {
+ 		alloc = end;
