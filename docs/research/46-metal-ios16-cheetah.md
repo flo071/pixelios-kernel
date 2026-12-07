@@ -590,6 +590,61 @@ crash in backboardd, SpringBoard or the gate, all M3/M4 gates PASS):
   that surface (or presenting CA's own layer surfaces ourselves) is the next M5 step, then the draws
   already recorded by the encoder run through `sweet_vk_ca_draw`.
 
+### 4j. M5: what iOS 16 actually does with Metal, and the blurry-UI race (2026-12-07 morning)
+
+Two answers from the last hardware runs (clients `backboardd`, `SpringBoard`; run
+`cycle-20261207T073223Z` with the full M5 bundle):
+
+* **CoreAnimation does not composite through Metal on iOS 16.** With a working device in both
+  processes, CA completes its Metal setup (queues, QuartzCore/HDRProcessing/SiriUICore libraries,
+  pipelines, ~220 textures) and SpringBoard commits 14 command buffers - every one of them contains
+  only blit copies (CA's 8x8 texture uploads), never a render encoder. backboardd never commits at all.
+  The display composite continues to run on the GLES path (`libsweetgl` -> PanVK) into CA's
+  1125x2436 surfaces 3/4 and through the AppleCLCD swap; the Metal device's role is CA's helper
+  machinery (texture tables, blur/downsample pipelines, and real Metal clients like AegirPoster).
+  The 14 pipelines CA builds are its shader library, not a per-frame composite.
+* **The blurry UI was a startup race in `libsweetgl`, now fixed.** The dylib's constructor probed the
+  SweetMali user client first (up to 2 s of ENODEV retries) and only then swapped `EAGLContext`'s
+  methods. CA creates its first `EAGLContext` during early initialization, so on the losing boots CA
+  ran before the swizzles were in place, got no context and stayed on the CPU renderer. Evidence:
+  run `cycle-20261207T073223Z` logs `SweetMali user client open` before `swizzles installed` and has
+  **0** `create ctx ok` / **0** `attach surface`; after moving `sweet_eagl_install()` to the top of the
+  constructor (userland commit `a235661`), run `cycle-20261207T074301Z` logs `swizzles installed` ->
+  `user client open` -> `create ctx ok` -> 23 `attach surface`, and the GPU panel twin runs
+  (`SWEET FB: panel twin ON: surface .. -> twin ..`, `panel twin check .. display centre 0xff.. ==
+  twin centre 0xff..`). That is the sharp path, deterministically.
+
+Consequence for M5: "the UI renders through Metal" is not what the system does; the Metal work's value
+is (a) real Metal clients (apps, widgets, AegirPoster - all still refused by the allow-list), and (b) CA's
+Metal helpers, whose blit uploads should land in the VkImages (they currently only update the CPU
+mirror). The UI sharpness comes from the GLES + panel-twin path, which is now race-free.
+
+### 4k. M5: the first real Metal client, and the working configuration (2026-12-07 morning)
+
+* **A real system client draws on our command path.** With kernel 0462 (the CSF client table also names
+  `AegirPoster` and `FitnessWidget`), run `cycle-20261207T082218Z` shows the widget extension opening
+  the device and recording draws: `M5: drawIndexed 180 indices ... vertex buffers 1 [1920 bytes]`,
+  `fragment textures 1 [..]`. They still paint nothing: FitnessWidget's pipelines come from
+  `ActivityRingsUI.framework/ARUIPrecompiledPipeline.pipelinelib` (a binary pipeline archive), and
+  `newPipelineLibraryWithFilePath:` returns nil (we have no archive reader), so the draws carry a nil
+  pipeline. Everything around it works: device, queue, command buffer, encoder, vertex/texture/sampler
+  binding, push constants.
+* **Sampler states were the next gap** (`newSamplerStateWithDescriptor:`, 18 calls) plus
+  `-[SweetMTLRenderEncoder device]` and the `supportsVertexAmplificationCount:` /
+  `supportsExtendedXRNFormats:` answers; all implemented (commit `e0824fe`).
+* **The gate no longer leaves its triangle on the display.** M4b-2/M4b-3 draw into the real scanout
+  buffer and CA repaints a static screen only on change, so the triangle used to stay for the rest of
+  the boot (user report). The gate now saves the panel content before its first write and restores it
+  after the swap stage (`M4b-2c: panel content restored`, run `cycle-20261207T082218Z`).
+* **Working configuration (run `cycle-20261207T083447Z`, 15 framebuffer swaps, UI alive):**
+  `sweetmetal-clients` = `sweetmetaltest` + the real Metal clients (`AegirPoster`, `FitnessWidget`),
+  but **not** `backboardd`/`SpringBoard`: CA's display path is GLES (`libsweetgl`, 1 context, 22 surface
+  attaches) and its composite goes through the GPU panel twin (`panel twin ON: panel 1440x3120,
+  logical 1125x2436`). Giving backboardd/SpringBoard the Metal device makes CA prefer Metal for a
+  composite it never encodes (no drawable), which stalls the display - see 4j.
+* Remaining for app content through Metal: the pipeline archive reader (`.pipelinelib`) or translating
+  the app libraries' vertex/fragment pairs offline and serving them from `ca_spv[]`.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
