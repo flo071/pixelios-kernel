@@ -1,0 +1,62 @@
+Cheetah (2026-12-07): log when a presented region has a dark band at the top.
+
+Diagnostic only (read-only sampling of the region the present path copies, no hardware access, no
+boot-arg). The folder view shows a black band across the status-bar area; the presented surfaces are
+full-frame, so the band is either inside CoreAnimation's composite or added by the present path. Every
+layer present now compares the mean luminance of the top 1/8 of the region with the rest and logs when
+the top is nearly black while the rest is not ("SWEET FB: band ..."), change-triggered and capped at 40.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2682,6 +2682,49 @@
+ 				last_hash = hash;
+ 				sweet_fb_present_count++;
+ 			}
++			/*
++			 * Patch 0468 (diagnostic, read-only): the folder view shows a black band across the
++			 * status-bar area. Compare the mean luminance of the top 1/8 of the presented region with the
++			 * rest and log when the top is nearly black while the rest is not - that tells a dark band
++			 * inside CA's composite from one the present path adds. Capped, change-triggered.
++			 */
++			{
++				static unsigned band_logged, band_last_t, band_last_r;
++				uint64_t top_sum = 0, rest_sum = 0;
++				unsigned top_n = 0, rest_n = 0;
++
++				for (int32_t gy = 0; gy < 64 && h > 0; gy++) {
++					const uint8_t *row = (const uint8_t *)(src + s->offset +
++					    (uint64_t)(sy + (int32_t)((int64_t)gy * h / 64)) * s->bytesPerRow + (uint64_t)sx * 4);
++					int top = gy < 8;
++
++					for (int32_t gx = 0; gx < 32 && w > 0; gx++) {
++						uint32_t px;
++						unsigned lum;
++
++						memcpy(&px, row + (uint64_t)((int64_t)gx * w / 32) * 4, 4);
++						lum = ((px & 0xff) + ((px >> 8) & 0xff) + ((px >> 16) & 0xff)) / 3;
++						if (top) {
++							top_sum += lum;
++							top_n++;
++						} else {
++							rest_sum += lum;
++							rest_n++;
++						}
++					}
++				}
++				if (top_n && rest_n) {
++					unsigned tm = (unsigned)(top_sum / top_n), rm = (unsigned)(rest_sum / rest_n);
++
++					if (tm + 8 < rm && (tm != band_last_t || rm != band_last_r) && band_logged < 40) {
++						band_last_t = tm;
++						band_last_r = rm;
++						band_logged++;
++						IOLog("SWEET FB: band layer %u surface %u top mean %u rest mean %u (%dx%d at %d,%d)\n",
++						    layer, id, tm, rm, w, h, sx, sy);
++					}
++				}
++			}
+ 		}
+ 		s->release();
+ 	}
