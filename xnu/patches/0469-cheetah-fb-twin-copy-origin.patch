@@ -1,0 +1,31 @@
+Cheetah (2026-12-07): copy a panel twin to (0,0), not at the logical centering offset.
+
+The twin copy used fScale.panx/pany as the destination origin. Those are the offsets of the *logical*
+1125x2436 surface inside the 1440x3120 panel (centered: ~157,342) - right for a 1:1 copy, wrong for a twin,
+which already holds the full panel-scaled image. The result was a black band of ~342 rows at the top and an
+image shifted by the same amount, visible whenever CA animates content there (folder open, App Library scroll;
+user report). The twin is now copied to (0,0); the last row (the twin is 3119 rows tall for a 3120 panel)
+stays as it was.
+
+Memory copy only; no register, no hardware access, no boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1540,8 +1540,14 @@
+ 			sweet_tes_busy0 += (sweet_tes_regs[SWEET_TES_GLOBAL_CON] & SWEET_TES_IDLE) == 0;
+ 			tes_t0 = mach_absolute_time();
+ 		}
++		/*
++		 * Patch 0469: the twin already holds the panel-scaled image, so it goes to (0,0). The previous
++		 * code copied it at fScale.panx/pany, the centering offset of the *logical* surface, which left a
++		 * black band of that height at the top and shifted the image (folder animation, App Library
++		 * scroll: "black bar at the top, ~1/8 of the screen", 2026-12-07).
++		 */
+ 		for (uint32_t Y = 0; Y < fScale.sh; Y++) {
+-			memcpy((void *)(fPixels + (uint64_t)(fScale.pany + (int32_t)Y) * fRowBytes + (uint64_t)fScale.panx * 4),
++			memcpy((void *)(fPixels + (uint64_t)Y * fRowBytes),
+ 			    (const void *)(src + t->offset + (uint64_t)Y * t->bytesPerRow), (size_t)fScale.sw * 4);
+ 		}
+ 		if (tes) {
