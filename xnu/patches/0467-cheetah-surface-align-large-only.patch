@@ -1,0 +1,38 @@
+Cheetah (2026-12-07): round only LARGE surfaces (blur without sheared glyph atlases).
+
+Two runs bracket the problem: with the row rounding on for every surface the backdrop blur returns but
+the small glyph/LUT atlases CoreAnimation fills from the CPU are sheared (lock-screen Control Center
+icons, user photos); with 0466 skipping every client-memory surface the blur is gone again, so the
+backdrop targets carry IOSurfaceAddress too.
+
+The two groups separate by size: the blur/backdrop targets are 650x683 .. 1440x3120, the atlases and LUTs
+1x1 .. 256x1. Surfaces of 512 KiB or more now get the 64-byte pitch (importable by Mali, so CA renders its
+blur into them), smaller ones keep their pitch and take libsweetgl's copy path with the true stride (no
+shear).
+
+Memory layout only; no register, no hardware access; sweetsurf_rowalign=0 still disables all of it.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -431,9 +431,16 @@
+ 	 * is laid out with its own pitch and it keeps writing with it, so a rounded pitch shears whatever the
+ 	 * GPU later reads (lock-screen Control Center icons, user report 2026-12-07). libsweetgl copies such
+ 	 * surfaces instead, which needs the true pitch. */
+-	uint64_t clientAddress = sweet_dict_u32(props, "IOSurfaceAddress", 0);
+-
+-	if (rowalign != 0 && clientAddress == 0 && (planeProbe == NULL || planeProbe->getCount() == 0)) {
++	/*
++	 * Patch 0467: round only LARGE surfaces. Rounding everything brought the backdrop blur back but sheared
++	 * the small glyph/LUT atlases CoreAnimation fills from the CPU (lock-screen Control Center icons, user
++	 * report), and skipping client-memory surfaces removed the blur again (the backdrop targets carry
++	 * IOSurfaceAddress too). The two groups separate by size: the blur targets are 650x683 .. 1440x3120,
++	 * the atlases/LUTs are 1x1 .. 256x1. Surfaces of 512 KiB or more get the 64-byte pitch, smaller ones keep
++	 * theirs and go through libsweetgl's copy path with their true stride.
++	 */
++	if (rowalign != 0 && (planeProbe == NULL || planeProbe->getCount() == 0) &&
++	    (uint64_t)s->width * s->height * s->bytesPerElement >= (512u << 10)) {
+ 		uint64_t ap = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
+ 		if (ap != s->bytesPerRow && ap <= 0x7fffffffULL) {
+ 			s->bytesPerRow = (uint32_t)ap;
