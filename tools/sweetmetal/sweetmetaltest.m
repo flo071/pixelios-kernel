@@ -391,6 +391,28 @@ main(void)
 					smtl_log("M4b-2: panel surface id %u -> %p", pid, panel);
 					if (panel != NULL) {
 						size_t pw = IOSurfaceGetWidth(panel), ph = IOSurfaceGetHeight(panel);
+						size_t pbpr = IOSurfaceGetBytesPerRow(panel);
+						uint8_t *saved_panel = NULL;
+
+						/*
+						 * Save what the display shows before the first write: the panel tests draw into
+						 * the scanout buffer, and CoreAnimation composites on demand - a static screen is
+						 * never repainted, so without this the test's triangle stays on the panel for the
+						 * rest of the boot (user report 2026-12-07).
+						 */
+						if (IOSurfaceLock(panel, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+							void *pbase = IOSurfaceGetBaseAddress(panel);
+
+							saved_panel = malloc(pbpr * ph);
+							if (saved_panel != NULL && pbase != NULL) {
+								memcpy(saved_panel, pbase, pbpr * ph);
+								smtl_log("M4b-2: panel content saved (%zux%zu, row %zu)", pw, ph, pbpr);
+							} else {
+								free(saved_panel);
+								saved_panel = NULL;
+							}
+							IOSurfaceUnlock(panel, kIOSurfaceLockAvoidSync, NULL);
+						}
 						MTLTextureDescriptor *ptd =
 						    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 							width:pw height:ph mipmapped:NO];
@@ -514,7 +536,22 @@ main(void)
 									}
 								}
 							}
-						} else {
+						}
+						/* put the display back: CA repaints a static screen only on change */
+						if (saved_panel != NULL) {
+							if (IOSurfaceLock(panel, kIOSurfaceLockAvoidSync, NULL) == kIOReturnSuccess) {
+								void *pbase = IOSurfaceGetBaseAddress(panel);
+
+								if (pbase != NULL) {
+									memcpy(pbase, saved_panel, pbpr * ph);
+									smtl_log("M4b-2c: panel content restored");
+								}
+								IOSurfaceUnlock(panel, kIOSurfaceLockAvoidSync, NULL);
+							}
+							free(saved_panel);
+							saved_panel = NULL;
+						}
+						if (ptex == nil) {
 							smtl_log("M4b-2: panel texture refused (%zux%zu, row %zu)", pw, ph,
 							    IOSurfaceGetBytesPerRow(panel));
 						}

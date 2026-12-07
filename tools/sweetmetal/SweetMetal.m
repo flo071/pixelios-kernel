@@ -202,6 +202,17 @@ sweet_device_vk(id self)
 @end
 
 @class SweetMTLBlitEncoder;
+
+/* M5: CA allocates through an MTLHeap (newHeapWithDescriptor:). The heaps here are virtual: every buffer or
+ * texture allocated from one comes from the device, which is what the Metal object identity needs. */
+@interface SweetMTLHeap : SweetForward <MTLHeap> {
+@public
+	id dev;
+	NSUInteger heap_size;
+	NSUInteger used;
+}
+- (id)initWithDevice:(id)d size:(NSUInteger)size;
+@end
 @class SweetMTLComputeEncoder;
 @class SweetMTLRenderEncoder;
 
@@ -1136,6 +1147,46 @@ struct smtl_draw {
 @end
 
 
+@implementation SweetMTLHeap
+
+- (id)initWithDevice:(id)d size:(NSUInteger)size
+{
+	self = [super init];
+	if (self != nil) {
+		dev = [d retain];
+		heap_size = size;
+	}
+	return self;
+}
+
+- (void)dealloc { [dev release]; [super dealloc]; }
+- (id<MTLDevice>)device { return dev; }
+- (NSUInteger)size { return heap_size; }
+- (NSUInteger)usedSize { return used; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment { (void)alignment; return heap_size - used; }
+- (MTLStorageMode)storageMode { return MTLStorageModeShared; }
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheModeDefaultCache; }
+- (MTLHeapType)type { return MTLHeapTypeAutomatic; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return state; }
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+	id<MTLBuffer> b = [(id<MTLDevice>)dev newBufferWithLength:length options:options];
+
+	used += length;
+	return b;
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	id<MTLTexture> t = [(id<MTLDevice>)dev newTextureWithDescriptor:descriptor];
+
+	used += [descriptor width] * [descriptor height] * 4;
+	return t;
+}
+
+@end
+
 @implementation SweetMTLTexture
 
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
@@ -2038,6 +2089,18 @@ sweet_client_allowed(const char *name)
 	return (NSUInteger)256 << 20;
 }
 
+/* M5: CA read these and got zero through the forwarding stub. */
+- (NSUInteger)maxTextureLayers { return 2048; }
+- (NSUInteger)maxComputeThreadgroupMemory { return 64 * 1024; }
+
+- (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
+{
+	NSUInteger size = descriptor != nil ? [descriptor size] : 0;
+
+	smtl_log("M5: newHeapWithDescriptor %lu bytes (virtual heap over the device)", (unsigned long)size);
+	return [[[SweetMTLHeap alloc] initWithDevice:self size:size] autorelease];
+}
+
 - (uint64_t)dedicatedMemorySize
 {
 	return 0;
@@ -2107,7 +2170,12 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 
 - (BOOL)supportsFamily:(NSUInteger)family
 {
-	int yes = (family >= 1001 && family <= 1003) ||		/* MTLGPUFamilyApple1..3 */
+	/*
+	 * M5 experiment: also claim Apple4/Apple5. PanVK on the G710 covers what those families promise
+	 * (Vulkan 1.1/1.2 core, BGRA8 render targets, indirect draws, 32-bit indices); the open question is
+	 * whether CoreAnimation's Metal compositor needs one of them before it encodes its frames.
+	 */
+	int yes = (family >= 1001 && family <= 1005) ||		/* MTLGPUFamilyApple1..5 */
 	    (family >= 3001 && family <= 3003);			/* MTLGPUFamilyCommon1..3 */
 
 	smtl_log_capability("Family", family, yes);
@@ -2117,7 +2185,9 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 - (BOOL)supportsFeatureSet:(NSUInteger)set
 {
 	/* MTLFeatureSet_iOS_GPUFamily{1,2,3}_vN: 0-10 except the GLES-3-only 4; iOS families 1-3 all editions */
-	static const NSUInteger supported[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14 };
+	/* M5: also 11 (iOS_GPUFamily4_v1), 15 (4_v2) and 16 (5_v1) - CA asks for 11/16/17 and its Metal
+	 * compositor may gate on them (the families above are already claimed). */
+	static const NSUInteger supported[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 	int yes = 0;
 
 	for (unsigned i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
@@ -2728,6 +2798,22 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	smtl_log("newComputePipelineState: M3 pipeline (%s) ready",
 	    [[function name] UTF8String]);
 	return pipeline;
+}
+
+/* CA builds pipelines by descriptor with reflection (M5 trace); the compute side gets the M3 pipeline like the
+ * function variant, so CA has a state object to hold on to. */
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:
+    (MTLComputePipelineDescriptor *)descriptor options:(MTLPipelineOption)options
+    reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)err
+{
+	(void)options;
+	if (reflection != NULL) {
+		*reflection = nil;
+	}
+	if (descriptor == nil) {
+		return nil;
+	}
+	return [self newComputePipelineStateWithFunction:[descriptor computeFunction] error:err];
 }
 
 - (void)initLimits
