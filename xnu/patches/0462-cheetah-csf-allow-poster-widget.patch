@@ -1,0 +1,22 @@
+Cheetah (2026-12-07): let the lock-screen poster and the widget extension open the CSF user client.
+
+M5 needs a real Metal client to prove the device in a system process: AegirPoster (the lock-screen
+poster, unprivileged and a Metal client) and the widget extension (FitnessWidget) both got
+"SWEET VK: no physical device (.., count 0)" because 0461's client table only names backboardd and
+SpringBoard (run cycle-20261207T080921Z). This adds the two names to that table; the check itself
+(clientHasPrivilege, process name in the caller's thread) is unchanged. No register, no memory, no
+boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetMaliCSF.cpp
++++ b/iokit/Kernel/arm/SweetMaliCSF.cpp
+@@ -150,7 +150,7 @@
+ 	}
+ 	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+ 		/* M5: CA's renderer runs in backboardd AND SpringBoard; both are unprivileged and open by name. */
+-		static const char *const allowed[] = { "backboardd", "SpringBoard" };
++		static const char *const allowed[] = { "backboardd", "SpringBoard", "AegirPoster", "FitnessWidget" };
+ 		char pname[32] = { 0 };
+ 		bool ok = false;
+ 
