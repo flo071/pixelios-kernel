@@ -139,3 +139,14 @@ addresses and the authors' e-mail addresses before publishing.
 - **Secrets in images.** A standard image built with Wi-Fi carries the network's passphrase (from the gitignored `.env`) in
   `shim/out/*.img`: never share an image.
 
+
+## Idle Wi-Fi is the standard (2026-12-14, user decision; local wip, unreviewed)
+
+- `tools/cheetah-standard-image` now builds idle Wi-Fi by default (xnu 0454/0455, `sweetwlanidle=1`, no credentials in the image):
+  no boot join; iOS lists networks, joins from Settings and auto-joins known networks after a reboot (runs cycle-20261214T121043Z,
+  T122903Z [observed]). `--wifi-bootjoin` builds the old boot-join variant.
+- Wrong passphrase: the kernel no longer hard-stops (no keep ioctl while one is unanswered, late completions consumed). In some runs the
+  Wi-Fi FIRMWARE traps ~3 s after the association / ~1 s after our M2 (THREADX TRAP 4, deliberate trap at pc 0x27489a, caller in the
+  host-tx frame path near the EAPOL ethertype check; firmware 20.101.91, FWID 01-68777be5) [observed, run cycle-20261214T135055Z]. The
+  keep loop detects the TRAP flag and tells iOS Wi-Fi is off until the next boot. When the AP deauths first, the firmware lives.
+- Later (user 2026-12-14): reverse engineering of that trap (no symbol map; the assert strings are in ROM) and a firmware reload path.

@@ -457,6 +457,7 @@ sweetbacklight	patch:0444
 sweetbattery	patch:0061
 sweetbt	patch:0189
 sweetbtkeepbaud	patch:0215
+sweetbtl2w	patch:0451
 sweetbtlefeat	patch:0274
 sweetbtleprobe	patch:0216
 sweetbtnopadv	patch:0225
@@ -638,6 +639,7 @@ sweetwifiirq	patch:0347
 sweetwlan	patch:0124
 sweetwlancaps	patch:0433
 sweetwlanflow	patch:0424
+sweetwlanidle	patch:0455
 sweetwlanidx	patch:0429
 sweetwlanka	patch:0313
 sweetwlankeep	patch:0268

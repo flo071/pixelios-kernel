@@ -24,8 +24,13 @@ state. Everything here is local wip (AGENTS.md rule 8); the BT firmware, the Wi-
   `--wdt N` builds an unattended cycle image for `tools/cheetah-cycle`.
   The command line is `device/google/cheetah/standard/boot-args.txt`. With the standard root no dev overlay is needed, and none should be used at boot: an
   overlay that carries `launchd.plist` replaces the root's whole job list (overlay47 hid bluetoothd on 2026-11-28).
+- Wi-Fi (standard since 2026-12-14, user decision; xnu 0454/0455, local wip, unreviewed): the image packs the Wi-Fi firmware without
+  credentials and appends `device/google/cheetah/standard/wifi-idle-args.txt` (`sweetwlanidle=1`): no boot scan and no boot join, the radio
+  is kept powered and not associated, iOS joins from Settings and auto-joins known networks (device runs 2026-12-14). Known limit: a wrong
+  passphrase can make the Wi-Fi firmware TRAP (THREADX TRAP 4, ~3 s after the association); the kernel then shows Wi-Fi as off until the
+  next boot (no firmware reload path). `--wifi-bootjoin` builds the old variant (credentials from the gitignored settings file, boot join).
 - For scripted diagnostics, `--extra "sweetnull=backboardd,SpringBoard,..."` adds to the defaults. sweetnull REPLACES its default list,
   so always name backboardd and SpringBoard again.
-- **The image carries your Wi-Fi passphrase.** Unless built with `--no-wifi`, the boot image embeds the credentials from the
+- **A `--wifi-bootjoin` image carries your Wi-Fi passphrase.** Built that way, the boot image embeds the credentials from the
   repo's gitignored Wi-Fi settings file (see `tools/cheetah-standard-image --help`; `shim/out/` is gitignored too). Treat every built image as a secret: never upload or share it.
 - Review state: see `device/google/cheetah/docs/PORT-STATUS.md`, section "Publication review 2026-11-29" (no blocker; open items listed there).

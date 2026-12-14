@@ -1078,6 +1078,19 @@ else
 		chk "sweet_wlan_$h.h in patch 0206 == shim/sweet_wlan_$h.h" cmp -s $O/sweet_wlan_$h.0206.h sweet_wlan_$h.h
 	done
 	echo "RESULT: PASS wlan_l25_headers_in_patch"
+	# patches 0454/0455 (idle keep mode, sweetwlanidle=1): the pure header is a byte copy of shim/sweet_wlan_idle.h; the host test is compiled on the headers as the WHOLE stack leaves
+	# them (tools/wlan-stack-hdrs: new-file hunk + every later hand-written hunk, 0434/0441/0442/0454/0455 included), plain and ASan/UBSan; mutants: tools/test_wlan_idle_mutants.py.
+	# The stacked headers come from these patches (named here so htdigest re-runs the test when one changes): ../xnu/patches/0201-sweet-wlan-a80211-glue.patch ../xnu/patches/0206-sweet-wlan-l25-headers.patch
+	# ../xnu/patches/0433-cheetah-wlan-caps-test.patch ../xnu/patches/0434-cheetah-wlan-settings-join.patch ../xnu/patches/0439-cheetah-wlan-rssi-layout.patch ../xnu/patches/0442-cheetah-wlan-switch-target-bssid.patch ../xnu/patches/0455-cheetah-wlan-idle-glue.patch
+	awk '$0=="+++ b/bsd/dev/sweet_wlan_idle.h"{on=1;next} on&&/^--- /{exit} on&&/^diff /{exit} on&&/^@@/{next} on&&/^\+/{print substr($0,2)}' ../xnu/patches/0454-cheetah-wlan-idle-engine.patch > $O/sweet_wlan_idle.0454.h
+	chk "sweet_wlan_idle.h in patch 0454 == shim/sweet_wlan_idle.h" cmp -s $O/sweet_wlan_idle.0454.h sweet_wlan_idle.h
+	rm -rf $O/idlep
+	chk "tools/wlan-stack-hdrs (idle host test headers)" python3 -I ../tools/wlan-stack-hdrs --out $O/idlep sweet_wlan_idle.h sweet_wlan_l25_wl.h sweet_wlan_sta.h sweet_wlan_radio.h
+	cp wlan_idle_host_test.c $O/idlep/
+	chk "wlan_idle_host_test (compile)" gcc -O1 -Wall -Wextra -Werror -D_GNU_SOURCE -I$O/idlep -o $O/wlan_idle_host_test $O/idlep/wlan_idle_host_test.c
+	chk "wlan_idle_host_test" $O/wlan_idle_host_test
+	chk "wlan_idle_host_test (asan compile)" gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -D_GNU_SOURCE -I$O/idlep -o $O/wlan_idle_host_test_asan $O/idlep/wlan_idle_host_test.c
+	chk "wlan_idle_host_test (asan)" $O/wlan_idle_host_test_asan
 	# firmware container parser of xnu patch 0128 (new-file hunk of bsd/dev/sweet_wlan_fw.h)
 	awk '$0=="+++ b/bsd/dev/sweet_wlan_fw.h"{on=1;next} on&&/^--- /{exit} on&&/^diff /{exit} on&&/^@@/{next} on&&/^\+/{print substr($0,2)}' ../xnu/patches/0128-sweet-wlan-fwcheck.patch > $O/sweet_wlan_fw.h
 	# patch 0185 (X-W7 gap lines) adds the pure swf_gaps() to the same header: apply its hunk on top of the 0128 text

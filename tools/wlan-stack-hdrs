@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""wlan-stack-hdrs: rebuild bsd/dev/<file> as the WHOLE xnu/patches stack leaves it, from the patch files alone (no XNU tree, no network).
+The base is the file's new-file hunk; every later patch with a hunk for the same file is applied on top, in patch order, with `patch -p1`.
+Why (patch 0454/0455, 2026-12-05): the cheetah Wi-Fi patches 0433+ change sweet_wlan_g2.h / sweet_wlan_radio.h / sweet_wlan_l25_*.h by hand-written
+hunks (the old patches are frozen, shim/ keeps the 0174/0206/0201 bytes), so a host test of the code those hunks add must be compiled on the
+stacked text, not on shim/. Used by shim/build.sh (wlan_idle_host_test) and tools/test_wlan_idle_mutants.py.
+  tools/wlan-stack-hdrs --out DIR [--patches DIR] FILE...      FILE = a bsd/dev file name, e.g. sweet_wlan_radio.h
+Writes DIR/FILE for each. Exit 0 and `RESULT: PASS wlan-stack-hdrs files=N hunks=M`; 1 and `RESULT: FAIL ...` when a file has no new-file hunk,
+has two, or a later hunk does not apply (patch's own message is printed); 2 usage."""
+if __import__("sys").argv[1:2] in (["-h"], ["--help"]):  # T-7dff:help: usage before any import or side effect
+    print("usage: " + __file__.rsplit("/", 1)[-1] + "\n" + (__doc__ or "").strip()); raise SystemExit(0)
+import argparse
+import glob
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def sections(text, name):
+    """The diff sections of patch `text` for bsd/dev/`name`: list of (is_new_file, section_text)."""
+    out, lines = [], text.split("\n")
+    plus = "+++ b/bsd/dev/%s" % name
+    for i in range(1, len(lines)):
+        if lines[i] != plus or not lines[i - 1].startswith("--- "):      # a section may come without its `diff --git` line (0268's en0_bus.h hunk)
+            continue
+        j = i + 1
+        while j < len(lines) and not lines[j].startswith("diff --git ") and not (lines[j].startswith("--- ") and j + 1 < len(lines) and lines[j + 1].startswith("+++ ")):
+            j += 1
+        out.append((lines[i - 1] == "--- /dev/null", "\n".join(lines[i - 1:j]) + "\n"))
+    return out
+
+
+def new_file_body(sec):
+    body, on = [], False
+    for ln in sec.split("\n"):
+        if ln.startswith("@@"):
+            on = True
+            continue
+        if on and ln.startswith("+"):
+            body.append(ln[1:])
+    return "\n".join(body) + "\n"
+
+
+def build(name, patches, out):
+    """0 hunks applied count, or raise SystemExit(1) with a FAIL line."""
+    base, later = None, []
+    for p in patches:
+        with open(p, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read()
+        for is_new, sec in sections(text, name):
+            if is_new:
+                if base is not None:
+                    print("RESULT: FAIL wlan-stack-hdrs (%s: a second new-file hunk in %s)" % (name, os.path.basename(p)))
+                    raise SystemExit(1)
+                base = new_file_body(sec)
+            elif base is None:
+                print("RESULT: FAIL wlan-stack-hdrs (%s: %s changes it before any patch creates it)" % (name, os.path.basename(p)))
+                raise SystemExit(1)
+            else:
+                later.append((os.path.basename(p), sec))
+    if base is None:
+        print("RESULT: FAIL wlan-stack-hdrs (%s: no patch creates it)" % name)
+        raise SystemExit(1)
+    with tempfile.TemporaryDirectory(prefix="wsh-") as d:
+        os.makedirs(os.path.join(d, "bsd", "dev"))
+        tgt = os.path.join(d, "bsd", "dev", name)
+        with open(tgt, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(base)
+        for pname, sec in later:
+            r = subprocess.run(["patch", "-s", "-p1", "--no-backup-if-mismatch", "-r", "-", "-d", d], input=sec, capture_output=True, text=True)
+            if r.returncode != 0:
+                print("RESULT: FAIL wlan-stack-hdrs (%s: the hunk of %s does not apply: %s)" % (name, pname, (r.stdout + r.stderr).strip().splitlines()[-1:]))
+                raise SystemExit(1)
+        with open(tgt, encoding="utf-8", errors="surrogateescape") as fh:
+            body = fh.read()
+    with open(os.path.join(out, name), "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.write(body)
+    return len(later)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--patches", default=os.path.join(ROOT, "xnu", "patches"))
+    ap.add_argument("files", nargs="+")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
+        return 2
+    for f in a.files:
+        if not re.fullmatch(r"[A-Za-z0-9_.]+", f):
+            print("RESULT: FAIL wlan-stack-hdrs (bad file name %r)" % f)
+            return 2
+    patches = sorted(glob.glob(os.path.join(a.patches, "[0-9][0-9][0-9][0-9]-*.patch")))
+    os.makedirs(a.out, exist_ok=True)
+    try:
+        n = sum(build(f, patches, a.out) for f in a.files)
+    except SystemExit as e:
+        return int(e.code or 1)
+    print("RESULT: PASS wlan-stack-hdrs files=%d hunks=%d" % (len(a.files), n))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
