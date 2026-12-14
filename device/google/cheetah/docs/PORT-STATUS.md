@@ -173,3 +173,10 @@ panel, so the unlock works) with `SWEETGL_STALL=1,SWEETGL_FLUSHT=1`; frames coun
   per gesture cycle, on the first page swipe after the swipe-up gesture. Open: what both processes wait for in that gap.
 - Black bars (App Library search field while scrolling, above an opened folder's title) and missing App Library folder outlines
   persist; rounding more pitches sheared CPU-filled content twice (0470 v1/v2), so 0470 is logging only.
+- Burst samples at the stall (xnu 0472, `sweetsampleburst=1`, run `cycle-20261214T201559Z`: 72 samples inside STALL-ANIM gaps):
+  backboardd's CA threads and SpringBoard's main thread sit in their run loops (mach_msg) inside the stalls as outside them; no
+  thread computes. The emulated vsync is clean during the bench (`sweetpace=1`, run `cycle-20261214T203122Z`: 60-61 callbacks per
+  second, max interval 17-18 ms in all 114 seconds). So the render server gets its ticks and has nothing new to draw: the ~180 ms
+  stall after the first page swipe that follows a swipe-up is on the client side (SpringBoard produces no commit; [guess] its
+  display link or the scroll view's paging animation does not start at once). Next: SpringBoard-side evidence (CADisplayLink /
+  UIScrollView paging), not the GPU, the present path or the vsync.

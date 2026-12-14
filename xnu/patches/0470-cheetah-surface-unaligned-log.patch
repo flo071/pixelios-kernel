@@ -1,49 +1,20 @@
-Cheetah (2026-12-14): also round the pitch of every surface that does not wrap client memory.
+Cheetah (2026-12-14): log bytes per element, pixel format and client memory for every unaligned surface.
 
-After the merge of the idle Wi-Fi and Metal branches the App Library blur is back, but black bars remain
-behind the search field while scrolling and above an opened folder's title (user report). 0466 rounded
-only non-client surfaces (lost the large client-memory backdrop targets), 0467 rounds only surfaces of
-512 KiB or more (loses the small kernel-allocated ones, which then take libsweetgl's copy path, where
-CoreAnimation's render lands in the copy). This rule is the union: size >= 512 KiB OR no IOSurfaceAddress.
-Kernel-allocated surfaces have no writer with a pitch of its own, so the rounding cannot shear them.
-Candidates in run cycle-20261214T153052Z: 'LA08' 230x186, 105x144, 102x144, 75x144, all client 0.
+Diagnostic only. Two attempts to remove the black bars behind the App Library search field and above an
+opened folder's title by rounding more pitches both sheared CPU-filled content (user reports, runs
+cycle-20261214T153052Z and the v2 run): v1 rounded 1-byte masks >= 256x128 (the 'A008' Control Center
+text masks are client memory), v2 rounded every surface without IOSurfaceAddress (the lock-screen icon and
+Control Center broke too, so kernel-allocated surfaces are CPU-written with their own pitch as well). The
+pitch rule of 0467 stays as it was; the bars need another explanation. The 0464 line now prints bpe,
+format and the client-memory flag, so the next run tells the surface classes apart.
 
-A first version (round 1-byte masks >= 256x128) sheared the Control Center labels (user report): those are
-CPU-filled 'A008' client-memory text masks; they keep their pitch.
-
-The 0464 log line also prints bytes per element, the pixel format and whether the surface wraps client
-memory.
-
-Memory layout and logging only; no register, no hardware access; sweetsurf_rowalign=0 still disables it.
+Logging only; no register, no hardware access.
 
 Host: the stack applies and the kernel builds.
 
 --- a/iokit/Kernel/arm/SweetSurface.cpp
 +++ b/iokit/Kernel/arm/SweetSurface.cpp
-@@ -439,8 +439,21 @@
- 	 * the atlases/LUTs are 1x1 .. 256x1. Surfaces of 512 KiB or more get the 64-byte pitch, smaller ones keep
- 	 * theirs and go through libsweetgl's copy path with their true stride.
- 	 */
-+	/*
-+	 * Patch 0470: also round every surface that does NOT wrap client memory (no "IOSurfaceAddress"). The
-+	 * kernel allocates those, nobody writes them with a pitch of its own, so a rounded pitch cannot shear
-+	 * them (the shear of 0466/0467 came from client-memory surfaces). Under 0467's 512 KiB line they took the
-+	 * copy path, and CoreAnimation's render into the copy never reached the presented surface: black bars
-+	 * behind the App Library search field and above an opened folder's title (user report 2026-12-14). Run
-+	 * cycle-20261214T153052Z shows the candidates: 'LA08' 230x186, 105x144, 102x144, 75x144, all client 0.
-+	 * A first try (round 1-byte masks >= 256x128) sheared the Control Center labels: those are CPU-filled
-+	 * 'A008' client-memory text masks (216x61 .. 981x245), left alone now. [guess: the LA08 surfaces are
-+	 * the bar backdrops; the user's check decides]
-+	 */
-+	uint64_t sweet_client_addr = sweet_dict_u32(props, "IOSurfaceAddress", 0);
-+	int sweet_mask_round = sweet_client_addr == 0;
- 	if (rowalign != 0 && (planeProbe == NULL || planeProbe->getCount() == 0) &&
--	    (uint64_t)s->width * s->height * s->bytesPerElement >= (512u << 10)) {
-+	    ((uint64_t)s->width * s->height * s->bytesPerElement >= (512u << 10) || sweet_mask_round)) {
- 		uint64_t ap = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
- 		if (ap != s->bytesPerRow && ap <= 0x7fffffffULL) {
- 			s->bytesPerRow = (uint32_t)ap;
-@@ -525,8 +538,9 @@
+@@ -525,8 +525,9 @@
  			seen[nseen].w = s->width; seen[nseen].h = s->height;
  			seen[nseen].bpr = (uint32_t)s->bytesPerRow; seen[nseen].planes = s->planeCount;
  			nseen++;
@@ -51,7 +22,7 @@ Host: the stack applies and the kernel builds.
 -			    (uint32_t)s->bytesPerRow, s->width, s->height, s->planeCount);
 +			IOLog("SWEET SURF: unaligned pitch %u for %ux%u planes %u bpe %u fmt 0x%08x client %u (cannot be imported as linear)\n",
 +			    (uint32_t)s->bytesPerRow, s->width, s->height, s->planeCount, (unsigned)s->bytesPerElement, s->pixelFormat,
-+			    sweet_dict_u32(props, "IOSurfaceAddress", 0) != 0 ? 1u : 0u);     /* patch 0470: format and client-memory flag, to tell masks from CPU-filled atlases */
++			    sweet_dict_u32(props, "IOSurfaceAddress", 0) != 0 ? 1u : 0u);     /* patch 0470: format and client-memory flag */
  		}
  	}
  
