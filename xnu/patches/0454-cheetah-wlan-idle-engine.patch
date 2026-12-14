@@ -24,6 +24,7 @@ New firmware command use: event_msgs_ext SET in L25 (the same payload L24 sends)
 - swg_keep_diag (reads only): control-ring indices and the firmware console tail when an idle 4-way budget ends and when a keep
   ioctl is left unanswered (run idle-13: the firmware went silent after the M2 of a wrong passphrase); also the shared flags
   (TRAP/ASSERT), the d2h mailbox data (FWHALT), PCIe 0xC30 and the rc of each read (run idle-14: console not read, reason unknown).
+- swg_fw_trap: one TCM read of the shared flags (TRAP/ASSERT), used by the keep loop (patch 0455).
 Unreviewed: local wip only
 (AGENTS rule 8; the user waived review for unattended Wi-Fi join tests, 2026-11-27). Not run on hardware.
 
@@ -271,10 +272,23 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  		}
  		(*cnt)++;
  		x->kr2n++;
-@@ -3854,4 +3928,11 @@ swg_rssi_drain(struct swg_wx *x)
+@@ -3854,4 +3928,24 @@ swg_rssi_drain(struct swg_wx *x)
  	return 0;
  }
  
++/* patch 0455 (run idle-15, 2026-12-14): 1 when the shared flags word (one TCM read, no store) has TRAP or ASSERT set (bcmpcie.h flags, as the
++ * hostready poll reads them); 0 when clear or unreadable (an unreadable word is not a verdict) */
++static inline int
++swg_fw_trap(struct swg_wx *x)
++{
++	uint32_t fl = 0u;
++
++	if (swg_rd(x, x->in.sh + SWG_SH_FLAGS, &fl) || fl == 0xFFFFFFFFu) {
++		return 0;
++	}
++	return (fl & (SWG_FLAGS_ASSERT | SWG_FLAGS_TRAP)) != 0u;
++}
++
 +/* patch 0454 (run idle-12): 1 while a keep ioctl that ended in a soft stop has not had its completion consumed (the keep ioctl starters wait, as for a busy ring 2), 0 otherwise */
 +static inline int
 +swg_e_orph(const struct swg_wx *x)
