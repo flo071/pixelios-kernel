@@ -1,0 +1,31 @@
+Cheetah (2026-12-14): scale the synthetic swipes (0152) to the panel.
+
+The four gestures of patch 0152 are written in 1080x2400 sweet panel pixels. On cheetah (1440x3120, patch 0412)
+the unlock swipe started at 75 % of the height, outside the home-indicator area, so sweetswipe could not unlock and
+the stutter bench needed a hand-written sweetscript (12 steps at most). Every point is now scaled by
+panel/1080 x panel/2400 (identity on sweet), so sweetswipe/sweetswipems/sweetswipecount give a long repeatable
+swipe load for unattended frame-rate and sampler runs.
+
+Synthetic touch only (boot-arg sweetswipe, default off); no register, no hardware access.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -1628,11 +1628,15 @@
+ 	if (st <= SWEET_SWIPE_STEPS) {
+ 		int x = gx0[g] + (gx1[g] - gx0[g]) * (int)st / SWEET_SWIPE_STEPS;
+ 		int y = gy0[g] + (gy1[g] - gy0[g]) * (int)st / SWEET_SWIPE_STEPS;
++		/* Patch 0471: the gestures are written for the 1080x2400 sweet panel; scale them to this panel (cheetah 1440x3120), so the
++		 * unlock swipe starts in the home-indicator area there too (y 2350 of 2400 -> 3055 of 3120). Identity on sweet. */
++		x = x * self->fPanelW / 1080;
++		y = y * self->fPanelH / 2400;
+ 		self->touch(0, true, x, y);
+ 		self->fSwipeStep = st + 1;
+ 		sender->setTimeoutMS(8);
+ 	} else {
+-		self->touch(0, false, gx1[g], gy1[g]);
++		self->touch(0, false, gx1[g] * self->fPanelW / 1080, gy1[g] * self->fPanelH / 2400);   /* patch 0471: scaled like the moves */
+ 		self->fSwipeStep = 0;
+ 		self->fSwipeCount++;
+ 		sender->setTimeoutMS(self->fSwipeCount >= self->fSwipeLimit ? 6000 : (self->fSwipeMs ? self->fSwipeMs : self->fSwipeSecs * 1000));   /* patch 0220: ms cadence */
