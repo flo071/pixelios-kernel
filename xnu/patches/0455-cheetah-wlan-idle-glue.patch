@@ -12,6 +12,8 @@ Cheetah (2026-12-05): Wi-Fi keep mode "powered, not associated" - glue and Apple
   request is refused while no PMK was ever taken; in idle mode the judge's join row learns the request's BSSID (patch 0442).
 - sweet_wlan_radio.h: idle flag, swr_idle_set, the Set 20 route (swi_join_route -> swr_join_switch as another network, WPA2-PSK only, a scan
   record with a PSK RSN IE and a key required), swr_idle_fail.
+- Get 106 RSSI_BOUNDS of an idle boot: {1, 0, 0, -70}; wifid takes RSSI_THRESHOLD as its auto-join minimum (zeros made it 0 dBm and refused
+  every network; run idle-8). Other boots keep the zeros.
 Unreviewed: local wip only (AGENTS rule 8; review waived by the user for unattended Wi-Fi join tests, 2026-11-27). Not run on hardware.
 
 diff --git a/bsd/dev/sweet_wlan.c b/bsd/dev/sweet_wlan.c
@@ -286,25 +288,35 @@ diff --git a/bsd/dev/sweet_wlan_a80211.c b/bsd/dev/sweet_wlan_a80211.c
  	return mode;
  }
  #define SWSTA_RSSI_MODE() sweet_a80211_rssi_mode()
-+static int sw_a80211_bounds_rc(void);      /* patch 0455: Get 106 refused in an idle boot (defined below, after sw_radio) */
-+#define SWSTA_RSSI_BOUNDS_RC() sw_a80211_bounds_rc()
++static int sw_a80211_bounds(uint8_t *b, uint32_t len);      /* patch 0455: Get 106 of an idle boot (defined below, after sw_radio) */
++#define SWSTA_RSSI_BOUNDS(b, len) sw_a80211_bounds(b, len)
  #include "sweet_wlan_sta.h"
  #include "sweet_wlan_a80211.h"
  #include "sweet_wlan_radio.h"
-@@ -154,6 +156,12 @@ sweet_wlan_a80211_attach(ifnet_t ifp, struct swsta_radio *radio, const struct sw
+@@ -154,6 +156,22 @@ sweet_wlan_a80211_attach(ifnet_t ifp, struct swsta_radio *radio, const struct sw
  }
  
  static struct swr sw_radio;
 +
++/* Get 106 in an idle boot: {version 1, RSSI_MIN 0, RSSI_MAX 0, RSSI_THRESHOLD -70 dBm}; other boots keep the zeros of patch 0201.
++ * wifid (20H392) [read, disassembly]: the interface stores the three values (defaults -19, 65, 7 when 106 fails), publishes RSSI_THRESHOLD as
++ * SignalStrengthThreshold, and the device manager refuses every auto-join candidate whose RSSI is below it ("Below minimum RSSI threshold").
++ * With zeros (threshold 0) or an error (threshold 7) a -53 dBm known AP was refused (runs idle-6..idle-8). -70 is wifid's own stricter
++ * threshold for its special cases (device manager +0x84, from a constant {-70, 5, -65, 3}), so the default path accepts at least what those do
++ * [guess: a real driver's value is not known]. RSSI_MIN/MAX stay 0 as before (wifid only logs them, as far as read). */
 +static int
-+sw_a80211_bounds_rc(void)
++sw_a80211_bounds(uint8_t *b, uint32_t len)
 +{
-+	return sw_radio.idle ? (int)SWSTA_EOPNOTSUPP : 0;
++	if (!sw_radio.idle || len < 16)
++		return 0;
++	swsta_p32(b, 0x0, 1);
++	swsta_p32(b, 0xc, (uint32_t)-70);
++	return 0;
 +}
  static struct swr sw_scan_tab;         /* patch 0292: the scratch table of the live scan; written ONLY by the keep thread (events, under the en0 lock) after sw_scan_req reset it, read by swr_scan_finish (the same thread, under the radio lock) */
  
  /* The escan link of the radio (T-08fd): the chip scan ran once inside the boot run (G2 L23, patch 0174), which recorded every ESCAN_RESULT event of our sync id; this replays them to the sink.
-@@ -310,6 +318,51 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
+@@ -310,6 +328,51 @@ sweet_wlan_a80211_radio_attach_kept(ifnet_t ifp, const uint8_t *ssid, uint32_t s
  	return rc;
  }
  
@@ -485,11 +497,11 @@ diff --git a/bsd/dev/sweet_wlan_sta.h b/bsd/dev/sweet_wlan_sta.h
  #ifndef SWSTA_CAPS_MODE
  #define SWSTA_CAPS_MODE() 0
  #endif
-+/* patch 0455 (run idle-7, 2026-12-05): the includer may answer Get 106 RSSI_BOUNDS with an error instead of the zeros below (0 = as before). wifid's
-+ * auto-join refused a -53 dBm known AP as "Below minimum RSSI threshold" while 106 answered zeros [guess: the zero bounds became its threshold];
-+ * itlwm has no RSSI_BOUNDS handler at all and answers kIOReturnError [src github.com/OpenIntelWireless/itlwm AirportItlwm/AirportSTAIOCTL.cpp] */
-+#ifndef SWSTA_RSSI_BOUNDS_RC
-+#define SWSTA_RSSI_BOUNDS_RC() 0
++/* patch 0455: the includer may fill Get 106 RSSI_BOUNDS itself (b, len as swsta_cd_get; returns 0 or an error); default: the zeros below, as before.
++ * Layout [read: iOS 16.7 20H392 Apple80211 framework, dyld cache: buffer pre-set {1, 0, 0, 0}, then SInt32 +4 -> "RSSI_MIN", +8 -> "RSSI_MAX",
++ * +0xc -> "RSSI_THRESHOLD"]; wifid publishes RSSI_THRESHOLD as the interface's SignalStrengthThreshold, its auto-join minimum (see 0455 glue). */
++#ifndef SWSTA_RSSI_BOUNDS
++#define SWSTA_RSSI_BOUNDS(b, len) 0
 +#endif
  /* WPA2-PSK capability bits, numbers from itlwm apple80211_var.h:545-566 (macOS public reverse engineering, not iOS-verified):
   * TKIP 1, AES_CCM 3, PMGT 6, SHSLOT 9, SHPREAMBLE 10, TKIPMIC 12, WPA1 13, WPA2 14, WPA 15, WME 17. Mode 1: bit n at byte n/8 of the
@@ -499,7 +511,7 @@ diff --git a/bsd/dev/sweet_wlan_sta.h b/bsd/dev/sweet_wlan_sta.h
  	case SWSTA_T_POWER:						/* 24 B {version 1, N radios 1, state} [RE-A L8] */
  		swsta_p32(b, 0, 1); swsta_p32(b, 4, 1); swsta_p32(b, 8, v->power_on ? 1u : 0u); return 0;
 -	case SWSTA_T_RSSI_BOUNDS: return 0;				/* 16 B, words +4/+8/+0xc published [RE-A L12]; values open */
-+	case SWSTA_T_RSSI_BOUNDS: return SWSTA_RSSI_BOUNDS_RC();	/* 16 B, words +4/+8/+0xc published [RE-A L12]; values open (patch 0455: the includer may refuse it) */
++	case SWSTA_T_RSSI_BOUNDS: return SWSTA_RSSI_BOUNDS(b, len);	/* 16 B, words +4/+8/+0xc published [RE-A L12]; zeros unless the includer fills them (patch 0455) */
  	case SWSTA_T_CHANNEL:						/* 16 B, library reads +8 and +0xc, word0 pre-set to 1 [RE-A L3] */
  		swsta_p32(b, 0, 1); swsta_p32(b, 8, v->st.channel); return 0;
  	case SWSTA_T_AUTH_TYPE:						/* 16 B (+4 always, +8/+0xc if non-zero) [RE-A L2]. Joined with WPA2-PSK: lower 1, upper 8, the values IO80211 stores itself at the join [W-D3-weak-security s.6, obs-RE]; else zeros (gap) */
