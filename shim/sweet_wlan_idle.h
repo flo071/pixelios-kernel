@@ -109,6 +109,7 @@ swi_loss_counts(uint32_t klink, uint32_t rj_state)
  * 4-way, so a wrong passphrase is reported within ~20 s. In an idle boot every Settings join is bounded this way (swl25_rj.req_bound); an AP loss keeps the
  * endless backoff of patch 0282. */
 #define SWI_IDLE_TRIES 1u
+#define SWI_DISASSOC_WAIT_MS 6000u   /* run idle-11: the long wait for WLC_DISASSOC after a failed join of an idle boot (sweet_wlan_l25_hs.h) */
 
 static inline int
 swi_give_up(uint32_t from_idle, uint32_t attempts)

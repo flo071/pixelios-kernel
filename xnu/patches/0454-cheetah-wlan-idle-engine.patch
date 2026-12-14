@@ -16,7 +16,9 @@ scan used it up, the engine stopped, the undo ran and Wi-Fi stayed off for the b
   ring after SET_SSID 0 + LINK up and before the host 4-way (swl25_kflow: DP1 as swl25_flow, the wait decodes the join's events);
   a join from IDLE gives up after 2 attempts and goes back to IDLE (swl25_rj_fail, rj->idle_fail_new for the glue).
 - en0 (sweet_wlan_en0_bus.h): en0l_precheck_idle (no keys, no flow ring yet), en0 starts link off, en0l_flow_take hands the new flow books to en0.
-New firmware command use: event_msgs_ext SET in L25 (the same payload L24 sends), the flow create in the keep phase. Unreviewed: local wip only
+New firmware command use: event_msgs_ext SET in L25 (the same payload L24 sends), the flow create in the keep phase. - WLC_DISASSOC after a failed join of an idle boot may wait up to SWI_DISASSOC_WAIT_MS (6 s, swg_wx.elong_ms) for its answer instead of
+  1.9 s (run idle-11: no answer in 1.9 s, then the next scan's store was refused and Wi-Fi stopped). Test build.
+Unreviewed: local wip only
 (AGENTS rule 8; the user waived review for unattended Wi-Fi join tests, 2026-11-27). Not run on hardware.
 
 diff --git a/bsd/dev/sweet_wlan_en0_bus.h b/bsd/dev/sweet_wlan_en0_bus.h
@@ -106,7 +108,15 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  
  #define SWG_FLAGS2_OLD   0x40943041u    /* R89 s.1 [obs] F3, R94 step 1: the firmware's flags2 */
  #define SWG_FLAGS2_BIT   0x80000000u    /* PCIE_SHARED2_H2D_D11_TX_STATUS, R94 step 1 (dhd_pcie.c:15380-15402) */
-@@ -276,6 +277,8 @@ struct swg_wx {
+@@ -263,6 +264,7 @@ struct swg_wx {
+ 	uint8_t quiet;                  /* sprint 2026-11-08: 1 = the per-store success lines of swg_d4d_st / DP15 are not printed (a long-lived en0 makes ~33 lines per frame); every failure still prints; nquiet counts what was skipped */
+ 	uint32_t nquiet;
+ 	uint8_t keep;                   /* sprint 2026-11-08 (boot arg sweetwlankeep=1, set by the glue): after a finished L26 swg_go skips swg_undo and the cfg 0x84 := 0, the dongle stays running and the host keeps the bus (en0 poll thread) */
++	uint32_t elong_ms;              /* patch 0454 (run idle-11, 2026-12-14): swg_e_call keeps waiting for an answer until this many ms (0 = the plain SWG_POLLS budget); set only around one call */
+ 	uint8_t krefresh;               /* Part A (review perf-c F1/F2): an RSSI refresh ioctl of the keep thread is in progress: the ring-2 wait polls in 1 ms steps (same 2 s budget) and never starts a DS round */
+ 	uint8_t kept;                   /* set by swg_go when keep took effect: no undo stores were made, the EP bus master stays on, the RC Command stays as G2 left it, 0xC34 stays 0xFFFF if D4b stored it */
+ 	uint32_t kr2n, kr2ev, kr2ds, kr2o, kr2c;        /* swg_keep_r2: ring-2 items consumed in total / events / DS_ENTER_REQ / other types / items whose epoch-xor check failed (engine stopped) */
+@@ -276,6 +278,8 @@ struct swg_wx {
  	uint8_t kl_new;                 /* set by the detector on the UP -> DOWN edge, cleared by the keep thread once it has told iOS (radio, en0) */
  	uint32_t kl_cause, kl_status, kl_reason;        /* the event that made the link DOWN */
  	uint32_t kl_up_n;               /* link-up events seen while DOWN outside a re-join attempt (a GAP each, not acted on) */
@@ -115,7 +125,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  	uint8_t kl_switch;              /* patch 0441: a Settings join switch (sw_jreq_step) is running: the old association's own DISASSOC (11) during attempt 1 is expected, noted once */
  	uint8_t kl_tail;                /* T-32: the trailing LINK down (reason SWG_E_LINK_R_DISASSOC) of a DEAUTH/DISASSOC loss was seen in this DOWN episode (1 also when the cause itself was a LINK down: no tail to wait for) */
  	/* patch 0282 (W-D6 boot B): the re-join state machine, driven by the keep thread (sweet_wlan_l25_hs.h swl25_rj_step); the events set the flags here */
-@@ -2370,8 +2373,10 @@ swg_j_ev(struct swg_wx *x, const struct swg_ev *ev)
+@@ -2370,8 +2374,10 @@ swg_j_ev(struct swg_wx *x, const struct swg_ev *ev)
  #define SWG_E_EV_DISASSOC     11u
  #define SWG_E_EV_DISASSOC_IND 12u
  enum { SWG_KL_NONE = 0, SWG_KL_DOWN = 1, SWG_KL_UP = 2 };
@@ -128,7 +138,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  #define SWG_RJ_BACKOFF_MAX_MS 30000u
  
  /* patch 0282: the wait after attempt n (1-based) failed, ms: 2 s, 4 s, 8 s, 16 s, then 30 s for ever [decision: the user's 2026-11-10 brief; no vendor value exists, OpenBSD has none (docs/research/W-D6-rejoin-dhcp.md s.6 step 5)]. Pure. */
-@@ -2445,7 +2450,10 @@ swg_ke_note(struct swg_wx *x, const struct swg_ev *ev)
+@@ -2445,7 +2451,10 @@ swg_ke_note(struct swg_wx *x, const struct swg_ev *ev)
  {
  	const int c = swg_ke_class(ev->type, ev->flags, ev->status);
  
@@ -140,7 +150,27 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  		x->klink = 1u;
  		x->kl_new = 1u;
  		x->rj_state = SWG_RJ_DOWN;
-@@ -3256,6 +3264,7 @@ swg_e_l24(struct swg_wx *x, unsigned lv)
+@@ -2927,6 +2936,9 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
+ 			return 0;
+ 		}
+ 		if (w == x->d4rd) {
++			if (spent < x->elong_ms) {
++				continue;       /* patch 0454: the caller allowed a longer wait (idle WLC_DISASSOC after a failed join, run idle-11) */
++			}
+ 			SWG_E_STOP(x, "no ioctl %s in %u ms", io.got == 0u ? "answer" : "completion", spent);
+ 			return 0;
+ 		}
+@@ -2948,6 +2960,9 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
+ 		}
+ 	}
+ 	x->l24spin = 0u;        /* T-c3ac: a first doorbell answered before any poll delay leaves no spin armed for a later wait */
++	if (x->elong_ms != 0u) {
++		printf("SWEET WLAN: %s answered after %u ms (long wait allowed %u ms)\n", what, spent, x->elong_ms);
++	}
+ 	buf = io.slot;
+ 	x->rpid[buf] = 0u;      /* consumed: the same pktid is not accepted again until it is re-posted under a new id */
+ 	if (nrsp != 0u) {
+@@ -3256,6 +3271,7 @@ swg_e_l24(struct swg_wx *x, unsigned lv)
  
  #if defined(SWEET_WLAN_DATA_H) && defined(SWEET_WLAN_JOIN_H)
  static int swl25_run(struct swg_wx *x, unsigned lv);        /* sweet_wlan_l25_hs.h: the includer of data.h + join.h includes l25.h and l25_hs.h after this file */
@@ -148,7 +178,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  #endif
  
  /* W-D4e, called by swg_d4d after the L20 end. 0 = done or soft stop; negative = stopped */
-@@ -3310,6 +3319,12 @@ swg_e(struct swg_wx *x, unsigned lv)
+@@ -3310,6 +3326,12 @@ swg_e(struct swg_wx *x, unsigned lv)
  	if (lv == 22u) {
  		return 0;
  	}
@@ -165,7 +195,7 @@ diff --git a/bsd/dev/sweet_wlan_idle.h b/bsd/dev/sweet_wlan_idle.h
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/sweet_wlan_idle.h
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,132 @@
 +/*
 + * sweet_wlan_idle.h - the keep mode "powered, not associated" (xnu patches 0454/0455, boot-arg sweetwlanidle=1; cheetah 2026-12-05, user request:
 + * no scan and no join at boot, iOS joins through the Settings/wifid path of patch 0434).
@@ -277,6 +307,7 @@ new file mode 100644
 + * 4-way, so a wrong passphrase is reported within ~20 s. In an idle boot every Settings join is bounded this way (swl25_rj.req_bound); an AP loss keeps the
 + * endless backoff of patch 0282. */
 +#define SWI_IDLE_TRIES 1u
++#define SWI_DISASSOC_WAIT_MS 6000u   /* run idle-11: the long wait for WLC_DISASSOC after a failed join of an idle boot (sweet_wlan_l25_hs.h) */
 +
 +static inline int
 +swi_give_up(uint32_t from_idle, uint32_t attempts)
@@ -378,7 +409,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  /* one attempt failed (or the 4-way timed out): back to DOWN, keys of the half-done 4-way wiped, the next attempt after the backoff for the attempt just made */
  static inline int
  swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
-@@ -1561,6 +1583,31 @@ swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
+@@ -1561,6 +1583,39 @@ swl25_rj_fail(struct swg_wx *x, struct swl25_rj *rj, const char *why)
  	rj->n_fail++;
  	snprintf(gb, sizeof gb, "re-join attempt %u failed: %.30s", rj->n, why);
  	swl_gap("keep", gb, "medium");
@@ -398,8 +429,16 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
 +			 * WLC_DISASSOC stops it [src brcmfmac brcmf_link_down: BRCMF_C_DISASSOC with an scb_val]. A failure is a GAP; the soft-stop rule of swl25_rj_step applies */
 +			struct swd4b_ioctl_d2h dcm;
 +
++			int dex;
++
 +			memset(&dcm, 0, sizeof dcm);
-+			if (swg_e_call(x, 52u /* WLC_DISASSOC, = SWL25W_WLC_DISASSOC of the L25 judge */, "WLC_DISASSOC", "", NULL, 0u, 12u, 1, 0u, NULL, 1, &dcm, NULL) == 0 && !x->d4dstop) {
++			/* run idle-11 (2026-12-14): the firmware gave no answer within the plain 1.9 s after a wrong passphrase, the soft stop left the request in flight and the next
++			 * scan's store was refused by the whitelist (hard stop, Wi-Fi off): allow up to SWI_DISASSOC_WAIT_MS for this one call [guess: the firmware finishes its own
++			 * join retry first] */
++			x->elong_ms = SWI_DISASSOC_WAIT_MS;
++			dex = swg_e_call(x, 52u /* WLC_DISASSOC, = SWL25W_WLC_DISASSOC of the L25 judge */, "WLC_DISASSOC", "", NULL, 0u, 12u, 1, 0u, NULL, 1, &dcm, NULL);
++			x->elong_ms = 0u;
++			if (dex == 0 && !x->d4dstop) {
 +				printf("SWEET WLAN: keep idle: WLC_DISASSOC sent after the failed join, status %d\n", (int)dcm.status);
 +			} else {
 +				swl_gap("keep", "idle: WLC_DISASSOC after a failed join not completed", "medium");
@@ -410,7 +449,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  	printf("WIFI GAP: keep rejoin attempt %u failed (%s), next attempt in %u ms\n", rj->n, why, wait);
  	return 0;
  }
-@@ -1674,6 +1721,98 @@ swl25_rj_attempt(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1674,6 +1729,98 @@ swl25_rj_attempt(struct swg_wx *x, struct swl25_rj *rj)
  	return 0;
  }
  
@@ -509,7 +548,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  /* SET_SSID 0 and LINK up were seen: the AP of the join (WLC_GET_BSSID) and the RSNE of the association request the firmware sent are read, the supplicant is set up with the kept PMK and the EAPOL divert is switched on. 0 = done, negative = stopped */
  static inline int
  swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
-@@ -1700,6 +1839,13 @@ swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1700,6 +1847,13 @@ swl25_rj_to_keying(struct swg_wx *x, struct swl25_rj *rj)
  		return swl25_rj_fail(x, rj, "BSSID not read");
  	}
  	memcpy(rj->bssid, rsp, 6);
@@ -523,7 +562,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  	ex = swl25_assoc_rsne_read(x, h);
  	x->krefresh = 0u;
  	if (ex != 0 || x->d4dstop) {
-@@ -1822,6 +1968,8 @@ swl25_rj_finish(struct swg_wx *x, struct swl25_rj *rj)
+@@ -1822,6 +1976,8 @@ swl25_rj_finish(struct swg_wx *x, struct swl25_rj *rj)
  	rj->n_up++;
  	x->klink = 0u;
  	x->kl_new = 0u;
@@ -532,7 +571,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  	x->rj_state = SWG_RJ_UP;
  	x->rj_ssid = x->rj_link = 0u;
  	printf("SWEET WLAN: keep rejoin UP after %u attempts, %llu ms\n", rj->n, (unsigned long long)(rj->now - rj->t_down));
-@@ -1923,7 +2071,22 @@ swl25_rj_step(struct swg_wx *x, struct swl25_rj *rj, uint64_t now, int m4_busy,
+@@ -1923,7 +2079,22 @@ swl25_rj_step(struct swg_wx *x, struct swl25_rj *rj, uint64_t now, int m4_busy,
  		x->rj_state = SWG_RJ_DOWN;
  		x->rj_ssid = x->rj_link = 0u;
  		swg_e_wipe_b();
@@ -556,7 +595,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		snprintf(gb, sizeof gb, "re-join off: soft stop in %.30s", where);
  		swl_gap("keep", gb, "high");
  		printf("WIFI GAP: keep rejoin disabled: soft stop in %s\n", where);
-@@ -2027,7 +2190,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
+@@ -2027,7 +2198,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
  	if (__atomic_load_n(&sc->off, __ATOMIC_ACQUIRE)) {
  		return (int)SWL25_SC_ENXIO;
  	}
@@ -565,7 +604,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		return (int)SWL25_SC_ENETDOWN;
  	}
  	if (__atomic_load_n(&sc->state, __ATOMIC_ACQUIRE) != SWL25_SC_IDLE || __atomic_load_n(&sc->req, __ATOMIC_ACQUIRE) != 0u || sc->res_new) {
-@@ -2108,7 +2271,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2108,7 +2279,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  		}
  	}
  	if (sc->state == SWL25_SC_RUN) {
@@ -574,7 +613,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  			swl25_sc_end(x, sc, now, SWL25_SCR_LINKLOST, "the link went down during the scan; the escan is not aborted (no abort command is sent), the re-join waits for its end status or a short bound");
  		} else if (x->sc_termd) {       /* review 0292 F5: the firmware ended our scan with a status other than SUCCESS */
  			snprintf(why, sizeof why, "the firmware ended the scan with status %u (abort 4, new scan 9, new assoc 10, ...), not SUCCESS", x->sc_term);
-@@ -2127,7 +2290,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2127,7 +2298,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "the scan is off for this boot");
  		return 0;
  	}
@@ -583,7 +622,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "requested while the link is not UP (the re-join owns the engine)");
  		return 0;
  	}
-@@ -2384,4 +2547,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
+@@ -2384,4 +2555,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
  	return swl25_probe_unreached(swl25_run_inner(x, lv));       /* review 0363 finding 4: on every exit path of the run */
  }
  
