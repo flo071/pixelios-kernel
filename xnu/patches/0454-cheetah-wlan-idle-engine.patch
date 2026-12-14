@@ -21,6 +21,8 @@ New firmware command use: event_msgs_ext SET in L25 (the same payload L24 sends)
 - A keep ioctl that ends without its completion (run idle-12: WLC_DISASSOC after a wrong passphrase, no answer in 7.6 s) is remembered
   (swg_wx.eorph); the scan, RSSI refresh, re-join and keep-alive starters wait while it is open, swg_keep_r2 consumes the late completion and
   clears it. Before, the next scan's payload store met the L25 judge's ioct_busy and the refusal was a hard stop (Wi-Fi off). Test build.
+- swg_keep_diag (reads only): control-ring indices and the firmware console tail when an idle 4-way budget ends and when a keep
+  ioctl is left unanswered (run idle-13: the firmware went silent after the M2 of a wrong passphrase).
 Unreviewed: local wip only
 (AGENTS rule 8; the user waived review for unattended Wi-Fi join tests, 2026-11-27). Not run on hardware.
 
@@ -157,7 +159,30 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  		x->klink = 1u;
  		x->kl_new = 1u;
  		x->rj_state = SWG_RJ_DOWN;
-@@ -2873,6 +2886,10 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
+@@ -2861,6 +2874,22 @@ swg_l24_probe(struct swg_wx *x, const char *tag)
+ /* the ioctl payload shadow: file scope, not on the kernel stack (review T-4adb-hwwrite-r1 C2; G2 is single-threaded and runs once per boot, sw_hw is static for the same reason). Review 0282 F5: file scope so a secret-path call can wipe it on EVERY way out */
+ static uint8_t swg_e_b[4u * SWG_E_PAYW];
+ 
++/* patch 0454 (run idle-13, 2026-12-14): after a wrong passphrase the firmware went silent (no M1 retry, no event, no ioctl answer, ring 2 still until reboot).
++ * READS only: the control ring's H2D read index (did the dongle fetch our request), the D2H write index, and the firmware console tail (swg_con, as the boot dump) */
++static void
++swg_keep_diag(struct swg_wx *x, const char *tag)
++{
++	uint32_t h2dr = 0xFFFFFFFFu, h2dw = 0xFFFFFFFFu, d2hw = 0xFFFFFFFFu, cons = 0u;
++
++	(void)swg_hrd(x, x->in.idx[SWG_IDX(SWD_IDX_H2D_R)], &h2dr);
++	(void)swg_hrd(x, x->in.idx[SWG_IDX(SWD_IDX_H2D_W)], &h2dw);
++	(void)swg_hrd(x, x->in.idx[SWG_IDX(SWD_IDX_D2H_W)], &d2hw);
++	printf("SWEET WLAN: keep diag %s: ring-0 h2d_r %#x h2d_w %#x (host WR %u), ring-2 d2h_w %#x (host RD %u)\n", tag, h2dr, h2dw, x->d4wr, d2hw, x->d4rd);
++	if (swg_rd(x, x->in.sh + SWG_SH_CONSOLE, &cons) || swg_con(x, cons) != 0) {
++		printf("SWEET WLAN: keep diag %s: firmware console not read\n", tag);
++	}
++}
++
+ /* One ioctl: the payload (name + arg, wlen bytes; name NULL = no payload, WLC_UP), the request, then ring-2 items until its ack and completion are in (events in between are consumed, their buffers re-posted only in L23 = sc != NULL, after the START), each batch consumed. The completion's request_id is the pktid of the response buffer the dongle used: any pktid still posted (x->rpid) is accepted (T-af77; boot 3 of T-382c got id 11 with ids 4..11 posted), consumed once; nrsp response bytes are read from that buffer's slot and the buffer re-posted into the same slot (repost != 0, id SWG_E_RID_RE0 + c - 2; with repost 0 the slot stays empty). soft: a non-zero completion status is recorded, not a stop. 0 = done or soft stop (d4dstop); negative = stopped */
+ static int
+ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, const uint8_t *arg, uint32_t argn, uint32_t wlen, int soft, uint32_t nrsp, uint8_t *rsp, int repost, struct swd4b_ioctl_d2h *cmo, struct swg_ew *sc)
+@@ -2873,6 +2902,10 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
  
  	memset(&io, 0, sizeof io);
  	x->esec_done = 0u;
@@ -168,7 +193,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  	if (name != NULL && wlen > 4u * SWG_E_PAYW) {
  		SWG_E_STOP(x, "payload %u B above the %u B shadow", wlen, 4u * SWG_E_PAYW);
  		return 0;
-@@ -2927,7 +2944,16 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
+@@ -2927,7 +2960,17 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
  			return 0;
  		}
  		if (w == x->d4rd) {
@@ -181,11 +206,12 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
 +				x->eorph_tr = tr & 0xFFFFu;
 +				x->eorph_what = what;
 +				printf("SWEET WLAN: %s left without its completion (trans_id 0x%x): no keep ioctl until it arrives\n", what, tr & 0xFFFFu);
++				swg_keep_diag(x, "unanswered");
 +			}
  			return 0;
  		}
  		ex = swg_e_items(x, w, &io, sc, &e);
-@@ -2948,6 +2974,9 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
+@@ -2948,6 +2991,9 @@ swg_e_call(struct swg_wx *x, uint32_t cmd, const char *what, const char *name, c
  		}
  	}
  	x->l24spin = 0u;        /* T-c3ac: a first doorbell answered before any poll delay leaves no spin armed for a later wait */
@@ -195,7 +221,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  	buf = io.slot;
  	x->rpid[buf] = 0u;      /* consumed: the same pktid is not accepted again until it is re-posted under a new id */
  	if (nrsp != 0u) {
-@@ -3256,6 +3285,7 @@ swg_e_l24(struct swg_wx *x, unsigned lv)
+@@ -3256,6 +3302,7 @@ swg_e_l24(struct swg_wx *x, unsigned lv)
  
  #if defined(SWEET_WLAN_DATA_H) && defined(SWEET_WLAN_JOIN_H)
  static int swl25_run(struct swg_wx *x, unsigned lv);        /* sweet_wlan_l25_hs.h: the includer of data.h + join.h includes l25.h and l25_hs.h after this file */
@@ -203,7 +229,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  #endif
  
  /* W-D4e, called by swg_d4d after the L20 end. 0 = done or soft stop; negative = stopped */
-@@ -3310,6 +3340,12 @@ swg_e(struct swg_wx *x, unsigned lv)
+@@ -3310,6 +3357,12 @@ swg_e(struct swg_wx *x, unsigned lv)
  	if (lv == 22u) {
  		return 0;
  	}
@@ -216,7 +242,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  	x->elv = 23u;
  	ex = swg_e_l23(x, lv);
  	if (ex != 0 || x->d4dstop || lv <= 23u || x->d4dlv != 23u) {
-@@ -3795,6 +3831,19 @@ swg_keep_r2(struct swg_wx *x)
+@@ -3795,6 +3848,19 @@ swg_keep_r2(struct swg_wx *x)
  		} else {
  			cnt = &x->kr2o;
  			cls = type == SWD4B_MSG_IOCTL_ACK || type == SWD4B_MSG_IOCTL_CMPLT ? "ioctl ack/completion (no request was sent)" : "type";
@@ -236,7 +262,7 @@ diff --git a/bsd/dev/sweet_wlan_g2.h b/bsd/dev/sweet_wlan_g2.h
  		}
  		(*cnt)++;
  		x->kr2n++;
-@@ -3854,4 +3903,11 @@ swg_rssi_drain(struct swg_wx *x)
+@@ -3854,4 +3920,11 @@ swg_rssi_drain(struct swg_wx *x)
  	return 0;
  }
  
@@ -646,7 +672,17 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  	x->rj_state = SWG_RJ_UP;
  	x->rj_ssid = x->rj_link = 0u;
  	printf("SWEET WLAN: keep rejoin UP after %u attempts, %llu ms\n", rj->n, (unsigned long long)(rj->now - rj->t_down));
-@@ -1923,7 +2079,22 @@ swl25_rj_step(struct swg_wx *x, struct swl25_rj *rj, uint64_t now, int m4_busy,
+@@ -1892,6 +2048,9 @@ swl25_rj_step_core(struct swg_wx *x, struct swl25_rj *rj, uint64_t now, int m4_b
+ 			return swl25_rj_finish(x, rj);
+ 		}
+ 		if (now - rj->t_phase >= SWG_J_BUDGET_MS) {
++			if (rj->idle) {
++				swg_keep_diag(x, "4-way budget");      /* patch 0454 (run idle-13): reads only, before the WLC_DISASSOC */
++			}
+ 			return swl25_rj_fail(x, rj, "4-way not complete in the budget");
+ 		}
+ 		return 0;
+@@ -1923,7 +2082,22 @@ swl25_rj_step(struct swg_wx *x, struct swl25_rj *rj, uint64_t now, int m4_busy,
  		x->rj_state = SWG_RJ_DOWN;
  		x->rj_ssid = x->rj_link = 0u;
  		swg_e_wipe_b();
@@ -670,7 +706,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		snprintf(gb, sizeof gb, "re-join off: soft stop in %.30s", where);
  		swl_gap("keep", gb, "high");
  		printf("WIFI GAP: keep rejoin disabled: soft stop in %s\n", where);
-@@ -2027,7 +2198,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
+@@ -2027,7 +2201,7 @@ swl25_sc_request(struct swl25_sc *sc, const struct swg_wx *x)
  	if (__atomic_load_n(&sc->off, __ATOMIC_ACQUIRE)) {
  		return (int)SWL25_SC_ENXIO;
  	}
@@ -679,7 +715,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		return (int)SWL25_SC_ENETDOWN;
  	}
  	if (__atomic_load_n(&sc->state, __ATOMIC_ACQUIRE) != SWL25_SC_IDLE || __atomic_load_n(&sc->req, __ATOMIC_ACQUIRE) != 0u || sc->res_new) {
-@@ -2108,7 +2279,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2108,7 +2282,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  		}
  	}
  	if (sc->state == SWL25_SC_RUN) {
@@ -688,7 +724,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  			swl25_sc_end(x, sc, now, SWL25_SCR_LINKLOST, "the link went down during the scan; the escan is not aborted (no abort command is sent), the re-join waits for its end status or a short bound");
  		} else if (x->sc_termd) {       /* review 0292 F5: the firmware ended our scan with a status other than SUCCESS */
  			snprintf(why, sizeof why, "the firmware ended the scan with status %u (abort 4, new scan 9, new assoc 10, ...), not SUCCESS", x->sc_term);
-@@ -2127,7 +2298,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2127,7 +2301,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "the scan is off for this boot");
  		return 0;
  	}
@@ -697,7 +733,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		swl25_sc_end(x, sc, now, SWL25_SCR_REFUSED, "requested while the link is not UP (the re-join owns the engine)");
  		return 0;
  	}
-@@ -2145,7 +2316,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
+@@ -2145,7 +2319,7 @@ swl25_sc_step(struct swg_wx *x, struct swl25_sc *sc, uint64_t now)
  	if (x->d4dstop) {
  		return 0;       /* a stop raised by the drain is the data path's: the keep loop ends on it, the request stays unanswered (swl25_sc_abort answers it) */
  	}
@@ -706,7 +742,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		if (sc->t_defer == 0u) {
  			sc->t_defer = now;
  		}
-@@ -2288,7 +2459,7 @@ swl25_ka_step(struct swg_wx *x, struct swl25_ka *ka, uint64_t now, int busy)
+@@ -2288,7 +2462,7 @@ swl25_ka_step(struct swg_wx *x, struct swl25_ka *ka, uint64_t now, int busy)
  	if (x->d4dstop) {
  		return 0;        /* a stop raised by the drain is the data path's */
  	}
@@ -715,7 +751,7 @@ diff --git a/bsd/dev/sweet_wlan_l25_hs.h b/bsd/dev/sweet_wlan_l25_hs.h
  		if (ka->t_defer == 0u) {
  			ka->t_defer = now;
  		}
-@@ -2384,4 +2555,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
+@@ -2384,4 +2558,47 @@ swl25_run(struct swg_wx *x, unsigned lv)
  	return swl25_probe_unreached(swl25_run_inner(x, lv));       /* review 0363 finding 4: on every exit path of the run */
  }
  
