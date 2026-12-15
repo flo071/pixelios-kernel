@@ -1,0 +1,87 @@
+Cheetah brightness: SweetBacklight publishes the IODeviceTree:/backlight node's properties (the D22AP calibration mkadt copies) on the
+service, and the witness logs up to 200 user property reads. Run bl1 (cycle-20261215T192054Z, 0478): with the AppleARMBacklight class
+backboardd now takes the backlight path (no 5 s stall, SWEET FPS max gap 18 ms) and writes DisplayBrightnessSliderPosition /
+DisplayBrightness / brightness-nits on every slider move, but always 0: it read backlight-marketing-table, use-AAP, aab-* and others from
+the service and found nothing, because on an iPhone the service sits below the ADT node and here below IOResources. No hardware access.
+
+--- a/iokit/Kernel/arm/SweetBacklight.cpp
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -22,6 +22,8 @@
+ #include <libkern/OSAtomic.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/proc.h>
++#include <IOKit/IODeviceTreeSupport.h>     /* patch 0479: gIODTPlane */
++#include <libkern/c++/OSCollectionIterator.h>
+ 
+ #define SWEET_BL_MAX 2047u      /* D22AP /backlight DBVMax 0x7ff (research/ipsw-x/d22ap.adt) */
+ 
+@@ -149,7 +151,7 @@
+ 		return o;
+ 	}
+ 	proc_selfname(name, sizeof(name));
+-	if (strcmp(name, "kernel_task") != 0 && OSIncrementAtomic((volatile SInt32 *)&reads) < 64) {     /* user reads only (IOKit matching reads too) */
++	if (strcmp(name, "kernel_task") != 0 && OSIncrementAtomic((volatile SInt32 *)&reads) < 200) {    /* user reads only (IOKit matching reads too); patch 0479: 200 */
+ 		IOLog("SWEET BL: %s reads property '%s' -> %s\n", name, aKey, o != NULL ? o->getMetaClass()->getClassName() : "(none)");
+ 	}
+ 	return o;
+@@ -175,6 +177,48 @@
+ 	return p;
+ }
+ 
++/*
++ * patch 0479: on an iPhone the backlight service sits below the ADT /backlight node and CoreBrightness finds the node's calibration
++ * there; here the provider is IOResources, so the witness (run bl1, cycle-20261215T192054Z) saw backboardd read backlight-marketing-table,
++ * use-AAP, aab-cap-e/-l, aab-constraint-emax/-lmax, multi-point-restriction, pre-strobe-nit, blr-cct-warning and use-new-AAP-ramp from
++ * the service and get nothing, after which every DisplayBrightness / brightness-nits write carried 0. Copy the node's properties (as
++ * the OSData the ADT holds) onto the service, except name, compatible, device_type, AAPL,phandle and function-* (mkadt drops the latter).
++ * The values are the D22AP (iPhone X) calibration that tools/mkadt.py copies, not this panel's (ADT GAP printed by mkadt).
++ */
++static unsigned
++sweet_bl_copy_adt(IOService *svc)
++{
++	IORegistryEntry *node = IORegistryEntry::fromPath("/backlight", gIODTPlane);
++	OSDictionary *props = node != NULL ? node->dictionaryWithProperties() : NULL;
++	OSCollectionIterator *it = props != NULL ? OSCollectionIterator::withCollection(props) : NULL;
++	unsigned n = 0;
++
++	if (it != NULL) {
++		const OSSymbol *k;
++
++		while ((k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++			const char *ks = k->getCStringNoCopy();
++
++			if (strcmp(ks, "name") == 0 || strcmp(ks, "compatible") == 0 || strcmp(ks, "device_type") == 0 ||
++			    strcmp(ks, "AAPL,phandle") == 0 || strncmp(ks, "function-", 9) == 0) {
++				continue;
++			}
++			OSObject *v = props->getObject(k);
++			if (v != NULL && svc->getProperty(k) == NULL) {
++				svc->setProperty(k, v);
++				n++;
++			}
++		}
++	}
++	if (node == NULL) {
++		IOLog("SWEET BL GAP: IODeviceTree:/backlight not found (mkadt adds it for cheetah); no calibration published\n");
++	}
++	OSSafeReleaseNULL(it);
++	OSSafeReleaseNULL(props);
++	OSSafeReleaseNULL(node);
++	return n;
++}
++
+ bool
+ SweetBacklight::start(IOService *provider)
+ {
+@@ -188,6 +232,11 @@
+ 		return false;
+ 	}
+ 	setProperty("backlight-control", kOSBooleanTrue);
++	{       /* patch 0479: publish the /backlight ADT node's properties on the service (see the note above sweet_bl_copy_adt) */
++		unsigned n = sweet_bl_copy_adt(this);
++
++		IOLog("SWEET BL: %u properties of IODeviceTree:/backlight published on the service (patch 0479)\n", n);
++	}
+ 	OSDictionary *p = sweet_bl_params(SWEET_BL_DEFAULT);
+ 	if (p != NULL) {
+ 		setProperty("IODisplayParameters", p);

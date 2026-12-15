@@ -1,0 +1,69 @@
+Cheetah brightness: SweetBacklight derives from an empty AppleARMBacklight class, and its copyProperty logs the first 64 user reads
+(witness, sweetbacklight >= 1). CoreBrightness (iOS 20H392 shared cache, -[CBDisplayContaineriOS findBacklight] 0x1af0cb224) matches
+IOPropertyMatch { backlight-control = true } and keeps the service only if IOObjectConformsTo(service, "AppleARMBacklight") (0x1af0cb398);
+the 2026-11-28 witness runs (cycle-20261128T180326Z, T181301Z, T201420Z) found SweetBacklight by matching but saw no write and no
+user-client open, consistent with that check failing. No hardware access added.
+
+--- a/iokit/Kernel/arm/SweetBacklight.cpp
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -111,7 +111,20 @@
+ }
+ #define SWEET_BL_DEFAULT 1000u  /* a middle value; the panel keeps the ABL brightness until the DSI stage exists */
+ 
+-class SweetBacklight : public IOService {
++/*
++ * patch 0478: CoreBrightness (iOS 20H392, -[CBDisplayContaineriOS findBacklight] at 0x1af0cb224 in the shared cache) matches
++ * IOPropertyMatch { backlight-control = true } and then keeps the service as its backlight only if IOObjectConformsTo(service,
++ * "AppleARMBacklight") (0x1af0cb398); any other class goes down a different path (0x1af181200). SweetBacklight therefore derives from an
++ * empty AppleARMBacklight class. The real AppleARMBacklight kext is not in this kernel, so the name is free. copyProperty is logged
++ * (first 64 reads by user processes) so the witness shows which keys CoreBrightness reads next. No hardware access added.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++class SweetBacklight : public AppleARMBacklight {
+ 	OSDeclareDefaultStructors(SweetBacklight);
+ 
+ public:
+@@ -119,9 +132,28 @@
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+ 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+ 	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	OSObject *copyProperty(const char *aKey) const APPLE_KEXT_OVERRIDE;
+ };
+ 
+-OSDefineMetaClassAndStructors(SweetBacklight, IOService);
++OSDefineMetaClassAndStructors(SweetBacklight, AppleARMBacklight);
++
++OSObject *
++SweetBacklight::copyProperty(const char *aKey) const
++{
++	static uint32_t reads;
++	OSObject *o = AppleARMBacklight::copyProperty(aKey);
++
++	char name[32];
++
++	if (aKey == NULL || sweet_bl_mode == 0) {
++		return o;
++	}
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "kernel_task") != 0 && OSIncrementAtomic((volatile SInt32 *)&reads) < 64) {     /* user reads only (IOKit matching reads too) */
++		IOLog("SWEET BL: %s reads property '%s' -> %s\n", name, aKey, o != NULL ? o->getMetaClass()->getClassName() : "(none)");
++	}
++	return o;
++}
+ 
+ static OSDictionary *
+ sweet_bl_params(uint32_t value)
+@@ -152,7 +184,7 @@
+ 		return false;   /* opt-in */
+ 	}
+ 	sweet_bl_mode = on >= 2 ? 2 : 1;   /* patch 0445: 2 = panel writes */
+-	if (!IOService::start(provider)) {
++	if (!AppleARMBacklight::start(provider)) {
+ 		return false;
+ 	}
+ 	setProperty("backlight-control", kOSBooleanTrue);

@@ -1,0 +1,50 @@
+Cheetah brightness: SweetBacklight takes SweetSliderBrightness (float 0..1, root only) from pixelios-userland tools/pixbright and,
+with sweetbacklight=2, sends DBV 4 + b^2 * 2043 to the panel (DCS 0x51, the 0445/0480 path). Run bl4 (cycle-20261215T200200Z, backboardd
+os_log): CoreBrightness turns the slider into correct target nits (0.155 -> 23, 0.95 -> 573) but without IOMobileFramebuffer it scales
+its output to 0 (EDRGetDisplayMaxLuminance 1.0, PowerNitsReal 0), so its own writes to this service carry 0. pixbright reads the slider
+from CoreBrightness instead. Hardware writer, not independently reviewed: local wip only; panel writes with the user's OK of 2026-12-15.
+
+--- a/iokit/Kernel/arm/SweetBacklight.cpp
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -309,6 +309,41 @@
+ 	 * ends [assumption: the panel's own curve between them is not linear, the mapping only has to be monotonic]. Nits 0 (what
+ 	 * backboardd writes before a real value exists) is ignored, so the panel keeps the ABL brightness until a real value arrives.
+ 	 */
++	/*
++	 * patch 0482: SweetSliderBrightness (float 0..1) comes from pixelios-userland tools/pixbright, which reads the slider from
++	 * CoreBrightness (-[BrightnessSystemClient copyPropertyForKey:@"DisplayBrightness"]) because CoreBrightness's own writes here
++	 * carry 0 without IOMobileFramebuffer (run bl4, cycle-20261215T200200Z). Mapped to DBV 4 + b^2 * 2043 [assumption: follows
++	 * CoreBrightness's slider-to-nits curve only roughly, which logged 0.155 -> 23 nits, 0.268 -> 58, 0.95 -> 573; s6e3hc4 2047 = 600 nits].
++	 * Accepted from root only (pixbright runs as root; IOUserClient::clientHasPrivilege, administrator).
++	 */
++	OSNumber *slider = d != NULL ? OSDynamicCast(OSNumber, d->getObject("SweetSliderBrightness")) : NULL;
++	if (slider != NULL && IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
++		IOLog("SWEET BL GAP: %s set SweetSliderBrightness without root: ignored\n", name);
++		slider = NULL;
++	}
++	if (slider != NULL && sweet_bl_lock != NULL) {
++		float b = slider->floatValue();
++		if (b >= 0.0f && b <= 1.0f) {
++			uint32_t dbv = SWEET_DBV_MIN + (uint32_t)(b * b * (float)(SWEET_DBV_MAX - SWEET_DBV_MIN) + 0.5f);
++			static uint32_t sl_last = 0xFFFFFFFFu, sl_logged;
++
++			if (dbv > SWEET_DBV_MAX) {
++				dbv = SWEET_DBV_MAX;
++			}
++			IOLockLock(sweet_bl_lock);
++			if (dbv != sl_last) {
++				int r = sweet_bl_mode == 2 ? sweet_bl_send_dbv(dbv) : 0;
++				if (r == 0) {
++					sl_last = dbv;
++				}
++				if (sl_logged++ < 200) {
++					IOLog("SWEET BL: slider %u/1000 -> DBV %u %s\n", (unsigned)(b * 1000.0f), dbv,
++					    sweet_bl_mode != 2 ? "(witness, not sent)" : r == 0 ? "sent (DCS 0x51)" : "NOT sent");
++				}
++			}
++			IOLockUnlock(sweet_bl_lock);
++		}
++	}
+ 	OSDictionary *db = d != NULL ? OSDynamicCast(OSDictionary, d->getObject("DisplayBrightness")) : NULL;
+ 	OSNumber *nitsn = db != NULL ? OSDynamicCast(OSNumber, db->getObject("Nits")) : NULL;
+ 	if (db != NULL) {       /* patch 0481: the values are floats (OSNumber size 31); OSNumber::serialize prints them as 0x0 */

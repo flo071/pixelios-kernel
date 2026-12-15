@@ -1,0 +1,153 @@
+Cheetah brightness: fixes to the 0445 panel writer before its first run, and the slider source after 0478.
+- D1: DSIM_INTSRC is no longer written (write-1-to-clear unverified); only error bits that rise across the packet count.
+- D2: no DSIM0 access unless sweet_is_gs201().
+- D3: one sender at a time (IOLock); the DSIM0 +0x30 link check runs before every packet.
+- The top-level "brightness" key is no longer the slider value: backboardd writes { FadePeriod = 0, brightness = 1 } at start
+  (runs bl1/bl2, cycle-20261215T192054Z / T192900Z), which made IODisplayParameters read 1 and would have set DBV 4.
+- The panel follows DisplayBrightness/Nits (2..600 nits -> DBV 4..2047, linear between the s6e3hc4 ends); Nits 0 is ignored.
+- setProperties logs changed writes (300) instead of the first 40.
+Hardware writer (sweetbacklight=2), not independently reviewed: local wip only. Run with the user's OK of 2026-12-15.
+
+--- a/iokit/Kernel/arm/SweetBacklight.cpp
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -56,6 +56,8 @@
+ static volatile uint32_t *sweet_dsim;
+ static int sweet_bl_mode;      /* 1 witness, 2 panel writes */
+ static uint32_t sweet_bl_fail;
++static IOLock *sweet_bl_lock;  /* patch 0480: one sender at a time (setProperties can run on several threads) */
++extern "C" int sweet_is_gs201(void);    /* osfmk/arm64/sweet_early.c: the gs201 (cheetah) gate */
+ 
+ /* one DCS 0x51 long write; 0 = sent and both FIFOs drained, else a refusal / failure (logged) */
+ static int
+@@ -64,6 +66,11 @@
+ 	if (sweet_bl_fail >= 3) {
+ 		return -1;      /* three failures turned the writer off (logged then) */
+ 	}
++	if (!sweet_is_gs201()) {        /* patch 0480: DSIM0 at this address and the s6e3hc4 panel are cheetah (gs201) only */
++		sweet_bl_fail = 3;
++		IOLog("SWEET BL GAP: not gs201: no DSIM0 write, panel brightness off\n");
++		return -1;
++	}
+ 	if (sweet_dsim == NULL) {
+ 		vm_offset_t va = ml_io_map((vm_offset_t)SWEET_DSIM0_PA, 0x4000);
+ 		if (va == 0) {
+@@ -72,10 +79,12 @@
+ 			return -1;
+ 		}
+ 		sweet_dsim = (volatile uint32_t *)va;
++	}
++	{       /* patch 0480: the link check runs before every packet, not only the first */
+ 		uint32_t idw = sweet_dsim[SWEET_DSIM_ID_WORD];
+ 		if ((idw & 0xFFFFu) != 0x0C30u) {
+-			sweet_bl_fail = 3;
+-			IOLog("SWEET BL GAP: DSIM0 +0x30 reads %#x, not the 3120-line link of the ABL: no packet sent, panel brightness off\n", idw);
++			sweet_bl_fail++;
++			IOLog("SWEET BL GAP: DSIM0 +0x30 reads %#x, not the 3120-line link of the ABL: brightness %u not sent (failure %u of 3)\n", idw, dbv, sweet_bl_fail);
+ 			return -1;
+ 		}
+ 	}
+@@ -91,14 +100,15 @@
+ 		IOLog("SWEET BL GAP: DSIM0 command FIFOs not empty (FIFOCTRL %#x): brightness %u not sent (failure %u of 3)\n", fc, dbv, sweet_bl_fail);
+ 		return -1;
+ 	}
+-	sweet_dsim[SWEET_DSIM_INTSRC] = SWEET_DSIM_INT_PL_EMPTY | SWEET_DSIM_INT_PH_EMPTY;      /* clear the two done bits (write-1-to-clear [guess]) */
++	/* patch 0480: INTSRC is not written (write-1-to-clear is unverified); only error bits that rise across this packet count */
++	uint32_t is0 = sweet_dsim[SWEET_DSIM_INTSRC];
+ 	sweet_dsim[SWEET_DSIM_PAYLOAD] = 0x51u | ((dbv >> 8) & 0xFFu) << 8 | (dbv & 0xFFu) << 16;
+ 	sweet_dsim[SWEET_DSIM_PKTHDR] = 0x39u | (3u << 8);     /* long write, word count 3 */
+ 	for (int t = 0; t < 80; t++) {
+ 		fc = sweet_dsim[SWEET_DSIM_FIFOCTRL];
+ 		if ((fc & (SWEET_DSIM_EMPTY_PH | SWEET_DSIM_EMPTY_PL)) == (SWEET_DSIM_EMPTY_PH | SWEET_DSIM_EMPTY_PL)) {
+ 			uint32_t is = sweet_dsim[SWEET_DSIM_INTSRC];
+-			if (is & SWEET_DSIM_INT_ERR) {
++			if ((is & ~is0) & SWEET_DSIM_INT_ERR) {
+ 				sweet_bl_fail++;
+ 				IOLog("SWEET BL GAP: DSIM0 INTSRC %#x after brightness %u: invalid SFR / abnormal command (failure %u of 3)\n", is, dbv, sweet_bl_fail);
+ 				return -1;
+@@ -228,6 +238,9 @@
+ 		return false;   /* opt-in */
+ 	}
+ 	sweet_bl_mode = on >= 2 ? 2 : 1;   /* patch 0445: 2 = panel writes */
++	if (sweet_bl_lock == NULL) {
++		sweet_bl_lock = IOLockAlloc();     /* patch 0480 */
++	}
+ 	if (!AppleARMBacklight::start(provider)) {
+ 		return false;
+ 	}
+@@ -256,13 +269,18 @@
+ 	char name[32];
+ 
+ 	proc_selfname(name, sizeof(name));
+-	if (n <= 40 || (n % 100) == 0) {
++	{       /* patch 0480: log a write only when it differs from the previous one (300 at most), and every 500th */
++		static char prev[400];
++		static uint32_t logged;
+ 		OSSerialize *s = OSSerialize::withCapacity(512);
+ 		if (s != NULL && properties != NULL && properties->serialize(s)) {
+ 			char buf[400];
+ 			strlcpy(buf, s->text(), sizeof(buf));
+-			IOLog("SWEET BL: %s setProperties #%u: %s\n", name, n, buf);
+-		} else {
++			if ((strcmp(buf, prev) != 0 && logged++ < 300) || (n % 500) == 0) {
++				IOLog("SWEET BL: %s setProperties #%u: %s\n", name, n, buf);
++			}
++			strlcpy(prev, buf, sizeof(prev));
++		} else if (n <= 40) {
+ 			IOLog("SWEET BL: %s setProperties #%u (not serializable)\n", name, n);
+ 		}
+ 		OSSafeReleaseNULL(s);
+@@ -272,9 +290,11 @@
+ 	OSDictionary *dp = d != NULL ? OSDynamicCast(OSDictionary, d->getObject("IODisplayParameters")) : NULL;
+ 	OSDictionary *br = dp != NULL ? OSDynamicCast(OSDictionary, dp->getObject("brightness")) : NULL;
+ 	OSNumber *v = br != NULL ? OSDynamicCast(OSNumber, br->getObject("value")) : NULL;
+-	if (v == NULL && d != NULL) {
+-		v = OSDynamicCast(OSNumber, d->getObject("brightness"));
+-	}
++	/*
++	 * patch 0480: the top-level "brightness" key is no longer taken as the slider value. With the AppleARMBacklight class (0478)
++	 * backboardd writes { FadePeriod = 0, brightness = 1 } once at start (run bl1/bl2), which made IODisplayParameters read 1 of
++	 * 2047 and, with sweetbacklight=2, would have set DBV 4 (the panel's dimmest level).
++	 */
+ 	if (v != NULL) {
+ 		uint32_t val = v->unsigned32BitValue() > SWEET_BL_MAX ? SWEET_BL_MAX : v->unsigned32BitValue();
+ 		OSDictionary *p = sweet_bl_params(val);
+@@ -282,18 +302,29 @@
+ 			setProperty("IODisplayParameters", p);
+ 			p->release();
+ 		}
+-		if (sweet_bl_mode == 2) {      /* patch 0445: the slider value is the DBV (both 0..2047; below 4 = 4) */
+-			static uint32_t last = 0xFFFFFFFFu, sent;
+-			if (val != last) {
+-				int r = sweet_bl_send_dbv(val);
+-				if (r == 0) {
+-					last = val;
+-					if (sent++ < 16) {
+-						IOLog("SWEET BL: panel brightness DBV %u sent (DCS 0x51)\n", val < SWEET_DBV_MIN ? SWEET_DBV_MIN : val);
+-					}
+-				}
++	}
++	/*
++	 * patch 0480: the panel follows DisplayBrightness/Nits, the value CoreBrightness writes on every slider move (run bl1/bl2).
++	 * s6e3hc4 normal range DBV 4..2047 = 2..600 nits (panel-samsung-s6e3hc4.c, see the 0445 note); mapped linearly between the two
++	 * ends [assumption: the panel's own curve between them is not linear, the mapping only has to be monotonic]. Nits 0 (what
++	 * backboardd writes before a real value exists) is ignored, so the panel keeps the ABL brightness until a real value arrives.
++	 */
++	OSDictionary *db = d != NULL ? OSDynamicCast(OSDictionary, d->getObject("DisplayBrightness")) : NULL;
++	OSNumber *nitsn = db != NULL ? OSDynamicCast(OSNumber, db->getObject("Nits")) : NULL;
++	if (sweet_bl_mode == 2 && nitsn != NULL && nitsn->unsigned32BitValue() != 0 && sweet_bl_lock != NULL) {
++		uint32_t nits = nitsn->unsigned32BitValue();
++		uint32_t dbv = nits <= 2 ? SWEET_DBV_MIN : nits >= 600 ? SWEET_DBV_MAX :
++		    SWEET_DBV_MIN + (nits - 2) * (SWEET_DBV_MAX - SWEET_DBV_MIN) / (600 - 2);
++		static uint32_t last = 0xFFFFFFFFu, sent;
++
++		IOLockLock(sweet_bl_lock);
++		if (dbv != last && sweet_bl_send_dbv(dbv) == 0) {
++			last = dbv;
++			if (sent++ < 64) {
++				IOLog("SWEET BL: panel brightness %u nits -> DBV %u sent (DCS 0x51)\n", nits, dbv);
+ 			}
+ 		}
++		IOLockUnlock(sweet_bl_lock);
+ 	}
+ 	return kIOReturnSuccess;
+ }

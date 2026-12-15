@@ -1,0 +1,30 @@
+Cheetah brightness witness: log the float members of DisplayBrightness (Nits, NitsPhysical, Brightness) in thousandths when they
+change. CoreBrightness sends them as float OSNumbers (size 31), which OSNumber::serialize prints as 0x0, so run bl3
+(cycle-20261215T194007Z) could not tell 0 from a fraction. Log only, no hardware access.
+
+--- a/iokit/Kernel/arm/SweetBacklight.cpp
++++ b/iokit/Kernel/arm/SweetBacklight.cpp
+@@ -311,6 +311,23 @@
+ 	 */
+ 	OSDictionary *db = d != NULL ? OSDynamicCast(OSDictionary, d->getObject("DisplayBrightness")) : NULL;
+ 	OSNumber *nitsn = db != NULL ? OSDynamicCast(OSNumber, db->getObject("Nits")) : NULL;
++	if (db != NULL) {       /* patch 0481: the values are floats (OSNumber size 31); OSNumber::serialize prints them as 0x0 */
++		static uint32_t flogged;
++		static int32_t prevm[3] = { -1, -1, -1 };
++		static const char *const fk[3] = { "Nits", "NitsPhysical", "Brightness" };
++		int32_t m[3];
++
++		for (int i = 0; i < 3; i++) {
++			OSNumber *x = OSDynamicCast(OSNumber, db->getObject(fk[i]));
++			m[i] = x != NULL ? (int32_t)(x->floatValue() * 1000.0f) : -1;
++		}
++		if ((m[0] != prevm[0] || m[1] != prevm[1] || m[2] != prevm[2]) && flogged++ < 300) {
++			IOLog("SWEET BL: DisplayBrightness Nits %d NitsPhysical %d Brightness %d (thousandths)\n", m[0], m[1], m[2]);
++		}
++		for (int i = 0; i < 3; i++) {
++			prevm[i] = m[i];
++		}
++	}
+ 	if (sweet_bl_mode == 2 && nitsn != NULL && nitsn->unsigned32BitValue() != 0 && sweet_bl_lock != NULL) {
+ 		uint32_t nits = nitsn->unsigned32BitValue();
+ 		uint32_t dbv = nits <= 2 ? SWEET_DBV_MIN : nits >= 600 ? SWEET_DBV_MAX :
