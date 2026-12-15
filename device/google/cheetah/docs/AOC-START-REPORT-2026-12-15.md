@@ -1,0 +1,326 @@
+# Starting the AoC audio DSP from our own kernel (cheetah / gs201)
+
+Sources: kernel/google-modules {trusty a246a43, aoc cda4de7, soc/gs 057ab18, amplifiers aba0cca} @ android-gs-pantah-6.1-android16 (cloned to ~/pixelios-artifacts/src-gm, not in git); citations are path:line relative to that clone. Written by a research subagent and spot-checked (GSA cmd 90 path, GSA_AOC_START at aoc.c:647, trusty-smc-v1 node, API version 4/5) on 2026-12-15. Desk research only.
+
+Desk research only, 2026-12-15. No network access, no builds, no device runs.
+Tags:
+- **RS** means read from source. Citations are `path:line`, relative to `~/pixelios-artifacts/src-gm/`.
+- **DTS** means read from `~/Development/PixeliOS/wt-cheetah-merge/device/google/cheetah/hardware/kernel-devicetree.dts`, cited as `dts:line`.
+- **guess** means not proven by any source.
+
+Sources: branch android-gs-pantah-6.1-android16 of `aoc/`, `soc_gs/` (gsa, pkvm-s2mpu), `trusty/` and `amplifiers/`.
+`google-modules/aoc_ipc` is **not** in the clone. It holds the control-block layout, `AOC_MAGIC` and the service rings.
+
+---
+
+## 0. Short answer
+
+Starting AoC needs three channels, in this order:
+
+1. **Plain MMIO.** Write `aoc_req`, copy the firmware into the carveout with `memcpy`, and write a parameter block.
+2. **Plain GSA mailbox.** One command, `LOAD_AOC_FW_IMG` (90), with 4 arguments.
+3. **Trusty IPC.** One request/response pair, `HWMGR_CMD_STATE_CMD(GSA_AOC_START)`, sent to the port `com.android.trusty.gsa.hwmgr.aoc`.
+
+Steps 1 and 2 are small. Step 3 needs a minimal Trusty client: SMC calls, virtio over shared memory and TIPC. It is the main cost, probably 700 to 1000 LOC.
+- No secure-only register writes are needed for the AoC start itself.
+- `pd-aoc` (`need_smc`) is `status = "disabled"` in the DTS, and the Linux AoC driver never uses it.
+
+---
+
+## 1. Linux AoC boot sequence on gs201 (in order)
+
+Probe (`aoc_platform_probe`, aoc/aoc.c:2477-2713). It writes nothing that matters for the boot:
+- It maps `blk_aoc` 0x19000000 (16 MiB), the carveout and `aoc_req` (aoc/aoc.c:2605-2630).
+  - `reg`: `blk_aoc` 0x19000000/0x1000000, `aoc_req` 0x181d0000, `aoc_s2mpu` 0x1a0b0000, `ssmt_aoc` 0x1a060000 (dts:12919, dts:12936).
+- The carveout gets a **write-combine** mapping, `devm_ioremap_wc` (aoc/aoc.c:2614).
+  - The carveout is `reserved-memory/aoc@94000000`, `no-map`, size 0x3000000 (dts:17658-17661, `memory-region = <0x5d>` dts:12922).
+- `aoc_configure_ssmt()` is an empty stub on everything but GS101 (aoc/aoc_v1.c:316-344). On gs201 no SSMT writes happen.
+- `aoc_configure_hardware()` only clears a GPIO interrupt if `GPIO_INTERRUPT` is defined (aoc/aoc_v1.c:233-249). Nothing in the tree defines it (RS, grep), so on gs201 it does nothing.
+- It creates the DMA heaps at the top of the carveout: sensor 4 MiB, playback 16 KiB, capture 64 KiB (aoc/aoc.c:2338-2368, sizes aoc/aoc.h:42-44).
+- The AoC device is left runtime-suspended, so the AP does not enable the AoC sysmmu (aoc/aoc.c:2642-2647).
+- It registers an ACPM channel, used only for the reset-done callback during watchdog restarts (aoc/aoc_v1.c:211-222, aoc/aoc_v1.c:58-68). The boot does not need it.
+- The firmware is not loaded at probe: `aoc_autoload_firmware = false` (aoc/aoc.c:103). Userspace starts the load by writing the `firmware` sysfs node (aoc/aoc.c:917-937, 898-906).
+
+Firmware callback (`aoc_fw_callback`, aoc/aoc.c:472-674). This is the real sequence:
+
+| # | Action | Channel | Source |
+|---|---|---|---|
+| 1 | `iowrite32(1, aoc_req)` at 0x181d0000. Linux does **not** wait for the ack at +0x40 here. | AP MMIO | aoc/aoc.c:557, aoc/aoc_v1.c:87-90 (the ack poll exists only in the restart path, aoc/aoc_v1.c:93-105) |
+| 2 | Validate `aoc.bin`. The 4 KiB auth header has magic 0x00434F41, generation 1 or 2. The superbin header has magic 0xaabbccdd. Unsigned images are refused. | CPU | aoc/aoc.c:564-604, aoc/aoc_firmware.c:13, 116-182 |
+| 3 | `ipc_offset = superbin.image_size`. `aoc_control` = carveout + `ipc_offset`. | CPU | aoc/aoc.c:569, 610, aoc/aoc_firmware.c:268-272 |
+| 4 | **The AP copies the firmware body** (the file minus its 4 KiB header) into the carveout at offset `AOC_BINARY_DRAM_OFFSET` = 0, so at PA **0x94000000**. It uses a plain `memcpy` through the WC mapping. | AP memcpy | aoc/aoc.c:613, aoc/aoc_firmware.c:286-293, aoc/aoc.h:318-320 |
+| 5 | `dma_alloc_coherent(gsa_dev, 4096)` and copy the 4 KiB auth header into it. | AP RAM | aoc/aoc.c:441-457 |
+| 6 | `gsa_load_aoc_fw_image(hdr_dma, 0x94000000)`: GSA mailbox command 90, args `{hdr_lo, hdr_hi, body_lo, body_hi}`. GSA authenticates the image and locks the body. | **GSA mailbox** | aoc/aoc.c:459-460, soc_gs/drivers/soc/google/gsa/gsa_core.c:82-95, 169-175 |
+| 7 | Free the header buffer. | | aoc/aoc.c:468 |
+| 8 | `aoc_pass_fw_information`: the AP writes a parameter block at carveout+`ipc_offset`. Layout: `AOC_PARAMETER_MAGIC` 0x0a0cda7a, count, size, then {key, 4, value} triplets. There are 22 keys: board id/rev, carveout base/size, heap addresses in AoC view, chip rev/type/product, random seed, and others. | AP MMIO into the carveout | aoc/aoc.c:384-399, 503-526, 635-636, keys aoc/aoc.h:324ff |
+| 9 | `disable_power_mode(SYSTEM)` for 2 s. This is Linux cpupm only. | none for us | aoc/aoc.c:642, 663-665 |
+| 10 | `gsa_send_aoc_cmd(GSA_AOC_START)` sends `{hdr.cmd=HWMGR_CMD_STATE_CMD(1), req.cmd=GSA_AOC_START(1)}`. The expected reply is `{cmd=1\|0x80000000, err=0, state}`, where state 2 = RUNNING. | **Trusty IPC** | aoc/aoc.c:646-651, soc_gs/drivers/soc/google/gsa/gsa_core.c:97-131, 187-193, soc_gs/include/linux/gsa/gsa_aoc.h:65-86 |
+| 11 | Enable the watchdog IRQ. Arm a 5 s "not online" monitor. | AP | aoc/aoc.c:656-661, aoc/aoc_v1.c:347-355 |
+| 12 | AoC writes `AOC_MAGIC` into the control block and rings an `aoc2ap` mailbox channel. The rx callback checks `aoc_control->magic == AOC_MAGIC`, then the online work runs: `request_aoc_on(false)`, enumerate the services. | AoC mailbox | aoc/aoc.c:336-347, 201-204, 1322-1398 |
+
+Address details:
+- AoC sees the carveout at 0x98000000 (`AOC_BINARY_DRAM_BASE`). Heap addresses passed in step 8 are translated with `aoc_dram_translate_to_aoc()` (aoc/aoc.c:187-199, aoc/aoc.h:318).
+- For this DTS the values are (computed from aoc/aoc.c:2338-2368, not run):
+
+  | Heap | AP PA | AoC address |
+  |---|---|---|
+  | carveout end | 0x97000000 | |
+  | sensor | 0x96C00000 | 0x9AC00000 |
+  | playback | 0x96BFC000 | 0x9ABFC000 |
+  | capture | 0x96BEC000 | 0x9ABEC000 |
+
+- Board id 0x30301 and rev 0x10000 come from the DTS (dts:12924, dts:12945).
+
+The non-GSA branch is not used on cheetah: `gsa-enabled` is set (dts:12948).
+- That branch would write a reset trampoline into AoC SRAM, map the AoC IOMMU table and set PCU bit 0 (aoc/aoc.c:630-633, 652-653, aoc/aoc_v1.c:70-85).
+- With GSA, the AP does **none** of this. It does not program the AoC sysmmu either; `aoc_configure_iommu` is skipped (aoc/aoc.c:621-633).
+
+### Who writes the firmware, and from which memory
+- **The AP writes the body itself**, with `memcpy` straight into the carveout (aoc/aoc.c:613). GSA does not copy the body.
+  - GSA only DMA-reads the 4 KiB header from an AP buffer. It then authenticates the body in place and locks it.
+  - From the API comment (soc_gs/include/linux/gsa/gsa_aoc.h:24-41): the body "should be loaded into physically contiguous memory region with base address matching the AOC load address specified within AOC image header".
+- **Header buffer:** any physically contiguous 4 KiB below **2^36** (GSA DMA mask is 36 bits, soc_gs/drivers/soc/google/gsa/gsa_core.c:823-830). It is allocated with `dma_alloc_coherent` on the GSA device and can be freed after the call.
+- **Body address:** must equal the load address in the image header. For our image that is carveout + 0 = 0x94000000. RS: `AOC_BINARY_LOAD_ADDRESS == AOC_BINARY_DRAM_BASE` gives offset 0 (aoc/aoc.h:318-320). The exact header field is in `image_config.fw_start` (aoc/aoc_firmware.c:80-96).
+
+### Is the carveout AP-accessible?
+- **Before the GSA load: yes, in Android.** Linux maps it WC and memcpys 0x94000000+ (aoc/aoc.c:2614, 613). No unlock, protect or S2MPU call comes before this in aoc.c (RS, grep: none).
+- **After the load:**
+  - The **firmware body** `[0, image_size)` becomes inaccessible. From the API comment: "This buffer becomes inaccessible for duration of this call and remains inaccessible after if load operation is successful" (soc_gs/include/linux/gsa/gsa_aoc.h:31-33).
+  - The **IPC region** at `image_size` onward stays AP-writable. Linux writes the parameter block there after the load (aoc/aoc.c:635) and later reads and writes rings and the control block there.
+- `gsa_unload_aoc_fw_image()` (Trusty `HWMGR_CMD_UNLOAD_IMG` = 2) unlocks the body again (soc_gs/include/linux/gsa/gsa_aoc.h:48-57, gsa_core.c:133-164, 178-184). Linux calls it only on teardown, after `GSA_AOC_SHUTDOWN` (4) (aoc/aoc.c:1579-1600).
+- The DTS has `no-map` (dts:17659). This only keeps Linux out of its linear map; Linux still ioremaps it.
+- **Our on-device hang when reading 0x94000000 is not explained by the Linux source** (guess). Candidates:
+  - (a) Something before us (ABL, or a warm reboot from Android) left an AoC image GSA-loaded and locked. Linux has `aoc_take_offline` → SHUTDOWN + UNLOAD for that case (aoc/aoc.c:1542-1600).
+  - (b) Our XNU mapping of a range that is not in its physmap, or with the wrong attributes. Linux uses Normal-NC (WC).
+  - (c) The boot died for an unrelated reason.
+- The safe way to decide is to ask GSA over Trusty (`GSA_AOC_GET_STATE` = 0) **before** touching the carveout again.
+
+---
+
+## 2. GSA mailbox
+
+- **Node** `gsa-ns`, compatible `google,gs101-gsa-v1`. Registers at **0x17c90000** size 0x1000. Interrupt SPI 0x16b, level high. Phandle 0x62 (dts:15111-15126).
+  - Its S2MPU is `s2mpu_gsa@17c60000`, marked `off-at-boot` (dts:6552-6559).
+- **Registers** (soc_gs/drivers/soc/google/gsa/gsa_mbox.c:22-57):
+
+  | Offset | Register | Use |
+  |---|---|---|
+  | 0x20 | INTGR0 | |
+  | 0x24 | INTCR0 | AP clears the response IRQ |
+  | 0x28 | INTMR0 | AP masks the response IRQ (Linux writes 0xFFFF at init, gsa_mbox.c:235-236) |
+  | 0x2C | INTSR0 | |
+  | 0x30 | INTMSR0 | bit 0 = response |
+  | 0x40 | INTGR1 | AP raises the request IRQ |
+  | 0x80 + 4n | SR0..SR15 | 16 shared registers |
+
+- **Request** (gsa_mbox.c:287-301):
+  1. Write SR0 = cmd, SR1 = argc, SR2.. = args (argc + 2 ≤ 16).
+  2. Write INTCR0 = 1 and unmask bit 0 in INTMR0.
+  3. Write INTGR1 = 1.
+- **Response** (gsa_mbox.c:303-325, check at 362-401):
+  1. Wait for INTMSR0 bit 0. Linux uses the IRQ; polling INTSR0 bit 0 should also work (guess).
+  2. Read SR0 = cmd | 0x80000000, SR1 = err, SR2 = argc, SR3.. = results.
+  3. Clear and mask again (gsa_mbox.c:329-332).
+- **Error codes:** 0 OK, 1 INVALID_ARGS, 2 AUTH_FAILED, 3 BUSY, 4 ALREADY_RUNNING, 5 OUT_OF_RESOURCES, 6 BAD_HANDLE, 128+ firmware errors (gsa_mbox.c:345-360).
+- **Commands used for AoC** (gsa_mbox.h:14-74):
+  - `GSA_MB_CMD_LOAD_AOC_FW_IMG` = **90**, args `{hdr_da_lo, hdr_da_hi, body_pa_lo, body_pa_hi}` (gsa_mbox.h:90-96, gsa_core.c:82-95). This is the **only AoC command on the plain mailbox** in this driver.
+  - 91 `GSA_MB_CMD_AOC_CMD` and 92 `UNLOAD_AOC_FW_IMG` are defined but **not used**. The driver sends AoC state and unload commands over Trusty instead (gsa_core.c:178-193).
+  - With `CONFIG_GSA_PKVM` only, every data-transfer command (90 is one, gsa_mbox.c:435-462) is wrapped in `WAKELOCK_ACQUIRE` (150) / `WAKELOCK_RELEASE` (151) plus a runtime resume of the GSA S2MPU (gsa_mbox.c:464-559).
+    - Whether gs201 builds with `GSA_PKVM` is not in the clone (no defconfig). The bootargs load `pkvm_s2mpu` (dts:6575), so it probably does (guess).
+    - Sending 150 before and 151 after is cheap and probably harmless without pKVM (guess).
+- **Commands over Trusty IPC**, port **`com.android.trusty.gsa.hwmgr.aoc`** (hwmgr-ipc.h:10, channel set up at gsa_core.c:851):
+
+  | Request | Meaning | Reply |
+  |---|---|---|
+  | `{cmd=1 STATE_CMD, arg}` | arg ∈ {0 GET_STATE, 1 START, 4 SHUTDOWN, 5 RELEASE_RESET, 6 RESET} | `{cmd\|0x80000000, err, state}`, 12 bytes. State: 0 INACTIVE, 1 LOADED, 2 RUNNING. |
+  | `{cmd=2 UNLOAD_IMG}` | unload the image | `{cmd\|0x80000000, err}` |
+  | `{cmd=3 GET_IMG_CONFIG}` | defined, unused | |
+
+  Sources: hwmgr-ipc.h:14-37, gsa_core.c:97-164, gsa_aoc.h:65-86. Timeouts used by Linux: connect 5 s, reply 10 s (gsa_tz.c:13-15).
+  - aoc.c's own comment says `SHUTDOWN` must be 4 (aoc/aoc.c:1580-1583). The header agrees (gsa_aoc.h:83).
+
+---
+
+## 3. Minimal Trusty client
+
+### ABI
+- **Legacy Trusty SMC ABI** for calls. DTS `/trusty` has compatible `android,trusty-smc-v1` (dts:14552-14553) with children `virtio` `android,trusty-virtio-v1` and `irq` `android,trusty-irq-v1` (ipi-range 8..15) (dts:14612-14619). There is no `arm,ffa` node in the DTS (grep).
+- **Memory sharing is FF-A** if Trusty negotiates API version 5 (`TRUSTY_API_VERSION_MEM_OBJ`). Linux asks for 5 (trusty/include/linux/trusty/smcall.h:137-143, trusty/drivers/trusty/trusty.c:773-793). With version 5 it uses `FFA_MEM_SHARE` (trusty/drivers/trusty/trusty.c:352-470, 605-709).
+- **Below version 5, there is no FF-A.** The share "id" is just `PA | (MAIR attr << 48)` and no SMC is made (trusty/drivers/trusty/trusty.c:352-355, trusty/drivers/trusty/trusty-mem.c:73-138).
+  - Whether gs201 Trusty still accepts version 4 or lower is a guess. The protocol allows a lower request (smcall.h:121-135).
+  - Asking for 4 first is the cheapest experiment, because it removes all FF-A code.
+- Under Android the FF-A calls pass through pKVM's FF-A proxy (comment at trusty/drivers/trusty/trusty.c:655-662). Without pKVM they go straight to EL3.
+  - That EL3 supports FF-A memory ABI is implied, because pKVM forwards to it (guess).
+  - Our NS endpoint id comes from `FFA_ID_GET`, probably 0 without a hypervisor (guess). The Trusty endpoint id is hardcoded 0x8000 (trusty.c:652-653).
+
+### SMC function IDs
+All are 32-bit SMCs: x0 = id, x1..x3 = args, return in x0. FF-A calls use x0..x7. Sources: trusty/include/linux/trusty/smcall.h, trusty/include/linux/trusty/arm_ffa.h. Values are computed from `SMC_NR()`, smcall.h:20-29.
+
+| Name | ID | Kind | Needed |
+|---|---|---|---|
+| SMC_FC_GET_VERSION_STR | 0xBC00000A | fast | optional (trusty.c:725-754) |
+| SMC_FC_API_VERSION | 0xBC00000B | fast | yes, first call (trusty.c:773-793) |
+| SMC_SC_RESTART_LAST | 0x3C000000 | std | yes, on SM_ERR_INTERRUPTED / CPU_IDLE (trusty.c:272-278) |
+| SMC_SC_LOCKED_NOP | 0x3C000001 | std | no |
+| SMC_SC_RESTART_FIQ | 0x3C000002 | std | yes, on SM_ERR_FIQ_INTERRUPTED (trusty.c:127-128) |
+| SMC_SC_NOP | 0x3C000003 | std | yes, gives Trusty CPU time (trusty.c:936-956) |
+| SMC_SC_SCHED_SHARE_REGISTER | 0x3C000004 | std | no, optional (trusty.c:1171-1174) |
+| SMC_FC_GET_NEXT_IRQ | 0xBC000003 | fast | only if forwarding IRQs (trusty-irq.c:445-450) |
+| SMC_SC_VIRTIO_GET_DESCR | 0x32000014 | std | yes (trusty-virtio.c:161-176) |
+| SMC_SC_VIRTIO_START | 0x32000015 | std | yes (trusty-virtio.c:194-209) |
+| SMC_SC_VIRTIO_STOP | 0x32000016 | std | teardown |
+| SMC_SC_VDEV_RESET | 0x32000017 | std | teardown |
+| SMC_SC_VDEV_KICK_VQ | 0x32000018 | std | yes, args (vdev notifyid, vq notifyid) (trusty-virtio.c:109-124) |
+| SMC_NC_VDEV_KICK_VQ | 0x32000019 | passed as SMC_SC_NOP arg0 when api ≥ 3 | alternative to the above (trusty-virtio.c:144-159, 490-491) |
+| FFA_VERSION | 0x84000063 | fast | only if api = 5 (trusty.c:616) |
+| FFA_FEATURES | 0x84000064 | fast | only if api = 5 (trusty.c:627) |
+| FFA_ID_GET | 0x84000069 | fast | only if api = 5 (trusty.c:643) |
+| FFA_RXTX_MAP (64-bit) | 0xC4000066 | fast | only if api = 5; maps 1 page TX + 1 page RX (trusty.c:685-686, arm_ffa.h:408-410) |
+| FFA_MEM_SHARE | 0x84000073 | fast | per shared buffer if api = 5 (trusty.c:403-408) |
+| FFA_MEM_FRAG_TX / _RX | 0x8400007B / 0x8400007A | fast | only if a descriptor exceeds one page; not for single-page buffers |
+| FFA_MEM_RECLAIM | 0x84000077 | fast | teardown (trusty.c:531) |
+| FFA_SUCCESS / FFA_ERROR (return codes) | 0x84000061 / 0x84000060 | | |
+
+Return codes are in trusty/include/linux/trusty/sm_err.h:12-26:
+
+| Code | Value |
+|---|---|
+| BUSY | -5 |
+| INTERRUPTED | -3 |
+| PANIC | -11 |
+| FIQ_INTERRUPTED | -12 |
+| CPU_IDLE | -13 |
+| NOP_INTERRUPTED | -14 |
+| NOP_DONE | -15 |
+
+Linux masks DAIF around every std call (trusty.c:140-150, 176, 204).
+
+### Minimal sequence: open one port, one request, one reply (all RS unless marked)
+1. `SMC_FC_API_VERSION(5 or 4)` (trusty.c:777).
+2. If 5: `FFA_VERSION`, `FFA_FEATURES(MEM_SHARE)`, `FFA_ID_GET`, then `FFA_RXTX_MAP(tx_pa, rx_pa, 1)` (trusty.c:605-694).
+3. Allocate one page for the descriptor and share it (`FFA_MEM_SHARE` → 64-bit handle, or the PA-based id). Call `SMC_SC_VIRTIO_GET_DESCR(id_lo, id_hi, 4096)`; it returns the descriptor size (trusty-virtio.c:612-644).
+4. Parse the remoteproc-style `resource_table`: `RSC_VDEV` entries, each with `fw_rsc_vdev`, `fw_rsc_vdev_vring[]` and a config area (trusty-virtio.c:513-592).
+   - The TIPC vdev has 2 vrings, **rx = 0, tx = 1** (trusty-ipc.c:2143-2182).
+   - Its config is `{msg_buf_max_size, msg_buf_alignment, dev_name}` (trusty-ipc.c:55-59, 2163-2169).
+5. For each vring: allocate a zeroed, page-aligned `vring_size(num, align)` and share it. Store the share id in `vr_descr->da` (low 32 bits) and `vr_descr->pa` (high 32 bits) (trusty-virtio.c:346-373).
+6. Fill the rx vring with buffers, `msg_buf_max_size` each (default one page). **Each buffer is shared on its own.**
+   - **The vring descriptor `addr` holds the share id (`buf_id`), not a PA** (trusty-ipc.c:224-254, 2188-2203, trusty-virtio.c:707-716).
+7. Set virtio status DRIVER_OK in the vdev descriptor, inside the shared page (trusty-virtio.c:269-281). Then call `SMC_SC_VIRTIO_START(id_lo, id_hi, descr_sz)` (trusty-virtio.c:664-669).
+8. Wait for the control message `GO_ONLINE` on rx (trusty-ipc.c:1945-1966). Polling: after each SMC returns, check the used rings; Linux does exactly this from the call notifier (trusty-virtio.c:95-107). Call `SMC_SC_NOP` in a loop until something arrives (guess that pure polling is enough; Trusty can also signal through IPIs 8-15).
+9. Send `CONN_REQ` on tx. Header and body:
+   - `tipc_msg_hdr{src=local addr ≥1024, dst=53, reserved=0, shm_cnt=0, len, flags=0}`
+   - `tipc_ctrl_msg{type=3, body_len=256}` followed by `name[256] = "com.android.trusty.gsa.hwmgr.aoc"`
+   - Sources: trusty-ipc.c:38-47, 67-102, 809-850.
+   - Then kick with `SMC_SC_VDEV_KICK_VQ(vdev_notifyid, txvq_notifyid)`.
+10. Receive `CONN_RSP{target, status=0, remote, max_msg_size, max_msg_cnt}` (trusty-ipc.c:96-102, 1840-1877).
+11. Send the data message `hdr{src=local, dst=remote, len=8}` plus the 8-byte `{1, 1}` (STATE_CMD, START). Kick. Receive 12 bytes `{0x80000001, err, state}` (gsa_core.c:97-131).
+12. Return each used rx buffer to the rx ring and kick (trusty-ipc.c:2085-2113).
+
+### Pieces and size estimate (guess, C in our kernel)
+
+| Piece | Linux reference | Est. LOC |
+|---|---|---|
+| SMC wrappers, std-call loop (BUSY / INTERRUPTED / FIQ / CPU_IDLE / NOP) | trusty/drivers/trusty/trusty.c:72-290, 903-961 | 120-150 |
+| Memory share: PA-encoding path (api ≤ 4) | trusty-mem.c:73-138 | 30 |
+| Memory share: FF-A path (api 5, single page, no fragments), RXTX_MAP, reclaim | trusty.c:302-479, 503-555, 605-709; arm_ffa.h structs | 200-250 |
+| Virtio: descriptor fetch/parse, two split virtqueues (desc/avail/used), status, start, kick | trusty-virtio.c, plus Linux virtio_ring | 300-400 |
+| TIPC: control messages (GO_ONLINE, CONN_REQ/RSP, DISC), one channel, send/recv | trusty-ipc.c:67-110, 809-860, 1840-2113 | 200-250 |
+| hwmgr client (STATE_CMD, UNLOAD) | soc_gs/.../gsa/gsa_core.c:97-164, gsa_tz.c | 50 |
+| **Total** | | **~700 (api 4) to ~1000 (api 5)** |
+
+Not needed for one synchronous exchange: trusty-irq forwarding, sched-share, per-CPU NOP threads, trusty-log (guess; Linux treats sched-share as optional, trusty.c:1171-1174).
+
+---
+
+## 4. Preconditions, and which need secure access
+
+| Item | What Linux does | Secure? |
+|---|---|---|
+| AoC power | `aoc_req` 0x181d0000 ← 1 (aoc/aoc.c:557). Ack bit at +0x40 (aoc/aoc_v1.c:99), polled only in the restart/offline paths (aoc/aoc.c:1568-1576). | NS. Linux ioremaps and writes it directly (aoc/aoc.c:2617-2629). |
+| `pd-aoc` @0x18061880 | `status = "disabled"` (dts:5350-5358). Not referenced by the AoC driver. | `need_smc` = secure (it SErrored for us). **Not needed.** |
+| Clocks / ACPM | No clock or ACPM call in the boot path. ACPM is only the reset-done callback (aoc/aoc_v1.c:58-68, 211-222). AoC is always-on and manages itself (guess). | none needed |
+| AoC sysmmu (ASOC @0x1a090000, dts:6282-6290) | Not programmed by the AP when `gsa-enabled` (aoc/aoc.c:621-633). | n/a |
+| SSMT_AOC | gs201: no-op (aoc/aoc_v1.c:316-344) | n/a |
+| GSA S2MPU (0x17c60000, off-at-boot) | Under pKVM the hypervisor configures it, plus wakelock (gsa_mbox.c:468-517). The pkvm driver says "Most S2MPUs are in an allow-all state at boot" (soc_gs/drivers/soc/google/pkvm-s2mpu/common/pkvm_s2mpu.c:359-369). | Without pKVM: probably allow-all, so GSA can DMA our header (guess). If not, LOAD fails with an error code; it should not hang. |
+| Carveout DRAM | Linux needs nothing before the memcpy. | Unknown why our read hung (see section 1). |
+| `chipid` values (rev, type, product id) for the parameter block | `gs_chipid_get_*()` (aoc/aoc.c:489-491) | Chipid block, NS (guess). The AoC firmware's tolerance for wrong values is unknown (guess). |
+
+---
+
+## 5. After the start (brief)
+
+- **Online detection:**
+  - AoC rings one of the `aoc2ap` channels: mailbox 0x18300000, IRQ SPI 0x4b, 16 channels (dts:3032-3041). Also `aoc_f1_ap` 0x18320000 / SPI 0x4c (dts:7251-7260) and `aoc_p6_ap` 0x18340000 (dts:6616-6621). That is 48 channels in all (`mbox-channels = 0x30`, dts:12941).
+  - The AP reads `aoc_control->magic` at carveout + `image_size` (aoc/aoc.c:201-204, 336-347).
+  - The `AOC_MAGIC` value is in the missing `aoc_ipc`. Earlier notes give 0xA0C00A0C (cda4de77).
+  - The AP then de-asserts `aoc_req` (aoc/aoc.c:1335) and enumerates the services by name (aoc/aoc.c:1333-1394).
+  - Linux treats no answer within 5 s as a failure (aoc/aoc.c:658-661, 1305-1320).
+- **Mailbox registers** (aoc/mailbox-wc.c:23-34, 91-175):
+  - RX: read INTSR1, clear with INTCR1 (bit i = channel i), shared regs at 0x80+.
+  - TX to AoC: INTGR0 bit i.
+  - `aoc_service_write` writes the ring in the carveout, then signals channel i (aoc/aoc_service_core.c:104-203, 560-563).
+- **Playback** (aoc/alsa/aoc_alsa_hw.c):
+  1. `CMD_AUDIO_OUTPUT_SOURCE` (on, source) on service `audio_output_control` (1256-1315).
+  2. `CMD_AUDIO_OUTPUT_BIND2` (bind=1, src endpoint → dst sink) (1322-1340).
+  3. PCM goes into the `audio_playbackN` ring (service names aoc/alsa/aoc_alsa_drv.c:35-71).
+- **Capture:** `CMD_AUDIO_INPUT_AP_INPUT_START` / `MIC_RECORD_AP_START_DATA` on `audio_input_control` (aoc/alsa/aoc_alsa_hw.c:359-446, 1505-1530). Data arrives on `audio_capture0`.
+- The command structs and IDs are in `aoc/aoc-interface-gs201.h`. The ring and service layout needs `aoc_ipc` (**not in the clone, so fetch it before coding**).
+
+---
+
+## 6. CS35L41 amplifiers
+
+- **The AP configures them over SPI.**
+  - `cs35l41` is an AP-side ASoC codec driver with an SPI front end (amplifiers/cs35l41/cs35l41-spi.c:112-123).
+  - Both amps sit on `spi@10960000`, reg 0 (left) and 1 (right, `cirrus,right-channel-amp`) (dts:5954, dts:5964-6032).
+  - AoC only supplies the TDM audio and clocks (from earlier notes; guess for the clock master).
+- We need our own Exynos USI-SPI driver plus the amp init: OTP unpack (cs35l41.c:1856ff), errata patches (cs35l41.c:3643-3735), boost config (cs35l41.c:2917-3050), ASP/TDM setup.
+- **Risky parts:**
+  - **Boost converter.**
+    - The DTS gives inductor 1000 nH (`0x3e8`), cap 30 µF (`0x1e`), peak current 3500 mA (`0xdac`) (dts:5969, 5973, 5982).
+    - These pick the K1/K2/slope tables and `BST_LBST_VAL`; the valid peak range is 1600-4500 mA (cs35l41.c:2917-3005).
+    - A wrong inductor value or peak current can overstress the boost stage or the inductor. Copy the DTS values exactly and never "tune" them.
+  - **Speaker protection.** It is unclear whether excursion and thermal protection runs in AoC or in Cirrus DSP firmware (guess). Without it, keep the volume low and the tests short.
+  - Leave `hibernate-enable` and the noise-gate settings as in the DTS. Reset GPIOs: gpp17-1 (left), gpp25-2 (right), from earlier notes.
+
+---
+
+## 7. Assessment
+
+### Blockers
+1. **Trusty client (hard requirement).** `GSA_AOC_START` exists only on the Trusty port. The mailbox command 91 is defined but the driver never uses it, and its argument format is unknown (soc_gs/.../gsa/gsa_mbox.h:51). Trying it blindly is a guess. It is probably reversible: GSA should reject unknown arguments.
+2. **FF-A or not.** If Trusty insists on API 5, we need FF-A memory sharing straight to EL3, without pKVM. That path is untested and adds about 300 LOC.
+3. **Carveout access hang.** Must be understood before writing the firmware. Plan: Trusty `GET_STATE` first. If the state is LOADED or RUNNING, send SHUTDOWN + UNLOAD (Linux teardown order, aoc/aoc.c:1579-1600). Then map the carveout Normal-NC like Linux does and test one write/read at a high offset away from the firmware, inside the IPC/heap area.
+4. **`aoc_ipc` source missing.** It holds the control block, service table and rings. It is needed for anything after "online".
+5. **Firmware blob.** `aoc.bin` must come from the phone's own vendor partition, read-only. It must never go into git. Use **exactly the installed build**: the auth header carries `rollback_info` (aoc/aoc_firmware.c:31). Loading a newer image might raise an anti-rollback counter and then break the installed Android's AoC (guess, but cheap to avoid).
+6. **Exynos SPI and CS35L41 driver** for the speaker. No AoC IPC replaces this.
+
+### Brick risk
+- **Low.** Everything is runtime: MMIO, the mailbox, SMCs and a DRAM carveout. A reboot reverts it all. No partition writes are involved.
+- Worst realistic cases:
+  - SError or watchdog reset (seen already).
+  - Trusty panic (`SM_ERR_PANIC`), needs a reboot.
+  - GSA refuses the load.
+  - A possible anti-rollback bump if a mismatched `aoc.bin` is used. It is persistent but does not brick (guess).
+- **Never send:** GSA KDN (70-75), SJTAG (100-106), `LOAD_APP_PKG` (180), GSC (60-65) and TPU/DSP commands. Restrict our GSA code to 90, 150 and 151.
+- **Hardware damage risk:** CS35L41 boost misconfiguration and unprotected speaker drive. See section 6.
+
+### Effort (guess, one person, with on-device iteration)
+
+| Piece | LOC | Time |
+|---|---|---|
+| GSA mailbox (polled) | ~80 | 0.5 d |
+| Trusty SMC core plus std-call loop | ~150 | 1-2 d |
+| Memory share, api ≤ 4 path | ~30 | 0.5 d |
+| Memory share, FF-A path (if needed) | ~250 | 2-3 d |
+| Trusty virtio plus vrings | ~350 | 3-5 d |
+| TIPC plus hwmgr client | ~300 | 2 d |
+| AoC loader: parse `aoc.bin`, memcpy, header DMA buffer, parameter block, START, wait for magic | ~250 | 2-3 d |
+| AoC IPC services and rings (after fetching `aoc_ipc`) | 600-1000 | 1-2 wk |
+| Audio playback/capture commands | ~300 | ~1 wk |
+| Exynos USI-SPI plus CS35L41 init | ~800 | 1-2 wk |
+| **Up to "AoC reports online"** | ~1.2-1.5 k | **~2 wk** |
+| **Up to sound from the speaker** | | **~5-8 wk** |
+
+### Suggested first on-device step (read-only towards AoC)
+Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This involves no carveout and no AoC registers. It proves the whole SMC, virtio and TIPC chain and tells us whether something already left AoC loaded.
