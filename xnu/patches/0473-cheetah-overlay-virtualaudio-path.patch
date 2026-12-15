@@ -1,0 +1,26 @@
+cheetah dev overlay: allow /Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/ (write and whiteout)
+
+Bluetooth audio needs Apple's VirtualAudio HAL plug-in (without it there is no virtual audio device and AudioQueueStart fails with
+-66680; docs/research/ios-audio-route-no-codec.md s.4.1 in the super repo, cited by pixelios-userland tools/sweet-root-tweaks.py). The standard root moves it to
+/Library/Audio/Plug-Ins/HAL.disabled (pixelios-userland tools/sweet-root-tweaks.py tweak_audio, opt-in PIXOS_KEEP_VIRTUALAUDIO=1);
+the A2DP runs of 2026-12-03 used root 29, built with it kept, and root 28 is back on the phone since 2026-12-05. To test A2DP on
+root 28 without a userdata flash, the dev overlay (patch 0117) gets exactly that one bundle directory in the write allowlist, and in
+the whiteout allowlist so a run can take it out again. The files are Apple's own, unmodified, taken from the IPSW at build time and
+never committed. Nothing else changes; same checks as every other allowed path.
+
+diff --git a/bsd/dev/sweet_devoverlay.c b/bsd/dev/sweet_devoverlay.c
+--- a/bsd/dev/sweet_devoverlay.c
++++ b/bsd/dev/sweet_devoverlay.c
+@@ -87,10 +87,12 @@
+ 	{ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist", K_EXACT },   /* patch 0317 */
+ 	{ "/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/", K_DIR },   /* patch 0453: the cheetah audio plug-in (pixelios-userland tools/pixosaudio) */
++	{ "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/", K_DIR },   /* patch 0473: Apple's VirtualAudio, moved aside by the standard root */
+ };
+ /* patch 0280: the only paths a whiteout may remove (a subset of sd_allow[]) */
+ static const struct { const char *pfx; int kind; } sd_wh_allow[] = {
+ 	{ "/usr/local/", K_DIR }, { "/private/var/dev/", K_DIR }, { "/usr/lib/libsweetgl.dylib", K_EXACT },
+ 	{ "/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/", K_DIR },   /* patch 0453: a run can take the plug-in out again */
++	{ "/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/", K_DIR },   /* patch 0473 */
+ };
+ 
+ struct sd_ent {

@@ -28,12 +28,14 @@ ALLOW = [('/usr/lib/', 'D'), ('/usr/local/', 'D'), ('/private/var/dev/', 'D'),
          ('/Applications/BTApp.app/BTApp', 'X'),                                              # xnu patch 0280
          ('/private/var/mobile/Library/Preferences/com.apple.MobileBluetooth.debug.plist', 'X'),
          ('/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist', 'X'),   # xnu patch 0317
-         ('/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/', 'D')]   # xnu patch 0453 (cheetah audio plug-in)
+         ('/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/', 'D'),   # xnu patch 0453 (cheetah audio plug-in)
+         ('/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/', 'D')]   # xnu patch 0473 (Apple's VirtualAudio, moved aside by the root)
 # xnu patch 0280: an empty file DIR/<path>.sweetwhiteout packs a WHITEOUT entry (mode 0xFFFF, no data) that removes <path> on the
 # phone; the kernel accepts it only below WH_ALLOW and refuses it (mode above 0777) without 0280
 WHITEOUT_SUFFIX, WHITEOUT_MODE = '.sweetwhiteout', 0xFFFF
 WH_ALLOW = [('/usr/local/', 'D'), ('/private/var/dev/', 'D'), ('/usr/lib/libsweetgl.dylib', 'X'),
-            ('/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/', 'D')]   # xnu patch 0453
+            ('/System/Library/Audio/Plug-Ins/HAL/PixOSAudio.driver/', 'D'),   # xnu patch 0453
+            ('/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin/', 'D')]   # xnu patch 0473
 MOBILE = ('/private/var/mobile/', 501, 501)   # files there belong to mobile (standard root: MobileBluetooth.debug.plist 501:501 0600)
 
 
