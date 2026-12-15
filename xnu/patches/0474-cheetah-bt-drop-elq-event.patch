@@ -1,0 +1,34 @@
+cheetah bt: do not deliver the chip's Enhanced Link Quality vendor event (0x88) to bluetoothd
+
+The first A2DP stream to a real sink (run bt8, 2026-12-15: AVDTP OPEN -> STREAMING, SBC packets on ACL handle 0x0b, completed by
+the chip) ended shortly after when bluetoothd aborted: "AssertFail LEHardwareModel.cpp:3231 : expectedEnhancedLinkQualityInfoSize
+== vseSize && expectedEnhancedLinkQualityInfoSize <= sizeof(EnhancedLinkQualityInfo)" (string at bluetoothd 0x10071b060, iOS 16.7.x
+20H392; the check in the function at 0x100261508, reached from the vendor-event dispatch at 0x1001305fc for sub-event 0x88). The
+expected size is 0xc5 or 0xc7 minus fields that depend on chip features and the first payload byte; the cheetah chip firmware (BCM.hcd, patch 0437) sends
+plen 0xb4 (cycle log 162254Z line 7998: 04 ff b4 88 05 01 0b 00 ...). The event only reports link quality.
+
+The VSC adapter's packet hook (patch 0285, sbu_vsc_pkt) drops exactly that event and logs the first three drops. It changes only
+what reaches bluetoothd; nothing is written to the chip. When the adapter is off the event still passes unchanged.
+
+diff --git a/bsd/dev/sweet_bt_uart.c b/bsd/dev/sweet_bt_uart.c
+--- a/bsd/dev/sweet_bt_uart.c
++++ b/bsd/dev/sweet_bt_uart.c
+@@ -2657,6 +2657,18 @@
+ 	struct sbu_vsc_pend pe;
+ 	uint8_t st, o[7];
+ 
++	/* patch 0474: the chip's Enhanced Link Quality vendor event (04 ff <plen> 88 ...) is not delivered. bluetoothd asserts on its size
++	 * (LEHardwareModel.cpp:3231 "expectedEnhancedLinkQualityInfoSize == vseSize && ...", expected 0xc5/0xc7 minus flag-dependent
++	 * fields; the cheetah chip firmware (BCM.hcd, patch 0437) sends plen 0xb4) and aborts, which ended the first A2DP stream of run bt8 (2026-12-15, cycle log
++	 * 162254Z line 7998) shortly after AVDTP START. The event only reports link quality; nothing in the stream depends on it. */
++	if (n >= 4 && p[0] == 0x04 && p[1] == 0xff && p[3] == 0x88) {
++		static unsigned sbu_elq_drops;
++
++		if (sbu_elq_drops++ < 3) {
++			printf("BT ELQ: vendor event 0x88 (plen %u) not delivered (bluetoothd asserts on its size, patch 0474), drop %u\n", p[2], sbu_elq_drops);
++		}
++		return;
++	}
+ 	if (!cc && !cs) {
+ 		(void)sweet_bt_rx(p, n);
+ 		return;
