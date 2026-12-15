@@ -1,0 +1,100 @@
+skywalk: user-pipe witness for the Bluetooth audio path (boot-arg sweetupw=1, logging only)
+
+The first audible A2DP stream (run bt10, 2026-12-15) is chopped: ~100 ms of the 440 Hz test tone, then ~220 ms of silence.
+mediaserverd logs "Unable to write into skywalk pipe because ring buffer is full" and bluetoothd "AudioSkywalkReadLoop overwait
+84 ms". bluetoothd's read loop (bluetoothd 0x1003f00dc..0x1003f0270, iOS 20H392) registers the channel fd with EVFILT_READ and
+EV_ADD|EV_ENABLE (level-triggered, no EV_CLEAR, 0x1003effdc), blocks in kevent without a timeout and takes ONE slot per wake-up
+(os_channel_get_next_slot / advance_slot / os_channel_sync RX, 0x1003f033c). A wake-up every ~85 ms therefore drains one slot per
+85 ms. The stock user-pipe and channel code (nx_user_pipe.c, channel.c filt_chprocess) looks right, so this patch measures instead
+of guessing: with sweetupw=1 every user-pipe tx sync (slots sent, still pending, error), rx sync (reclaimed, pulled, free) and RX
+kevent evaluation (trigger, ready data, low-watermark) prints one "SK UPW:" row with a millisecond timestamp, at most 1200 rows.
+Without the boot-arg nothing changes; no hardware access.
+Runs bt11/bt12 (cycle-20261215T174707Z.log, also wfi=0): the RX kevent fires at once (trigger 1, data 7), the 85 ms is spent in
+bluetoothd's send callback; the cause is the 115200-baud HCI UART (974-byte ACL = 84.5 ms), fixed by patch 0476.
+
+diff --git a/bsd/skywalk/channel/channel.c b/bsd/skywalk/channel/channel.c
+--- a/bsd/skywalk/channel/channel.c
++++ b/bsd/skywalk/channel/channel.c
+@@ -665,6 +665,8 @@
+  * Called from kevent.  We call ch_event(POLL[IN|OUT]) and
+  * return 0/1 accordingly.
+  */
++void sk_upw(const char *what, const char *ring, struct proc *p, int a, int b, int c);       /* patch 0475, nx_user_pipe.c */
++
+ static int
+ filt_chprocess(struct knote *kn, struct kevent_qos_s *kev, int events)
+ {
+@@ -726,6 +728,10 @@
+ 		}
+ 	}
+ 
++	if (events == POLLIN && ch->ch_na != NULL && ch->ch_na->na_type == NA_USER_PIPE) {
++		/* patch 0475: RX kevent evaluation of a user-pipe channel: trigger, ready data, low-watermark */
++		sk_upw("kev", ch->ch_na->na_name, knote_get_kq(kn)->kq_p, trigger_event, (int)data, (int)lowat);
++	}
+ 	if (trigger_event) {
+ 		knote_fill_kevent(kn, kev, data);
+ 	}
+diff --git a/bsd/skywalk/nexus/upipe/nx_user_pipe.c b/bsd/skywalk/nexus/upipe/nx_user_pipe.c
+--- a/bsd/skywalk/nexus/upipe/nx_user_pipe.c
++++ b/bsd/skywalk/nexus/upipe/nx_user_pipe.c
+@@ -53,6 +53,36 @@
+ 
+ #include <skywalk/os_skywalk_private.h>
+ #include <skywalk/nexus/upipe/nx_user_pipe.h>
++#include <pexpert/pexpert.h>        /* patch 0475: PE_parse_boot_argn */
++
++/*
++ * patch 0475 (boot-arg sweetupw=1): user-pipe witness for the Bluetooth audio path. mediaserverd writes encoded A2DP packets into
++ * a user pipe that bluetoothd reads one slot per kevent wake-up (AudioSkywalkReadLoop, bluetoothd 0x1003f01fc); on cheetah the
++ * reader wakes only every ~85 ms and the writer's ring fills (runs bt9/bt10, 2026-12-15). One row per tx/rx sync and per RX
++ * kevent evaluation, at most SK_UPW_ROWS rows, then silent. Logging only: no behaviour change.
++ */
++#define SK_UPW_ROWS 1200u
++static int sk_upw_on = -1;
++static uint32_t sk_upw_rows;
++void sk_upw(const char *what, const char *ring, struct proc *p, int a, int b, int c);
++void
++sk_upw(const char *what, const char *ring, struct proc *p, int a, int b, int c)
++{
++	uint64_t ns;
++
++	if (sk_upw_on < 0) {
++		int v = 0;
++
++		(void) PE_parse_boot_argn("sweetupw", &v, sizeof(v));
++		sk_upw_on = v != 0;
++	}
++	if (sk_upw_on == 0 || __atomic_fetch_add(&sk_upw_rows, 1, __ATOMIC_RELAXED) >= SK_UPW_ROWS) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	printf("SK UPW: %llu.%03llu %s %s(%d) %s %d %d %d\n", ns / 1000000ULL, (ns / 1000ULL) % 1000ULL, what,
++	    sk_proc_name_address(p), sk_proc_pid(p), ring, a, b, c);
++}
+ 
+ #define NX_UPIPE_RINGSIZE       128 /* default ring size */
+ #define NX_UPIPE_MAXRINGS       NX_MAX_NUM_RING_PAIR
+@@ -834,6 +864,14 @@
+ 		sent = nx_upipe_na_txsync_locked(txkring, p, flags,
+ 		    &ret, FALSE);
+ 	}
++	{
++		int pend = txkring->ckr_rhead - txkring->ckr_khead;     /* patch 0475: tx sync, sent, still pending, error */
++
++		if (pend < 0) {
++			pend += txkring->ckr_num_slots;
++		}
++		sk_upw("tx", txkring->ckr_name, p, sent, pend, ret);
++	}
+ 
+ 	if (sent != 0) {
+ 		(void) rxkring->ckr_na_notify(rxkring, p, 0);
+@@ -1067,6 +1105,7 @@
+ 	} else {
+ 		n = 0;
+ 	}
++	sk_upw("rx", rxkring->ckr_name, p, (int)r, n, m);     /* patch 0475: rx sync, reclaimed, pulled, free before */
+ 
+ 	/*
+ 	 * If we have reclaimed some slots or transferred new slots

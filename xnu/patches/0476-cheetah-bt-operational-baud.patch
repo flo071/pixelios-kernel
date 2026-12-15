@@ -1,0 +1,71 @@
+Cheetah Bluetooth: boot-arg sweetbtopbaud=N switches the running controller (0xfc18) and the host UART from 115200 to N baud after the patchram
+bring-up, before bluetoothd connects; absent / 0 = unchanged. Run bt12 (cycle-20261215T174707Z.log, patch 0475 witness): one 974-byte A2DP ACL
+packet (8 SBC frames = 23 ms of audio) needs 84.5 ms at 115200, so bluetoothd sends one packet per ~85 ms and the A2DP tone is chopped. The switch
+is checked with Read Local Version at the new baud; a failure is a BT GAP and ends the bring-up without a backend (reboot without the boot-arg
+restores 115200). Run bt13 (cycle-20261215T180559Z.log, sweetbtopbaud=921600): 0xfc18 status 0, host UBRDIV 12 UFRACVAL 6 (actual
+920560), Read Local Version answered, A2DP streamed with no "overwait" row (bt12: 461 x 84 ms) and bluetoothd drained each 23 ms packet within
+0.1 ms of mediaserverd's write. Writes the BT controller (volatile, a power cycle resets it) and UBRDIV/UFRACVAL of UART18; not independently reviewed (local wip).
+
+--- a/bsd/dev/sweet_bt_uart.c
++++ b/bsd/dev/sweet_bt_uart.c
+@@ -3943,6 +3943,51 @@
+ 	return 0;
+ }
+ 
++/*
++ * patch 0476: boot-arg sweetbtopbaud=N moves the running controller and the host UART from 115200 to N baud once the patchram bring-up is done, before
++ * bluetoothd can connect. Run bt12 (cycle-20261215T174707Z.log): at 115200 one 974-byte A2DP ACL packet (8 SBC frames, 23 ms of audio) takes
++ * 974 x 10 / 115200 = 84.5 ms on the wire, so bluetoothd's AudioSkywalkReadLoop sends one packet per ~85 ms ("overwait 84 ms") and the stream
++ * is chopped. Absent or 0: unchanged (115200). Command: 0xfc18 with 2 zero bytes and the baud as LE32, the layout patch 0228 sends at 4 000 000
++ * (golden vnd rec 4); the controller answers at the old baud, then the host follows. Above 3 000 000 Linux hci_bcm also sends a UART clock setting
++ * first [not verified here], so that range is refused. The switch is proven by HCI Read Local Version (0x1001) at the new baud; a failure there is a
++ * BT GAP and the bring-up ends without a backend (no fallback guess; a reboot without the boot-arg restores 115200).
++ */
++static int
++sbu_opbaud(void)
++{
++	uint32_t baud = 0;
++	uint8_t par[6], rp[SBU_PM_SUPP];
++	size_t rpn;
++	int e;
++
++	if (!PE_parse_boot_argn("sweetbtopbaud", &baud, sizeof(baud)) || baud == 0 || baud == sbu.baud) {
++		return 0;
++	}
++	if (baud < 115200 || baud > 3000000) {
++		SBU_GAP(SG_OTHER, "sweetbtopbaud=%u refused: only 115200..3000000 is implemented; the controller stays at %u baud", baud, sbu.baud);
++		return 0;
++	}
++	par[0] = par[1] = 0;
++	par[2] = (uint8_t)baud;
++	par[3] = (uint8_t)(baud >> 8);
++	par[4] = (uint8_t)(baud >> 16);
++	par[5] = (uint8_t)(baud >> 24);
++	if (sbu_pr_cmd("op-baud", 0xfc18, par, sizeof(par), rp, sizeof(rp), &rpn) != 0) {
++		printf("BT GAP: sweetbtopbaud=%u: the controller did not accept 0xfc18; both sides stay at %u baud\n", baud, sbu.baud);
++		return 0;
++	}
++	if ((e = sbu_set_baud(baud)) != 0) {
++		printf("BT GAP: sweetbtopbaud=%u: the controller switched but the host UART refused (error %d); no backend\n", baud, e);
++		return e;
++	}
++	if ((e = sbu_pr_cmd("op-baud-check", 0x1001, NULL, 0, rp, sizeof(rp), &rpn)) != 0) {
++		printf("BT GAP: sweetbtopbaud=%u: no answer to Read Local Version at the new baud (error %d); no backend\n", baud, e);
++		return e;
++	}
++	printf("BT UART: operational baud %u (sweetbtopbaud, patch 0476): controller and host switched, Read Local Version answered\n", baud);
++	return 0;
++}
++
+ /* runs the bring-up sequence; true = the backend is up and the caller must run the rx loop (inline_rx) or the rx thread already runs */
+ static bool
+ sbu_bringup_run(bool inline_rx)
+@@ -3955,7 +4000,7 @@
+ 		sbu_rfwit_unused("the backend did not start after the patchram step");
+ 	} else {
+ 		sbu_rfwit_knob();
+-		ok = sbu_attach_finish(true, inline_rx) == 0;
++		ok = sbu_opbaud() == 0 && sbu_attach_finish(true, inline_rx) == 0;
+ 	}
+ 	sbu_txsleep_ok = false;
+ 	dt = sbu_now_ms() - t0;
