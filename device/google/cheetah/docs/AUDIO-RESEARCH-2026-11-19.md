@@ -49,3 +49,15 @@ Read from the binaries of IPSW 20H392; no kernelcache was examined.
 2. Only if 1 is safe: read the IPC magic in the carveout.
 
 Risk: S2MPU / SSMT may fault AP reads of AoC space (SError or reset; a reset is recoverable).
+
+## Read-only probes on the device, 2026-12-15
+Both probes were removed afterwards (draft patch 0483, never committed). They ran with boot-arg sweetaocprobe=1, read only and wrote nothing.
+- **Run aoc1** (cycle-20261215T215345Z) read the pd-aoc registers at `0x18061880`.
+  - The first read raised an SError: kernel panic "Unhandled implementation specific error", before any line was printed.
+  - The DTS node carries `need_smc`, so these power-domain registers are secure-only (read from DTS + observed).
+- **Run aoc2** (cycle-20261215T220507Z) read only the AoC DRAM carveout at `0x94000000`.
+  - The boot never reached the USB log, and the phone came back through the watchdog.
+  - Likely an AP read of the carveout stalls (firewalled), but this is a guess: the USB log never started, so nothing confirms
+    the cause.
+- **Consequence:** do not read these regions again. The AoC state can be learned only through the secure world, by running the
+  GSA/Trusty AoC load and start sequence. Its result is visible through the AoC mailboxes, which are untested.
