@@ -1,0 +1,655 @@
+Cheetah audio, AoC start: minimal Trusty client (boot-arg sweettrusty=1..3), from a kernel thread 20 s after CPU bring-up.
+T1 fast calls (version string, API version: Trusty "cloudripper 16121595" selects 5); T2 FF-A 1.0 (VERSION, FEATURES, ID_GET,
+RXTX_MAP, MEM_SHARE of single ranges) + VIRTIO_GET_DESCR; T3 trusty-ipc vdev (2 legacy vrings of 32, FF-A handles as descriptor
+addresses, status exactly ACK|DRIVER|DRIVER_OK), VIRTIO_START, NOP-carried kicks, polling with SMC_SC_NOP, CONN_REQ to
+com.android.trusty.gsa.hwmgr.aoc and one {HWMGR_CMD_STATE_CMD, GSA_AOC_GET_STATE}. Run tr6 (cycle-20261215T234242Z): GO_ONLINE,
+CONN_RSP remote 1000, reply err 0 state 0 (AoC inactive). Sources: kernel/google-modules/trusty a246a43, trusty/lk/trusty a1bb76c,
+soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -131,6 +131,7 @@
+ bsd/dev/sweet_el2.c			standard
+ bsd/dev/sweet_exitlog.c		standard
+ bsd/dev/sweet_probe.c		standard
++bsd/dev/sweet_trusty.c		standard
+ bsd/dev/sweet_wlan_en0.c			standard
+ bsd/dev/sweet_wlan_a80211.c			standard
+ bsd/dev/sweet_spmi.c			standard
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -0,0 +1,616 @@
++/*
++ * patch 0483 (cheetah audio, AoC start, stage T1): a minimal Trusty client, fast calls only.
++ *
++ * The AoC (audio DSP) is started by Linux through the Trusty app com.android.trusty.gsa.hwmgr.aoc (GSA_AOC_START), see
++ * device/google/cheetah/docs/AOC-START-REPORT-2026-12-15.md. Stage T1 only learns whether the secure OS answers our kernel:
++ *   - SMC_FC_GET_VERSION_STR (fast call 0xBC00000A): length with arg -1, then one character per index
++ *   - SMC_FC_API_VERSION (fast call 0xBC00000B) with 4 = TRUSTY_API_VERSION_PHYS_MEM_OBJ: the version Trusty selects (<= 4).
++ *     Version 4 shares memory by physical address (no FF-A); one call only, the selected version is printed.
++ * Source (kernel/google-modules/trusty a246a43, android-gs-pantah-6.1-android16): include/linux/trusty/smcall.h:15-142 (SMC_NR layout,
++ * SMC_ENTITY_SECURE_MONITOR 60, fn 10 / 11, API versions), drivers/trusty/trusty.c:725-793 (version string loop, API version call),
++ * include/linux/trusty/sm_err.h (SM_ERR_UNDEFINED_SMC 0xFFFFFFFF). The cheetah DTS has /trusty compatible "android,trusty-smc-v1".
++ * Fast calls do not enter Trusty's scheduler and share no memory. Boot-arg sweettrusty=1 (absent / 0 = nothing at all); runs once,
++ * 20 s after the CPU bring-up, in its own kernel thread. Not independently reviewed: local wip only.
++ *
++ * Stage T2 (sweettrusty>=2; run tr1 showed Trusty "cloudripper 16121595" selects API version 5 even when 4 is asked, so memory is
++ * shared through FF-A): FFA_VERSION, FFA_FEATURES(MEM_SHARE), FFA_ID_GET, FFA_RXTX_MAP (trusty.c:605-700), then one page shared with
++ * FFA_MEM_SHARE (trusty.c:313-470: one mtd + one emad for endpoint 0x8000 + one composite/constituent range, normal WB inner
++ * shareable, RW) and SMC_SC_VIRTIO_GET_DESCR into it (trusty-virtio.c:160-175, 600-650); the resource table is printed.
++ * Stage T3 (sweettrusty>=3): the trusty-ipc vdev (virtio id 13, trusty-ipc.c:2243) gets its two legacy split vrings (rx = vring 0,
++ * tx = vring 1, trusty-ipc.c:2176) whose descriptors carry FF-A handles as addresses (trusty-virtio.c:707-715, 340-372), status
++ * ACK|DRIVER|DRIVER_OK, features 0 (trusty-ipc.c:2249); SMC_SC_VIRTIO_START; the AP polls (SMC_SC_NOP pumping, no
++ * interrupt) for GO_ONLINE, sends CONN_REQ for com.android.trusty.gsa.hwmgr.aoc to the control address 53 (trusty-ipc.c:44-110,
++ * 820-850, 1950-1975), and on CONN_RSP sends ONE hwmgr request {HWMGR_CMD_STATE_CMD, GSA_AOC_GET_STATE} (gsa_core.c:97-131,
++ * hwmgr-ipc.h, include/linux/gsa/gsa_aoc.h:60-85; get-state only, it changes nothing) and prints the AoC state
++ * (0 inactive, 1 loaded, 2 running). Then DISC_REQ. Memory shared with Trusty is never reclaimed (one-shot, KMA_PERMANENT).
++ */
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++#include <kern/thread.h>
++#include <IOKit/IOLib.h>
++#include <vm/vm_kern.h>
++#include <mach/vm_param.h>
++#include <string.h>
++
++#define SMC_FASTCALL_NR(entity, fn)     ((1u << 31) | (((entity) & 0x3Fu) << 24) | ((fn) & 0xFFFFu))
++#define SMC_ENTITY_SECURE_MONITOR       60u
++#define SMC_FC_GET_VERSION_STR          SMC_FASTCALL_NR(SMC_ENTITY_SECURE_MONITOR, 10)
++#define SMC_FC_API_VERSION              SMC_FASTCALL_NR(SMC_ENTITY_SECURE_MONITOR, 11)
++#define TRUSTY_API_VERSION_PHYS_MEM_OBJ 4u
++#define SM_ERR_UNDEFINED_SMC            0xFFFFFFFFu
++
++#define SMC_STDCALL_NR(entity, fn)      ((((entity) & 0x3Fu) << 24) | ((fn) & 0xFFFFu))
++#define SMC_ENTITY_TRUSTED_OS           50u
++#define SMC_SC_RESTART_LAST             SMC_STDCALL_NR(SMC_ENTITY_SECURE_MONITOR, 0)
++#define SMC_SC_RESTART_FIQ              SMC_STDCALL_NR(SMC_ENTITY_SECURE_MONITOR, 2)
++#define SMC_SC_NOP                      SMC_STDCALL_NR(SMC_ENTITY_SECURE_MONITOR, 3)
++#define SMC_SC_VIRTIO_GET_DESCR         SMC_STDCALL_NR(SMC_ENTITY_TRUSTED_OS, 20)
++#define SMC_SC_VIRTIO_START             SMC_STDCALL_NR(SMC_ENTITY_TRUSTED_OS, 21)
++#define SMC_SC_VDEV_KICK_VQ             SMC_STDCALL_NR(SMC_ENTITY_TRUSTED_OS, 24)
++#define SMC_NC_VDEV_KICK_VQ             SMC_STDCALL_NR(SMC_ENTITY_TRUSTED_OS, 25)
++#define SM_ERR_INTERRUPTED              (-3)
++#define SM_ERR_BUSY                     (-5)
++#define SM_ERR_PANIC                    (-11)
++#define SM_ERR_FIQ_INTERRUPTED          (-12)
++#define SM_ERR_CPU_IDLE                 (-13)
++#define SM_ERR_NOP_INTERRUPTED          (-14)
++#define SM_ERR_NOP_DONE                 (-15)
++/* include/linux/trusty/arm_ffa.h (entity 4, fast) */
++#define FFA_ERROR                       0x84000060u
++#define FFA_SUCCESS                     0x84000061u
++#define FFA_VERSION_FN                  0x84000063u
++#define FFA_FEATURES                    0x84000064u
++#define FFA_RXTX_MAP64                  0xC4000066u
++#define FFA_ID_GET                      0x84000069u
++#define FFA_MEM_SHARE                   0x84000073u
++#define FFA_MEM_FRAG_RX                 0x8400007Au
++#define FFA_MEM_ATTR_WB_ISH             (((2u << 4) | (3u << 2)) | 3u)
++#define FFA_MEM_PERM_RW                 (1u << 1)
++#define FFA_REMOTE_ID                   0x8000u
++#define RSC_VDEV                        3u
++#define VIRTIO_ID_TRUSTY_IPC            13u
++#define TIPC_CTRL_ADDR                  53u
++#define TIPC_LOCAL_ADDR                 1024u
++#define TIPC_GO_ONLINE                  1u
++#define TIPC_CONN_REQ                   3u
++#define TIPC_CONN_RSP                   4u
++#define TIPC_DISC_REQ                   5u
++#define ST_PG                           4096u	/* FF-A page; every shared object here is exactly one 4 KiB page */
++#define ST_RXBUFS                       4u
++
++void sweet_trusty_start(void);
++extern void IOSleep(unsigned int milliseconds);
++extern vm_offset_t kvtophys(vm_offset_t);
++extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
++
++struct st_ret { uint64_t r[4]; };
++
++/* run tr2 (cycle-20261215T225315Z): the USB log dropped about half of a burst of lines; space them, and let a watcher thread
++ * report the step and the last std call so that a hang inside an SMC is visible. */
++#define STP(...) do { printf(__VA_ARGS__); IOSleep(150); } while (0)
++static volatile uint32_t st_step, st_last_nr, st_done;
++static volatile int32_t st_last_ret;
++
++static uint64_t
++st_smc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	register uint64_t x0 __asm__("x0") = a0;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return x0;
++}
++
++static struct st_ret
++st_smc4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
++{
++	register uint64_t x0 __asm__("x0") = a0;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++	register uint64_t x4 __asm__("x4") = a4;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4) : :
++	    "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	struct st_ret r = { { x0, x1, x2, x3 } };
++	return r;
++}
++
++/* trusty.c:115-290 without the scheduler hooks: interrupts masked across one SMC (+ its FIQ restarts, same CPU), restart-last
++ * after an interrupt, bounded retries on busy. */
++static int32_t
++st_std(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2)
++{
++	int32_t r;
++	int busy = 0, loops = 0;
++
++	st_last_nr = nr;
++	for (;;) {
++		boolean_t ie = ml_set_interrupts_enabled(FALSE);
++		r = (int32_t)st_smc(nr, a0, a1, a2);
++		while (r == SM_ERR_FIQ_INTERRUPTED) {
++			r = (int32_t)st_smc(SMC_SC_RESTART_FIQ, 0, 0, 0);
++		}
++		ml_set_interrupts_enabled(ie);
++		if (r == SM_ERR_BUSY && busy++ < 20) {
++			IOSleep(5);
++			continue;
++		}
++		if ((r == SM_ERR_INTERRUPTED || r == SM_ERR_CPU_IDLE) && loops++ < 100000) {
++			if (r == SM_ERR_CPU_IDLE) {
++				IOSleep(1);
++			}
++			nr = SMC_SC_RESTART_LAST; a0 = a1 = a2 = 0;
++			continue;
++		}
++		st_last_ret = r;
++		return r;
++	}
++}
++
++/* give Trusty CPU time (nop_work_func, trusty.c:903-950): SMC_SC_NOP until it reports idle */
++static void
++st_pump(void)
++{
++	for (int i = 0; i < 64; i++) {
++		int32_t r = st_std(SMC_SC_NOP, 0, 0, 0);
++		if (r == SM_ERR_NOP_DONE) {
++			return;
++		}
++		if (r != SM_ERR_NOP_INTERRUPTED && r != 0) {
++			STP("SWEET TRUSTY: NOP returned %d\n", r);
++			return;
++		}
++	}
++}
++
++/* run tr4: SMC_SC_VDEV_KICK_VQ returns -7 at API version 5; Linux kicks with a NOP carrying SMC_NC_VDEV_KICK_VQ
++ * (trusty-virtio.c:144-156, kick_nop set up at :490) */
++static int32_t
++st_kick(uint32_t vdev, uint32_t vring, uint32_t unused)
++{
++	(void)unused;
++	int32_t r = st_std(SMC_SC_NOP, SMC_NC_VDEV_KICK_VQ, vdev, vring);
++	if (r == SM_ERR_NOP_INTERRUPTED) {
++		st_pump();
++	}
++	return r == SM_ERR_NOP_DONE || r == SM_ERR_NOP_INTERRUPTED ? 0 : r;
++}
++
++static uint8_t *st_tx, *st_rx;	/* FF-A mailboxes */
++static uint16_t st_local_id;
++
++static void *
++st_page(void)
++{
++	vm_offset_t va = 0;
++
++	if (kmem_alloc_contig(kernel_map, &va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return NULL;
++	}
++	return (void *)va;
++}
++
++static int
++st_ffa_init(void)
++{
++	struct st_ret r = st_smc4(FFA_VERSION_FN, 0x10000u, 0, 0, 0);
++	STP("SWEET TRUSTY: FFA_VERSION(1.0) -> %#llx\n", r.r[0]);
++	if ((r.r[0] >> 16) != 1 || (int32_t)r.r[0] < 0) {
++		return -1;
++	}
++	r = st_smc4(FFA_FEATURES, FFA_MEM_SHARE, 0, 0, 0);
++	STP("SWEET TRUSTY: FFA_FEATURES(MEM_SHARE) -> %#llx %#llx %#llx\n", r.r[0], r.r[1], r.r[2]);
++	if ((uint32_t)r.r[0] != FFA_SUCCESS) {
++		return -1;
++	}
++	r = st_smc4(FFA_ID_GET, 0, 0, 0, 0);
++	STP("SWEET TRUSTY: FFA_ID_GET -> %#llx id %#llx\n", r.r[0], r.r[2]);
++	if ((uint32_t)r.r[0] != FFA_SUCCESS) {
++		return -1;
++	}
++	st_local_id = (uint16_t)r.r[2];
++	st_tx = st_page();
++	st_rx = st_page();
++	if (st_tx == NULL || st_rx == NULL) {
++		STP("SWEET TRUSTY: GAP no page for the FF-A mailboxes\n");
++		return -1;
++	}
++	r = st_smc4(FFA_RXTX_MAP64, kvtophys((vm_offset_t)st_tx), kvtophys((vm_offset_t)st_rx), 1, 0);
++	STP("SWEET TRUSTY: FFA_RXTX_MAP tx %#lx rx %#lx -> %#llx %#llx %#llx\n", (unsigned long)kvtophys((vm_offset_t)st_tx),
++	    (unsigned long)kvtophys((vm_offset_t)st_rx), r.r[0], r.r[1], r.r[2]);
++	return (uint32_t)r.r[0] == FFA_SUCCESS ? 0 : -1;
++}
++
++/* share npg contiguous 4 KiB pages (within one XNU page, PAGE_SIZE 16 KiB) RW with Trusty (endpoint 0x8000); FF-A handle or 0 */
++static uint64_t
++st_share_n(void *va, uint32_t npg)
++{
++	uint8_t *t = st_tx;
++	uint64_t pa = kvtophys((vm_offset_t)va);
++
++	memset(t, 0, 80);
++	*(uint16_t *)(t + 0) = st_local_id;		/* mtd.sender_id */
++	t[2] = FFA_MEM_ATTR_WB_ISH;			/* mtd.memory_region_attributes */
++	*(uint32_t *)(t + 28) = 1;			/* mtd.emad_count */
++	*(uint16_t *)(t + 32) = FFA_REMOTE_ID;		/* emad[0].mapd.endpoint_id */
++	t[34] = FFA_MEM_PERM_RW;			/* emad[0].mapd.memory_access_permissions */
++	*(uint32_t *)(t + 36) = 48;			/* emad[0].comp_mrd_offset */
++	*(uint32_t *)(t + 48) = npg;			/* comp_mrd.total_page_count */
++	*(uint32_t *)(t + 52) = 1;			/* comp_mrd.address_range_count */
++	*(uint64_t *)(t + 64) = pa;			/* cons_mrd[0].address */
++	*(uint32_t *)(t + 72) = npg;			/* cons_mrd[0].page_count */
++	__asm__ volatile("dsb sy" ::: "memory");
++	struct st_ret r = st_smc4(FFA_MEM_SHARE, 80, 80, 0, 0);
++	if ((uint32_t)r.r[0] != FFA_SUCCESS) {
++		STP("SWEET TRUSTY: FFA_MEM_SHARE pa %#llx -> %#llx %#llx %#llx\n", pa, r.r[0], r.r[1], r.r[2]);
++		return 0;
++	}
++	return (uint32_t)r.r[2] | ((uint64_t)(uint32_t)r.r[3] << 32);
++}
++
++static uint64_t
++st_share(void *va)
++{
++	return st_share_n(va, 1);
++}
++
++/* legacy split vring (virtio 0.9.5 layout, no event index: features 0) */
++struct st_vring {
++	uint8_t *base;
++	uint32_t num, align, notifyid;
++	uint8_t *avail, *used;
++	uint16_t avail_idx, last_used, next_desc;
++};
++
++static void
++st_vring_setup(struct st_vring *v)
++{
++	v->avail = v->base + 16 * v->num;
++	uintptr_t u = (uintptr_t)(v->avail + 4 + 2 * v->num + 2);
++	u = (u + v->align - 1) & ~((uintptr_t)v->align - 1);
++	v->used = (uint8_t *)u;
++}
++
++static void
++st_vring_add(struct st_vring *v, uint64_t handle, uint32_t len, int writable)
++{
++	uint16_t d = v->next_desc++ % v->num;
++	uint8_t *e = v->base + 16 * d;
++
++	*(uint64_t *)(e + 0) = handle;
++	*(uint32_t *)(e + 8) = len;
++	*(uint16_t *)(e + 12) = writable ? 2 : 0;	/* VRING_DESC_F_WRITE */
++	*(uint16_t *)(e + 14) = 0;
++	*(uint16_t *)(v->avail + 4 + 2 * (v->avail_idx % v->num)) = d;
++	__asm__ volatile("dmb ish" ::: "memory");
++	v->avail_idx++;
++	*(volatile uint16_t *)(v->avail + 2) = v->avail_idx;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* one used element if any: returns its descriptor id, length in *len; -1 if none */
++static int
++st_vring_used(struct st_vring *v, uint32_t *len)
++{
++	uint16_t idx = *(volatile uint16_t *)(v->used + 2);
++
++	if (idx == v->last_used) {
++		return -1;
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++	uint8_t *e = v->used + 4 + 8 * (v->last_used % v->num);
++	v->last_used++;
++	*len = *(uint32_t *)(e + 4);
++	return (int)*(uint32_t *)(e + 0);
++}
++
++static struct st_vring st_rxv, st_txv;
++static uint32_t st_vdev_notifyid;
++static uint8_t *st_rxbuf[ST_RXBUFS];
++static uint64_t st_rxh[ST_RXBUFS];
++static uint8_t *st_txbuf;
++static uint64_t st_txh;
++
++/* wait up to ms for one inbound message; copies it to out (max outsz), returns its length or -1 */
++static int
++st_recv(uint8_t *out, uint32_t outsz, uint32_t ms)
++{
++	for (uint32_t t = 0; t <= ms; t += 10) {
++		uint32_t len = 0;
++		int d = st_vring_used(&st_rxv, &len);
++		if (d >= 0) {
++			int slot = -1;
++			uint64_t h = *(uint64_t *)(st_rxv.base + 16 * (d % st_rxv.num));
++			for (int i = 0; i < (int)ST_RXBUFS; i++) {
++				if (st_rxh[i] == h) {
++					slot = i;
++				}
++			}
++			if (slot < 0) {
++				STP("SWEET TRUSTY: GAP rx used desc %d handle %#llx unknown\n", d, h);
++				return -1;
++			}
++			uint32_t n = len < outsz ? len : outsz;
++			memcpy(out, st_rxbuf[slot], n);
++			st_vring_add(&st_rxv, st_rxh[slot], ST_PG, 1);	/* give the buffer back */
++			(void)st_kick(st_vdev_notifyid, st_rxv.notifyid, 0);
++			return (int)len;
++		}
++		st_pump();
++		IOSleep(10);
++	}
++	return -1;
++}
++
++static int
++st_send(uint32_t dst, const void *data, uint16_t len)
++{
++	uint32_t ulen = 0;
++
++	while (st_vring_used(&st_txv, &ulen) >= 0) {
++		/* reclaim earlier sends */
++	}
++	memset(st_txbuf, 0, 16);
++	*(uint32_t *)(st_txbuf + 0) = TIPC_LOCAL_ADDR;	/* tipc_msg_hdr.src */
++	*(uint32_t *)(st_txbuf + 4) = dst;
++	*(uint16_t *)(st_txbuf + 12) = len;
++	memcpy(st_txbuf + 16, data, len);
++	st_vring_add(&st_txv, st_txh, 16u + len, 0);
++	int32_t r = st_kick(st_vdev_notifyid, st_txv.notifyid, 0);
++	if (r != 0) {
++		STP("SWEET TRUSTY: tx kick -> %d\n", r);
++	}
++	return r;
++}
++
++static void
++st_t23(uint32_t stage)
++{
++	st_step = 10;
++	if (st_ffa_init() != 0) {
++		STP("SWEET TRUSTY: T2 stop: FF-A init failed\n");
++		return;
++	}
++	uint8_t *dp = st_page();
++	uint64_t dh = dp ? st_share(dp) : 0;
++	if (dh == 0) {
++		STP("SWEET TRUSTY: T2 stop: descriptor page not shared\n");
++		return;
++	}
++	st_step = 20;
++	int32_t dsz = st_std(SMC_SC_VIRTIO_GET_DESCR, (uint32_t)dh, (uint32_t)(dh >> 32), ST_PG);
++	STP("SWEET TRUSTY: shared descr page handle %#llx; VIRTIO_GET_DESCR -> %d\n", dh, dsz);
++	if (dsz <= 0 || dsz > (int32_t)ST_PG) {
++		return;
++	}
++	uint32_t ver = *(uint32_t *)dp, num = *(uint32_t *)(dp + 4);
++	STP("SWEET TRUSTY: resource table ver %u, %u entries\n", ver, num);
++	uint8_t *ipc = NULL;
++	for (uint32_t i = 0; i < num && i < 16; i++) {
++		uint32_t off = *(uint32_t *)(dp + 16 + 4 * i);
++		if (off + 24 > (uint32_t)dsz) {
++			break;
++		}
++		uint8_t *h = dp + off;
++		uint32_t type = *(uint32_t *)h;
++		if (type != RSC_VDEV) {
++			STP("SWEET TRUSTY:  entry %u type %u\n", i, type);
++			continue;
++		}
++		uint8_t *vd = h + 4;
++		uint32_t nv = vd[21];
++		STP("SWEET TRUSTY:  entry %u vdev id %u notifyid %u dfeatures %#x config_len %u status %#x vrings %u\n", i,
++		    *(uint32_t *)vd, *(uint32_t *)(vd + 4), *(uint32_t *)(vd + 8), *(uint32_t *)(vd + 16), vd[20], nv);
++		for (uint32_t k = 0; k < nv && k < 4; k++) {
++			uint32_t *vr = (uint32_t *)(vd + 24 + 20 * k);
++			STP("SWEET TRUSTY:   vring %u da %#x align %u num %u notifyid %u\n", k, vr[0], vr[1], vr[2], vr[3]);
++		}
++		if (*(uint32_t *)vd == VIRTIO_ID_TRUSTY_IPC && nv == 2 && ipc == NULL) {
++			ipc = vd;
++			char name[33];
++			memcpy(name, vd + 24 + 40 + 8, 32);
++			name[32] = 0;
++			STP("SWEET TRUSTY:   tipc config msg_buf_max_size %u align %u dev_name %s\n", *(uint32_t *)(vd + 64),
++			    *(uint32_t *)(vd + 68), name);
++		}
++	}
++	if (stage < 3) {
++		return;
++	}
++	if (ipc == NULL) {
++		STP("SWEET TRUSTY: T3 stop: no trusty-ipc vdev\n");
++		return;
++	}
++	uint32_t *vr0 = (uint32_t *)(ipc + 24), *vr1 = (uint32_t *)(ipc + 44);
++	if (*(uint32_t *)(ipc + 64) > ST_PG) {
++		STP("SWEET TRUSTY: T3 stop: msg_buf_max_size %u > 4096\n", *(uint32_t *)(ipc + 64));
++		return;
++	}
++	st_step = 30;
++	st_vdev_notifyid = *(uint32_t *)(ipc + 4);
++	struct st_vring *vs[2] = { &st_rxv, &st_txv };
++	uint32_t *vds[2] = { vr0, vr1 };
++	for (int k = 0; k < 2; k++) {
++		struct st_vring *v = vs[k];
++		v->num = vds[k][2];
++		v->align = vds[k][1];
++		v->notifyid = vds[k][3];
++		uint32_t need = 16 * v->num + 6 + 2 * v->num;
++		need = (need + v->align - 1) & ~(v->align - 1);
++		need += 6 + 8 * v->num;
++		if (v->num == 0 || v->num > 256 || v->align == 0 || (v->align & (v->align - 1)) || need > PAGE_SIZE) {
++			STP("SWEET TRUSTY: T3 stop: vring %d num %u align %u needs %u bytes (> one XNU page)\n", k, v->num, v->align, need);
++			return;
++		}
++		v->base = st_page();
++		uint64_t h = v->base ? st_share_n(v->base, (need + ST_PG - 1) / ST_PG) : 0;
++		STP("SWEET TRUSTY: vring %d: %u bytes, %u FF-A pages, handle %#llx\n", k, need, (need + ST_PG - 1) / ST_PG, h);
++		if (h == 0) {
++			STP("SWEET TRUSTY: T3 stop: vring %d not shared\n", k);
++			return;
++		}
++		st_vring_setup(v);
++		vds[k][0] = (uint32_t)h;		/* da: low 32 bits of the handle */
++		vds[k][4] = (uint32_t)(h >> 32);	/* pa: high 32 bits (trusty-virtio.c:366-372) */
++	}
++	for (int i = 0; i < (int)ST_RXBUFS; i++) {
++		st_rxbuf[i] = st_page();
++		st_rxh[i] = st_rxbuf[i] ? st_share(st_rxbuf[i]) : 0;
++		if (st_rxh[i] == 0) {
++			STP("SWEET TRUSTY: T3 stop: rx buffer %d not shared\n", i);
++			return;
++		}
++		st_vring_add(&st_rxv, st_rxh[i], ST_PG, 1);
++	}
++	st_txbuf = st_page();
++	st_txh = st_txbuf ? st_share(st_txbuf) : 0;
++	if (st_txh == 0) {
++		STP("SWEET TRUSTY: T3 stop: tx buffer not shared\n");
++		return;
++	}
++	st_step = 40;
++	*(uint32_t *)(ipc + 12) = 0;	/* gfeatures */
++	/* exactly ACKNOWLEDGE | DRIVER | DRIVER_OK: Trusty's validate_descr refuses anything else, FEATURES_OK included (trusty/lk/trusty
++	 * a1bb76c lib/trusty/tipc_virtio_dev.c:1152-1158; virtio_start ignores the probe result, so runs tr4/tr5 saw VIRTIO_START 0 and
++	 * then every kick refused with -7) */
++	ipc[20] = 1 | 2 | 4;
++	__asm__ volatile("dsb sy" ::: "memory");
++	int32_t r = st_std(SMC_SC_VIRTIO_START, (uint32_t)dh, (uint32_t)(dh >> 32), (uint32_t)dsz);
++	STP("SWEET TRUSTY: VIRTIO_START -> %d\n", r);
++	if (r != 0) {
++		return;
++	}
++	st_step = 50;
++	r = st_kick(st_vdev_notifyid, st_rxv.notifyid, 0);
++	STP("SWEET TRUSTY: rx kick -> %d\n", r);
++
++	static uint8_t m[ST_PG];
++	st_step = 60;
++	int n = st_recv(m, sizeof(m), 5000);
++	if (n < 24) {
++		STP("SWEET TRUSTY: T3 stop: no GO_ONLINE (%d)\n", n);
++		return;
++	}
++	STP("SWEET TRUSTY: rx %d bytes src %u dst %u len %u ctrl type %u\n", n, *(uint32_t *)m, *(uint32_t *)(m + 4),
++	    *(uint16_t *)(m + 12), *(uint32_t *)(m + 16));
++	static uint8_t c[8 + 256];
++	memset(c, 0, sizeof(c));
++	*(uint32_t *)(c + 0) = TIPC_CONN_REQ;
++	*(uint32_t *)(c + 4) = 256;
++	strlcpy((char *)c + 8, "com.android.trusty.gsa.hwmgr.aoc", 256);
++	st_step = 70;
++	st_send(TIPC_CTRL_ADDR, c, sizeof(c));
++	uint32_t remote = 0;
++	for (int tries = 0; tries < 4 && remote == 0; tries++) {
++		n = st_recv(m, sizeof(m), 5000);
++		if (n < 16 + 8) {
++			STP("SWEET TRUSTY: T3 stop: no CONN_RSP (%d)\n", n);
++			return;
++		}
++		uint32_t type = *(uint32_t *)(m + 16);
++		STP("SWEET TRUSTY: rx src %u dst %u ctrl type %u\n", *(uint32_t *)m, *(uint32_t *)(m + 4), type);
++		if (*(uint32_t *)(m + 4) == TIPC_CTRL_ADDR && type == TIPC_CONN_RSP) {
++			uint32_t *b = (uint32_t *)(m + 24);
++			STP("SWEET TRUSTY: CONN_RSP target %u status %d remote %u max_msg_size %u max_msg_cnt %u\n", b[0], (int)b[1], b[2], b[3], b[4]);
++			if (b[1] != 0) {
++				return;
++			}
++			remote = b[2];
++		}
++	}
++	if (remote == 0) {
++		return;
++	}
++	uint32_t req[2] = { 1u /* HWMGR_CMD_STATE_CMD */, 0u /* GSA_AOC_GET_STATE */ };
++	st_step = 80;
++	st_send(remote, req, sizeof(req));
++	n = st_recv(m, sizeof(m), 5000);
++	if (n >= 16 + 12) {
++		uint32_t *b = (uint32_t *)(m + 16);
++		STP("SWEET TRUSTY: hwmgr.aoc reply src %u dst %u: cmd %#x err %d state %u (0 inactive, 1 loaded, 2 running)\n",
++		    *(uint32_t *)m, *(uint32_t *)(m + 4), b[0], (int)b[1], b[2]);
++	} else {
++		STP("SWEET TRUSTY: hwmgr.aoc: no reply (%d)\n", n);
++	}
++	uint32_t disc[3] = { TIPC_DISC_REQ, 4, remote };
++	st_send(TIPC_CTRL_ADDR, disc, sizeof(disc));
++	st_pump();
++}
++
++static void
++st_t1(void)
++{
++	char ver[160];
++	uint32_t len = (uint32_t)st_smc(SMC_FC_GET_VERSION_STR, (uint32_t)-1, 0, 0);
++
++	if (len == SM_ERR_UNDEFINED_SMC || (int32_t)len <= 0) {
++		STP("SWEET TRUSTY: GAP version string length call returned %#x: no Trusty answering?\n", len);
++	} else {
++		uint32_t n = len < sizeof(ver) - 1 ? len : (uint32_t)sizeof(ver) - 1;
++		uint32_t i;
++
++		for (i = 0; i < n; i++) {
++			int32_t c = (int32_t)st_smc(SMC_FC_GET_VERSION_STR, i, 0, 0);
++			if (c < 0) {
++				break;
++			}
++			ver[i] = (c >= 32 && c < 127) ? (char)c : '?';
++		}
++		ver[i] = 0;
++		STP("SWEET TRUSTY: version (%u chars): %s\n", len, ver);
++	}
++	uint32_t api = (uint32_t)st_smc(SMC_FC_API_VERSION, TRUSTY_API_VERSION_PHYS_MEM_OBJ, 0, 0);
++	STP("SWEET TRUSTY: API version: requested %u, Trusty selected %#x%s\n", TRUSTY_API_VERSION_PHYS_MEM_OBJ, api,
++	    api == SM_ERR_UNDEFINED_SMC ? " (undefined SMC: API version 0)" : "");
++}
++
++static void
++st_watch(void *arg, wait_result_t wr)
++{
++	(void)arg; (void)wr;
++	IOSleep(25000);
++	for (int i = 0; i < 18 && !st_done; i++) {
++		printf("SWEET TRUSTY WATCH: step %u, last std call %#x -> %d\n", st_step, st_last_nr, st_last_ret);
++		IOSleep(10000);
++	}
++}
++
++static void
++st_thread(void *arg, wait_result_t wr)
++{
++	(void)wr;
++	IOSleep(20000);
++	uint32_t stage = (uint32_t)(uintptr_t)arg;
++	STP("SWEET TRUSTY: stage T1 (fast calls only) start\n");
++	st_t1();
++	if (stage >= 2) {
++		st_t23(stage);
++	}
++	st_done = 1;
++	STP("SWEET TRUSTY: done (stage %u, step %u)\n", stage, st_step);
++}
++
++void
++sweet_trusty_start(void)
++{
++	uint32_t v = 0;
++	thread_t t;
++
++	if (!PE_parse_boot_argn("sweettrusty", &v, sizeof(v)) || v == 0) {
++		return;
++	}
++	if (kernel_thread_start(st_thread, (void *)(uintptr_t)v, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		if (kernel_thread_start(st_watch, NULL, &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		}
++	} else {
++		STP("SWEET TRUSTY: GAP kernel_thread_start failed\n");
++	}
++}
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -21,6 +21,7 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" void sweet_probe_tokens(void);   /* patch 0363: bsd/dev/sweet_probe.c */
++extern "C" void sweet_trusty_start(void);    /* patch 0483: bsd/dev/sweet_trusty.c */
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+ 
+ class SweetCPU;
+@@ -356,6 +357,7 @@
+ 			}
+ 		}
+ 	}
++	sweet_trusty_start();   /* patch 0483: Trusty client stage T1 (fast calls), only with boot-arg sweettrusty */
+ 	sweet_probe_tokens();   /* patch 0363 (lowclk B1/B2): the PSCI + SLC probe results the shim appended (sweetprobe_*), only with boot-arg sweetprobe=1 */
+ 	{
+ 		unsigned int busy_s = 0;

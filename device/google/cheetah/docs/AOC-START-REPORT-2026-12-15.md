@@ -324,3 +324,19 @@ Not needed for one synchronous exchange: trusty-irq forwarding, sched-share, per
 
 ### Suggested first on-device step (read-only towards AoC)
 Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This involves no carveout and no AoC registers. It proves the whole SMC, virtio and TIPC chain and tells us whether something already left AoC loaded.
+
+## On-device results, 2026-12-16 (xnu patch 0483, boot-arg sweettrusty)
+- Trusty answers our kernel. Version string: "Project: cloudripper, Build: 16121595, Built: 17:33:44 Aug 19 2026".
+- SMC_FC_API_VERSION(4) returns 5, so there is no physical-address sharing and FF-A is required.
+  - FF-A 1.0 works directly against EL3/Trusty, with no pKVM in between: FFA_FEATURES(MEM_SHARE), ID_GET (our id 0),
+    RXTX_MAP and MEM_SHARE all succeed. Handles count down from 0xffffffc0.
+- The resource table has one vdev: trusty-ipc (id 13, notifyid 0).
+  - Two vrings: vring 0 = host rx, notifyid 1; vring 1 = host tx, notifyid 2. Each has num 32 and align 4096, so it needs 4358
+    bytes, which is 2 FF-A pages.
+  - Config: msg_buf_max_size 4096, dev_name dev0.
+- Pitfalls found in the runs:
+  - The vdev status must be exactly 7 (ACK|DRIVER|DRIVER_OK; trusty/lk/trusty lib/trusty/tipc_virtio_dev.c:1152).
+    `virtio_start` ignores a failed probe, so the only symptom was -7 on every kick.
+  - SMC_SC_VDEV_KICK_VQ is not the path at API version 5. Kick with SMC_SC_NOP(SMC_NC_VDEV_KICK_VQ, vdev, vring).
+- **Run tr6:** GO_ONLINE, then CONN_RSP (remote 1000, max_msg_size 4096, max_msg_cnt 1). hwmgr.aoc answered
+  GET_STATE with err 0 and **state 0 (inactive)**: the ABL leaves the AoC unloaded.
