@@ -1,0 +1,65 @@
+Cheetah Wi-Fi: allocate the G1 and DATA DMA blocks below 0x886000000 first, so their low 32 bits stay inside the G2 alias window
+[0x822a0000, 0x86000000). Since 2026-12-15 the kernel and overlay grew and the unconstrained kmem_alloc_contig returned pa 0x886034000
+(block end 0x88607f080): "G2 not armed ... low 32 bits outside", no "A80211 idle radio on en0", iOS showed Wi-Fi inactive in every run of
+that day (cycle-20261215T130620Z .. T183334Z); the 2026-12-14 runs got 0x885da0000 and armed. kmem_alloc_contig's max_pnum bounds every page
+of the range (vm_page_find_contiguous, vm_resident.c); on failure the old unconstrained call runs. The alias checks are unchanged.
+Allocation policy only, no new register access.
+Runs: bt17 (cycle-20261215T185156Z, 8 MiB dev overlay = 32 MiB ramdisk) the bounded call found no room below 0x886000000, the fallback ran
+and G2 stayed unarmed: the overlay, not the kernel, filled the window; bt18 (cycle-20261215T190451Z, no overlay) G2 armed at pa 0x885860000,
+"A80211 idle radio on en0", the user joined Wi-Fi from Settings and played web audio in Safari. A large --overlay still costs Wi-Fi.
+
+--- a/bsd/dev/sweet_wlan.c
++++ b/bsd/dev/sweet_wlan.c
+@@ -1130,6 +1130,26 @@
+  * (PERMANENT: not freed on a refusal; G1 is a one-shot test run) laid out by swd_plan_make(), every sub-buffer and the block audited by swd_audit(), cache-flushed after the zeroing (G:1915-1925), and the physical addresses PRINTED for G2. Nothing is written to the chip. */
+ _Static_assert(SWD_PAGE == PAGE_SIZE, "sweet_wlan_dma.h assumes this kernel page size");
+ 
++/*
++ * patch 0477: the G1 and DATA blocks must have their low 32 bits inside [SW_G2_ALIAS_LO, SW_G2_ALIAS_HI) (G2 arm check, swl25g_data). Since the
++ * 2026-12-15 kernel and overlay grew, an unconstrained kmem_alloc_contig returned pa 0x886034000 (block end 0x88607f080, low 32 bits past
++ * 0x86000000), so G2 was never armed and iOS got no Wi-Fi (all runs cycle-20261215T*; 2026-12-14 runs got 0x885da0000 and armed). First ask for
++ * pages below 0x886000000 (max_pnum: vm_page_find_contiguous stops at the first page above it, vm_resident.c); XNU RAM on cheetah starts at
++ * 0x880000000 (board.json xnu_ram), so that is the window's upper end. If that fails (other boards, fragmentation) the old unconstrained call
++ * runs and the unchanged checks decide. Allocation policy only; the alias checks are not touched.
++ */
++#define SW_DMA_LOW_END   (0x800000000ull + SW_DMA_ALIAS_HI_EARLY)
++#define SW_DMA_ALIAS_HI_EARLY 0x86000000u       /* = SW_G2_ALIAS_HI (defined further down); _Static_assert there */
++static kern_return_t
++sw_dma_alloc(vm_offset_t *va, vm_size_t sz)
++{
++	if (kmem_alloc_contig(kernel_map, va, sz, PAGE_MASK, (ppnum_t)((SW_DMA_LOW_END >> PAGE_SHIFT) - 1), 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
++		return KERN_SUCCESS;
++	}
++	printf("SWEET WLAN: DMA block of %lu bytes below %#llx not available; unconstrained allocation (patch 0477)\n", (unsigned long)sz, (unsigned long long)SW_DMA_LOW_END);
++	return kmem_alloc_contig(kernel_map, va, sz, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++}
++
+ static int
+ sweet_wlan_g1(struct swd_plan *out, uint64_t *pa_out, vm_offset_t *va_out)        /* patch 0174: out/pa_out non-NULL (level 12) keep the plan and the block for G2; va_out (W-D4b D-10, optional) gets the block VA; the output is the same */
+ {
+@@ -1149,7 +1169,7 @@
+ 		return -1;
+ 	}
+ 	sz = round_page(plan.total);
+-	if (kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	if (sw_dma_alloc(&va, sz) != KERN_SUCCESS) {
+ 		swl_gap("g1", "no contiguous DMA memory, failed", "high");
+ 		printf("SWEET WLAN: G1 no contiguous DMA memory for %lu bytes, failed\n", (unsigned long)sz);
+ 		return -1;
+@@ -1205,7 +1225,7 @@
+ 	ppnum_t pn, pl;
+ 	uint64_t pa;
+ 
+-	if (kmem_alloc_contig(kernel_map, &va, sz, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	if (sw_dma_alloc(&va, sz) != KERN_SUCCESS) {
+ 		swl_gap("l25", "DATA block: no contiguous DMA memory, failed", "high");
+ 		printf("SWEET WLAN: DATA no contiguous DMA memory for %lu bytes, failed\n", (unsigned long)sz);
+ 		return -1;
+@@ -1286,6 +1306,7 @@
+  * "Kernel data" (ends 0x8229ffff) and "reserved" 0x86000000 [obs golden g6-20261028T162457Z-b2 iomem.txt]; outside XNU RAM (board.json xnu_ram 0x880000000..); ABL's use under our boot unknown [guess] */
+ #define SW_G2_ALIAS_LO   0x822A0000u
+ #define SW_G2_ALIAS_HI   0x86000000u
++_Static_assert(SW_G2_ALIAS_HI == SW_DMA_ALIAS_HI_EARLY, "patch 0477 allocation window follows the G2 alias window");
+ 
+ static int
+ sw_g2_add(struct sw_hw *h, int space, uint32_t win, uint32_t off, uint32_t v, uint32_t vmask, uint32_t old, uint32_t omask, int once, int need)

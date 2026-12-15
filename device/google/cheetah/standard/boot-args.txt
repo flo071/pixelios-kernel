@@ -45,6 +45,10 @@ sweetcpu_bigfirst=4
 # --- Bluetooth: gs201 UART18 transport + cheetah BCM.hcd patchram (patches 0435/0437; the image needs the local hcd kernel)
 sweetbt=1
 sweetbtpatchram=1
+# patchram download at 4 Mbaud (xnu 0228 fast path; run bt17 2026-12-15: BT up in 1.6 s instead of 42 s, falls back to 115200 on failure)
+sweetbtpatchrambaud=1
+# HCI UART at 921600 baud after bring-up (xnu 0476; run bt13: A2DP no longer chopped, 974-byte ACL needs 84.5 ms at 115200)
+sweetbtopbaud=921600
 
 # --- Wi-Fi: boot join + kept en0 (RUNBOOK.md), Settings join/switch (0433/0434/0441/0442), status-bar RSSI (0439 mode 1)
 sweetwlan=26
