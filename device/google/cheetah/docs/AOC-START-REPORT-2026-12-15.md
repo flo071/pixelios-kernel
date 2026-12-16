@@ -527,3 +527,9 @@ With the AoC IOMMU left as found (bypass in the non-secure view), the 15360 byte
 (kernel-like words, 27 % zero). Their spectrum (as s16 stereo, looped) does not match the recorded loop (log-spectrum correlation
 0.07). Since gsa-enabled Linux never programs the AoC IOMMU itself (aoc.c:619-632; GSA handles it), the bypass reading of CTRL
 may not be the whole picture. Patch 0503 pre-fills the ring place before the AoC starts.
+
+## Patch 0503: ring place pre-filled before AoC start (run tr43, recorded; user heard "stutter, then beep, then off")
+
+No 250 Hz square in the recording: about 5.5 s of the 80.000 ms loop (lines 912, 950, 1012, 2338, 2962, 3050 Hz), then about
+3.5 s of the 1 ms periodic tail, then silence. The AoC does not play a boot-time copy of the ring place. Patch 0504 halves the
+EP_SETUP2 buffer size.

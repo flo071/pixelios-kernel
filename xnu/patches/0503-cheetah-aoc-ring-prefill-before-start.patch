@@ -1,0 +1,71 @@
+Cheetah audio: pre-fill the ring place before the AoC starts. Run tr42 (patch 0502): the 15360 bytes at the untranslated alias
+of the ring address hold kernel-like data whose spectrum does not match the recording (correlation 0.07), so the alias theory is
+out. Linux sends the same playback commands in the same order (EP_SETUP, EP_SETUP2, BIND2, SOURCE; aoc_alsa_pcm.c:536-630,
+aoc_alsa_hw.c:1690-1800, 2685-2705) and no doorbell for a pull ring (aoc_service_core.c:192-195); with gsa-enabled Linux does not
+touch the AoC IOMMU either (aoc.c:619-632). The loop changes from boot to boot. Test whether the AoC plays a copy of the ring made
+at its boot: write a 250 Hz square into the ring place (ipc + 0xe8000, 15360 bytes) before GSA_AOC_START; the playback itself is
+the static 1 kHz sine of patch 0501. Option sweetaociommu=2 enables the IOMMU of patch 0498 at the same point (not used in tr43).
+The alias dump of patch 0502 is switched off. Writes carveout memory, amp registers; not independently reviewed (local wip,
+rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -756,6 +756,8 @@
+ extern void sweet_amp_rxslot(int left, int right);	/* sweet_amp.c (patch 0497) */
+ static int st_zero;	/* patch 0497: feed silence */
+ static int st_full;	/* patch 0501: prefill the whole ring */
++static int st_alias_dump;	/* patch 0503: the alias dump of patch 0502 is off (run tr42: no match) */
++static uint32_t st_iommu_mode;	/* boot-arg sweetaociommu: 1 before playback (patch 0498), 2 before GSA_AOC_START (patch 0503) */
+ 
+ /*
+  * patch 0498: the AoC IOMMU. A microphone recording of runs tr36/tr37 showed the speaker plays an exact 80.000 ms loop (the ring
+@@ -1009,7 +1011,7 @@
+ 	/* patch 0502: the recorded 80 ms loop does not depend on the ring data. If the AoC's DMA address passes the IOMMU untranslated,
+ 	 * it reads the ring at the AoC view address 0x98000000 + ipc + offset as a physical address (aoc.c:1884-1885). Dump those 15360
+ 	 * bytes (read only) so their sound can be compared with the recording. */
+-	if (st_amp_play) {
++	if (st_alias_dump) {
+ 		void *ah = NULL;
+ 		uint64_t apa = 0x98000000ull + st_ipc_off + dn[0];
+ 		volatile uint32_t *al = (volatile uint32_t *)sweet_phys_map_wc(apa, rsz, &ah);
+@@ -1563,6 +1565,31 @@
+ 		STP("SWEET TRUSTY: hwmgr.aoc: no reply (%d)\n", n);
+ 	}
+ 	if (stage >= 5 && n >= 16 + 12 && ((uint32_t *)(m + 16))[1] == 0 && ((uint32_t *)(m + 16))[2] == 0 && st_aoc_load() == 0) {
++		/* patch 0503: Linux maps the firmware's IOMMU table while loading the image, before the AoC is started (aoc.c:1229-1283
++		 * from the firmware load path); runs tr40-tr42 enabled it only before playback. */
++		PE_parse_boot_argn("sweetaociommu", &st_iommu_mode, sizeof(st_iommu_mode));
++		if (st_iommu_mode == 2) {
++			st_aoc_iommu_enable();
++		}
++		/* patch 0503: the 80 ms loop changes from boot to boot and ignores the ring data. Fill the playback ring's place (ipc +
++		 * 0xe8000, 15360 bytes, as the service table of runs tr31-tr42 put it) with a 250 Hz square before the AoC starts: if the
++		 * loop then sounds like that square, the AoC plays a copy of the ring taken at its boot. */
++		{
++			void *fh = NULL;
++			volatile uint8_t *fr = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + 0xe8000u, 15360, &fh);
++			if (fr != NULL) {
++				for (uint32_t f = 0; f < 15360u / 4u; f++) {
++					int16_t v = ((f % 192u) < 96u) ? 2048 : -2048;
++					fr[4 * f] = (uint8_t)v;
++					fr[4 * f + 1] = (uint8_t)((uint16_t)v >> 8);
++					fr[4 * f + 2] = (uint8_t)v;
++					fr[4 * f + 3] = (uint8_t)((uint16_t)v >> 8);
++				}
++				__asm__ volatile("dsb sy" ::: "memory");
++				sweet_phys_unmap(fh);
++				STP("SWEET AOC: ring place pre-filled with a 250 Hz square before GSA_AOC_START\n");
++			}
++		}
+ 		st_step = 110;
+ 		uint32_t sreq[2] = { 1u /* HWMGR_CMD_STATE_CMD */, 1u /* GSA_AOC_START */ };
+ 		st_send(remote, sreq, sizeof(sreq));
+@@ -1656,7 +1683,7 @@
+ 						if (play != 0 && n == 9 && pb0 >= 0) {
+ 							uint32_t im = 0;
+ 							PE_parse_boot_argn("sweetaociommu", &im, sizeof(im));
+-							if (im != 0) {
++							if (im == 1) {
+ 								st_aoc_iommu_enable();
+ 							} else {
+ 								st_aoc_iommu_dump("read-only");
