@@ -1,0 +1,692 @@
+Cheetah audio, AoC: read aoc.bin straight from the phone's own vendor partition (boot-arg sweetaocsrc=1 vendor_a, 2 vendor_b; 0 or unset
+keeps the overlay file of 0483). GSA refused an aoc.bin from another build (runs tr11-tr15); the active slot b runs bootloader
+cloudripper-17.0-16334835, whose matching firmware is vendor_b:/firmware/aoc.bin. sweet_ufs.c: the GPT lookup is split out and a
+read-only sweet_ufs_part_read (READ(10) only, bounds-checked, root-disk lock) reads another partition of LUN 0. New
+bsd/dev/sweet_vendorfw.c: liblp metadata (geometry 0x616c4467, header 0x414C5030, LINEAR extents on super) and a minimal ext4
+reader (extent trees, holes, uninitialized extents; no inline data). Host check: through a synthetic two-extent super image it
+returns /firmware/aoc.bin of the factory vendor.img byte-identical to debugfs dump. Writes nothing. Not independently reviewed
+(local wip, rule 8).
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -132,6 +132,7 @@
+ bsd/dev/sweet_exitlog.c		standard
+ bsd/dev/sweet_probe.c		standard
+ bsd/dev/sweet_trusty.c		standard
++bsd/dev/sweet_vendorfw.c	standard
+ bsd/dev/sweet_wlan_en0.c			standard
+ bsd/dev/sweet_wlan_a80211.c			standard
+ bsd/dev/sweet_spmi.c			standard
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -1022,8 +1022,9 @@
+ 	return ufs_scsi(cdb, sizeof(cdb), 0, false);
+ }
+ 
++/* Patch 0484: the GPT lookup split out of ufs_find_partition, so sweet_ufs_part_read can find a second partition read-only. */
+ static int
+-ufs_find_partition(const char *want)
++ufs_gpt_lookup(const char *want, uint64_t *first_out, uint64_t *n_out)
+ {
+ 	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
+ 	int error = ufs_read_blocks(1, 1);
+@@ -1068,8 +1069,8 @@
+ 		if (last < first) {
+ 			return ENXIO;
+ 		}
+-		su.first_block = first;
+-		su.nblocks = last - first + 1;
++		*first_out = first;
++		*n_out = last - first + 1;
+ 		return 0;
+ 	}
+ 	printf("SWEET UFS: no GPT partition named \"%s\"\n", want);
+@@ -1077,6 +1078,61 @@
+ }
+ 
+ static int
++ufs_find_partition(const char *want)
++{
++	return ufs_gpt_lookup(want, &su.first_block, &su.nblocks);
++}
++
++/*
++ * Patch 0484: read len bytes at byte offset off of another GPT partition on the same LUN (the AoC firmware loader reads
++ * the vendor image in "super"). Read-only: READ(10) only, bounds-checked against that partition, under the same lock as
++ * the root disk, chunked like sweet_ufs_strategy. One partition is cached by name.
++ */
++int sweet_ufs_part_read(const char *name, uint64_t off, void *dst, uint32_t len);
++
++int
++sweet_ufs_part_read(const char *name, uint64_t off, void *dst, uint32_t len)
++{
++	static char cname[37];
++	static uint64_t cfirst, cn;
++	int error = 0;
++
++	if (!su.ready || name == NULL || strlen(name) >= sizeof(cname)) {
++		return ENXIO;
++	}
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (strcmp(cname, name) != 0) {
++		uint64_t f = 0, n = 0;
++		error = ufs_gpt_lookup(name, &f, &n);
++		if (!error) {
++			strlcpy(cname, name, sizeof(cname));
++			cfirst = f;
++			cn = n;
++		}
++	}
++	if (!error && (off > cn * UFS_BLOCK || len > cn * UFS_BLOCK - off)) {
++		error = EINVAL;
++	}
++	const char *bounce = (const char *)(su.dma + DMA_BOUNCE);
++	for (uint32_t done = 0; !error && done < len;) {
++		uint64_t pos = off + done;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(len - done, BOUNCE_SIZE - skip);
++		if (sweet_is_gs201() && skip + want > UFS_IO_MAX) {
++			want = UFS_IO_MAX - skip;
++		}
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		error = ufs_read_blocks(cfirst + pos / UFS_BLOCK, blocks);
++		if (!error) {
++			memcpy((char *)dst + done, bounce + skip, want);
++		}
++		done += want;
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	return error;
++}
++
++static int
+ ufs_take_over_host(void)
+ {
+ 	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -397,6 +397,40 @@
+ #define AOC_PARAM_MAGIC   0x0a0cda7au	/* aoc.h:322 */
+ #define AOC_DRAM_TO_AOC(pa) ((pa) - AOC_CARVEOUT_PA + 0x98000000u)	/* aoc.c:187-199, aoc.h:318 */
+ 
++/* Patch 0484: boot-arg sweetaocsrc= picks the firmware source: 0 the file ST_FW_PATH, 1 vendor_a, 2 vendor_b (LP metadata slot 0/1),
++ * read straight from the phone's own vendor partition by bsd/dev/sweet_vendorfw.c (read-only). */
++extern int sweet_vendorfw_open(const char *lp_part, unsigned lp_slot, const char *path, uint64_t *size);
++extern int sweet_vendorfw_read(uint64_t off, void *dst, uint32_t len);
++static int st_fw_src;
++
++static int
++st_fw_rd(vnode_t vp, vfs_context_t ctx, uint64_t off, void *dst, uint32_t n)
++{
++	if (st_fw_src != 0) {
++		return sweet_vendorfw_read(off, dst, n);
++	}
++	int resid = 0;
++	int err = vn_rdwr(UIO_READ, vp, (caddr_t)dst, (int)n, (off_t)off, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
++	    vfs_context_proc(ctx));
++	return err ? err : (resid ? EIO : 0);
++}
++
++/* Print the auth header of one vendor slot's aoc.bin, to tell the builds apart. */
++static void
++st_fw_peek(unsigned slot)
++{
++	uint64_t sz = 0;
++	uint8_t h[0x580];
++	if (sweet_vendorfw_open(slot ? "vendor_b" : "vendor_a", slot, "/firmware/aoc.bin", &sz) != 0 ||
++	    sweet_vendorfw_read(0, h, sizeof(h)) != 0) {
++		STP("SWEET AOC: vendor_%c aoc.bin not readable\n", slot ? 'b' : 'a');
++		return;
++	}
++	STP("SWEET AOC: vendor_%c aoc.bin %llu bytes: +0 %08x %08x %08x %08x magic %#x gen %u rollback %#x length %#x\n", slot ? 'b' : 'a',
++	    sz, *(uint32_t *)h, *(uint32_t *)(h + 4), *(uint32_t *)(h + 8), *(uint32_t *)(h + 12), *(uint32_t *)(h + 0x400),
++	    *(uint32_t *)(h + 0x404), *(uint32_t *)(h + 0x408), *(uint32_t *)(h + 0x40C));
++}
++
+ static uint8_t *st_hdr_low;	/* run tr13 follow-up: a header page below 4 GiB, taken early (sweet_trusty_start) */
+ static volatile uint32_t *st_cv;	/* first page of the carveout (superbin header), write-combine */
+ static volatile uint32_t *st_pb;	/* page of the parameter block / control block at carveout + ipc_offset */
+@@ -424,22 +458,37 @@
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	vnode_t vp = NULLVP;
+ 	int err = ENOENT;
+-	for (int i = 0; i < 24 && err != 0; i++) {
+-		err = vnode_open(ST_FW_PATH, FREAD, 0, 0, &vp, ctx);
++	uint64_t fsz = 0;
++	PE_parse_boot_argn("sweetaocsrc", &st_fw_src, sizeof(st_fw_src));
++	if (st_fw_src != 0) {
++		extern void sweet_vendorfw_lp_dump(void);
++		sweet_vendorfw_lp_dump();
++		st_fw_peek(0);
++		st_fw_peek(1);
++		unsigned sl = st_fw_src == 1 ? 0 : 1;
++		err = sweet_vendorfw_open(sl ? "vendor_b" : "vendor_a", sl, "/firmware/aoc.bin", &fsz);
+ 		if (err != 0) {
+-			IOSleep(5000);
++			STP("SWEET AOC: stop: vendor_%c:/firmware/aoc.bin not readable (%d)\n", sl ? 'b' : 'a', err);
++			return -1;
++		}
++		STP("SWEET AOC: firmware source vendor_%c\n", sl ? 'b' : 'a');
++	} else {
++		for (int i = 0; i < 24 && err != 0; i++) {
++			err = vnode_open(ST_FW_PATH, FREAD, 0, 0, &vp, ctx);
++			if (err != 0) {
++				IOSleep(5000);
++			}
++		}
++		if (err != 0) {
++			STP("SWEET AOC: stop: %s not readable (%d)\n", ST_FW_PATH, err);
++			return -1;
++		}
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		if (vnode_getattr(vp, &va, ctx) == 0) {
++			fsz = va.va_data_size;
+ 		}
+-	}
+-	if (err != 0) {
+-		STP("SWEET AOC: stop: %s not readable (%d)\n", ST_FW_PATH, err);
+-		return -1;
+-	}
+-	struct vnode_attr va;
+-	VATTR_INIT(&va);
+-	VATTR_WANTED(&va, va_data_size);
+-	uint64_t fsz = 0;
+-	if (vnode_getattr(vp, &va, ctx) == 0) {
+-		fsz = va.va_data_size;
+ 	}
+ 	uint8_t *buf = (uint8_t *)IOMalloc(1u << 20);
+ 	/* run tr11: GSA answered command 90 at once with err 1 (invalid args), header page at PA 0x885ee0000; run tr12: a page below 4 GiB
+@@ -451,15 +500,15 @@
+ 		goto out;
+ 	}
+ 	int resid = 0;
+-	err = vn_rdwr(UIO_READ, vp, (caddr_t)hdrpg, AOC_AUTH_HDR, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+-	if (err || resid) {
++	err = st_fw_rd(vp, ctx, 0, hdrpg, AOC_AUTH_HDR);
++	if (err) {
+ 		STP("SWEET AOC: stop: header read %d resid %d\n", err, resid);
+ 		goto out;
+ 	}
+ 	/* auth header (aoc_firmware.c:13-51, 163-197): magic @0x400, image_config v1 @0x560 {version, fw_start, fw_size, ...} */
+ 	uint32_t magic = *(uint32_t *)(hdrpg + 0x400), length = *(uint32_t *)(hdrpg + 0x40C);
+ 	uint32_t fw_start = *(uint32_t *)(hdrpg + 0x564), fw_size = *(uint32_t *)(hdrpg + 0x568);
+-	STP("SWEET AOC: %s %llu bytes: auth magic %#x gen %u rollback %#x length %#x fw_start %#x fw_size %#x\n", ST_FW_PATH, fsz, magic,
++	STP("SWEET AOC: %s %llu bytes: auth magic %#x gen %u rollback %#x length %#x fw_start %#x fw_size %#x\n", st_fw_src ? "vendor aoc.bin" : ST_FW_PATH, fsz, magic,
+ 	    *(uint32_t *)(hdrpg + 0x404), *(uint32_t *)(hdrpg + 0x408), length, fw_start, fw_size);
+ 	if (magic != 0x00434F41u || length != fsz - AOC_AUTH_HDR || fw_start != AOC_CARVEOUT_PA || fw_size >= AOC_CARVEOUT_SZ - 0x414000u) {
+ 		STP("SWEET AOC: stop: header does not match the cheetah layout\n");
+@@ -481,9 +530,8 @@
+ 	uint64_t done = 0, body = fsz - AOC_AUTH_HDR;
+ 	while (done < body) {
+ 		uint32_t n = (uint32_t)((body - done) > (1u << 20) ? (1u << 20) : (body - done));
+-		err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, n, (off_t)(AOC_AUTH_HDR + done), UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
+-		    vfs_context_proc(ctx));
+-		if (err || resid) {
++		err = st_fw_rd(vp, ctx, AOC_AUTH_HDR + done, buf, n);
++		if (err) {
+ 			STP("SWEET AOC: stop: body read at %llu: %d resid %d\n", done, err, resid);
+ 			goto out;
+ 		}
+@@ -594,7 +642,9 @@
+ 	if (buf != NULL) {
+ 		IOFree(buf, 1u << 20);
+ 	}
+-	vnode_close(vp, FREAD, ctx);
++	if (vp != NULLVP) {
++		vnode_close(vp, FREAD, ctx);
++	}
+ 	return rc;
+ }
+ 
+--- a/bsd/dev/sweet_vendorfw.c
++++ b/bsd/dev/sweet_vendorfw.c
+@@ -0,0 +1,447 @@
++/*
++ * Patch 0484: read one firmware file out of the phone's own vendor partition, read-only.
++ *
++ * The AoC firmware must match the bootloader/GSA build of the active slot (run tr11-tr15: GSA refused an aoc.bin from
++ * another build). That file lives in vendor_<slot>, a logical partition inside "super", as an ext4 image. This file reads it
++ * with sweet_ufs_part_read (READ(10) only), so nothing is written anywhere.
++ *
++ * Sources: Android liblp metadata format (system/core/fs_mgr/liblp/include/liblp/metadata_format.h: LP_PARTITION_RESERVED_BYTES
++ * 4096, geometry magic 0x616c4467 at 4096, LP_METADATA_GEOMETRY_SIZE 4096 x2, metadata header magic 0x414C5030, partition entry
++ * 52 bytes, extent 24 bytes, 512-byte sectors); ext4 on-disk layout (Linux fs/ext4/ext4.h, ext4_extents.h: superblock at 1024,
++ * magic 0xEF53, s_log_block_size 0x18, s_inodes_per_group 0x28, s_inode_size 0x58, s_feature_incompat 0x60 (64BIT 0x80),
++ * s_desc_size 0xFE, bg_inode_table 0x08/0x28, i_size 0x04/0x6C, i_flags 0x20 (EXTENTS 0x80000, INLINE_DATA 0x10000000),
++ * i_block 0x28, extent header magic 0xF30A, uninitialized extents len > 32768).
++ * Checked on the host against the factory vendor.img with debugfs: /firmware/aoc.bin is ext4 extents with holes and shared
++ * blocks (e2fsdroid dedup), one index level.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/types.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <IOKit/IOLib.h>
++#include <string.h>
++
++extern int sweet_ufs_part_read(const char *name, uint64_t off, void *dst, uint32_t len);
++
++int sweet_vendorfw_open(const char *lp_part, unsigned lp_slot, const char *path, uint64_t *size);
++int sweet_vendorfw_read(uint64_t off, void *dst, uint32_t len);
++
++#define VF_MAX_LPEXT   64
++#define VF_MAX_FEXT    1024
++
++static struct {
++	unsigned nlp;
++	struct { uint64_t lsec, nsec, psec; } lp[VF_MAX_LPEXT];	/* vendor_x sectors -> super sectors */
++	uint64_t lp_bytes;
++	uint32_t bs;		/* ext4 block size */
++	uint32_t ipg, isz, dsz;
++	uint64_t gdt;		/* byte offset of the group descriptor table */
++	unsigned nfe;
++	struct { uint32_t lblk, len; uint64_t pblk; uint8_t zero; } fe[VF_MAX_FEXT];
++	uint64_t fsize;
++	bool ok;
++} vf;
++
++static uint8_t vf_blk[4096];	/* scratch: one fs block / tree node */
++
++static uint32_t
++le32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static uint16_t
++le16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | p[1] << 8);
++}
++
++static uint64_t
++le64(const uint8_t *p)
++{
++	return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32;
++}
++
++/* Read from the logical partition through its LP extents. */
++static int
++vf_lp_read(uint64_t off, void *dst, uint32_t len)
++{
++	if (off > vf.lp_bytes || len > vf.lp_bytes - off) {
++		return EINVAL;
++	}
++	uint32_t done = 0;
++	while (done < len) {
++		uint64_t pos = off + done, sec = pos / 512;
++		unsigned i;
++		for (i = 0; i < vf.nlp; i++) {
++			if (sec >= vf.lp[i].lsec && sec < vf.lp[i].lsec + vf.lp[i].nsec) {
++				break;
++			}
++		}
++		if (i == vf.nlp) {
++			return EINVAL;
++		}
++		uint64_t ext_end = (vf.lp[i].lsec + vf.lp[i].nsec) * 512;
++		uint32_t n = (uint32_t)MIN((uint64_t)(len - done), ext_end - pos);
++		uint64_t phys = vf.lp[i].psec * 512 + (pos - vf.lp[i].lsec * 512);
++		int err = sweet_ufs_part_read("super", phys, (char *)dst + done, n);
++		if (err) {
++			return err;
++		}
++		done += n;
++	}
++	return 0;
++}
++
++static int
++vf_lp_open(const char *name, unsigned slot)
++{
++	uint8_t g[64];
++	int err = sweet_ufs_part_read("super", 4096, g, sizeof(g));
++	if (err) {
++		printf("SWEET VENDORFW: super not readable (%d)\n", err);
++		return err;
++	}
++	uint32_t gmagic = le32(g), mmax = le32(g + 40), nslots = le32(g + 44), lbs = le32(g + 48);
++	if (gmagic != 0x616c4467u || mmax == 0 || mmax > (1u << 20) || slot >= nslots) {
++		printf("SWEET VENDORFW: LP geometry magic %#x max %u slots %u (want slot %u)\n", gmagic, mmax, nslots, slot);
++		return ENXIO;
++	}
++	uint8_t *m = (uint8_t *)IOMalloc(mmax);
++	if (m == NULL) {
++		return ENOMEM;
++	}
++	err = sweet_ufs_part_read("super", 4096 + 2 * 4096 + (uint64_t)slot * mmax, m, mmax);
++	int rc = ENXIO;
++	if (err) {
++		rc = err;
++		goto out;
++	}
++	uint32_t hmagic = le32(m), hsz = le32(m + 8), tsz = le32(m + 44);
++	if (hmagic != 0x414C5030u || hsz < 128 || hsz > mmax || tsz > mmax - hsz) {
++		printf("SWEET VENDORFW: LP header magic %#x size %u tables %u\n", hmagic, hsz, tsz);
++		goto out;
++	}
++	const uint8_t *t = m + hsz;
++	uint32_t poff = le32(m + 80), pn = le32(m + 84), pes = le32(m + 88);
++	uint32_t eoff = le32(m + 92), en = le32(m + 96), ees = le32(m + 100);
++	if (pes < 52 || ees < 24 || (uint64_t)poff + (uint64_t)pn * pes > tsz || (uint64_t)eoff + (uint64_t)en * ees > tsz) {
++		printf("SWEET VENDORFW: LP tables out of range\n");
++		goto out;
++	}
++	for (uint32_t i = 0; i < pn; i++) {
++		const uint8_t *pe = t + poff + i * pes;
++		char pname[37];
++		memcpy(pname, pe, 36);
++		pname[36] = 0;
++		if (strcmp(pname, name) != 0) {
++			continue;
++		}
++		uint32_t fe = le32(pe + 40), ne = le32(pe + 44);
++		if (ne == 0 || ne > VF_MAX_LPEXT || (uint64_t)fe + ne > en) {
++			printf("SWEET VENDORFW: %s has %u extents\n", name, ne);
++			goto out;
++		}
++		uint64_t lsec = 0;
++		vf.nlp = 0;
++		for (uint32_t k = 0; k < ne; k++) {
++			const uint8_t *x = t + eoff + (fe + k) * ees;
++			uint64_t nsec = le64(x), data = le64(x + 12);
++			uint32_t type = le32(x + 8), src = le32(x + 20);
++			if (type != 0 || src != 0) {	/* LINEAR on block device 0 (super) only */
++				printf("SWEET VENDORFW: %s extent %u type %u source %u: unsupported\n", name, k, type, src);
++				goto out;
++			}
++			vf.lp[vf.nlp].lsec = lsec;
++			vf.lp[vf.nlp].nsec = nsec;
++			vf.lp[vf.nlp].psec = data;
++			vf.nlp++;
++			lsec += nsec;
++		}
++		vf.lp_bytes = lsec * 512;
++		printf("SWEET VENDORFW: LP slot %u block size %u: %s %u extents, %llu bytes, first at super sector %llu\n", slot, lbs, name,
++		    vf.nlp, vf.lp_bytes, vf.lp[0].psec);
++		rc = 0;
++		goto out;
++	}
++	printf("SWEET VENDORFW: no %s in LP slot %u (%u partitions)\n", name, slot, pn);
++out:
++	IOFree(m, mmax);
++	return rc;
++}
++
++/* Diagnostic: list every partition of every LP metadata slot (name, extents, size, first sector). Paced for the USB log. */
++void sweet_vendorfw_lp_dump(void);
++
++void
++sweet_vendorfw_lp_dump(void)
++{
++	uint8_t g[64];
++	if (sweet_ufs_part_read("super", 4096, g, sizeof(g)) != 0 || le32(g) != 0x616c4467u) {
++		printf("SWEET VENDORFW: LP dump: no geometry\n");
++		return;
++	}
++	uint32_t mmax = le32(g + 40), nslots = le32(g + 44);
++	if (mmax == 0 || mmax > (1u << 20) || nslots > 4) {
++		return;
++	}
++	uint8_t *m = (uint8_t *)IOMalloc(mmax);
++	if (m == NULL) {
++		return;
++	}
++	for (uint32_t sl = 0; sl < nslots; sl++) {
++		if (sweet_ufs_part_read("super", 4096 + 2 * 4096 + (uint64_t)sl * mmax, m, mmax) != 0 || le32(m) != 0x414C5030u) {
++			printf("SWEET VENDORFW: LP slot %u: no header\n", sl);
++			continue;
++		}
++		uint32_t hsz = le32(m + 8), tsz = le32(m + 44);
++		uint32_t poff = le32(m + 80), pn = le32(m + 84), pes = le32(m + 88);
++		uint32_t eoff = le32(m + 92), en = le32(m + 96), ees = le32(m + 100);
++		if (hsz > mmax || tsz > mmax - hsz || pes < 52 || ees < 24 || (uint64_t)poff + (uint64_t)pn * pes > tsz ||
++		    (uint64_t)eoff + (uint64_t)en * ees > tsz) {
++			continue;
++		}
++		const uint8_t *t = m + hsz;
++		printf("SWEET VENDORFW: LP slot %u: v%u.%u, %u partitions, %u extents\n", sl, le16(m + 4), le16(m + 6), pn, en);
++		IOSleep(150);
++		for (uint32_t i = 0; i < pn && i < 64; i++) {
++			const uint8_t *pe = t + poff + i * pes;
++			char pname[37];
++			memcpy(pname, pe, 36);
++			pname[36] = 0;
++			uint32_t fe = le32(pe + 40), ne = le32(pe + 44);
++			uint64_t secs = 0, first = 0;
++			for (uint32_t k = 0; k < ne && fe + k < en; k++) {
++				const uint8_t *x = t + eoff + (fe + k) * ees;
++				if (k == 0) {
++					first = le64(x + 12);
++				}
++				secs += le64(x);
++			}
++			printf("SWEET VENDORFW: LP slot %u part %u %s attr %#x extents %u MiB %llu first %llu\n", sl, i, pname, le32(pe + 36), ne,
++			    secs / 2048, first);
++			IOSleep(150);
++		}
++	}
++	IOFree(m, mmax);
++}
++
++static int
++vf_inode(uint32_t ino, uint8_t *ib /* 256 */)
++{
++	if (ino == 0) {
++		return EINVAL;
++	}
++	uint32_t grp = (ino - 1) / vf.ipg, idx = (ino - 1) % vf.ipg;
++	uint8_t d[64];
++	int err = vf_lp_read(vf.gdt + (uint64_t)grp * vf.dsz, d, vf.dsz);
++	if (err) {
++		return err;
++	}
++	uint64_t itab = le32(d + 8) | (vf.dsz >= 64 ? (uint64_t)le32(d + 0x28) << 32 : 0);
++	return vf_lp_read(itab * vf.bs + (uint64_t)idx * vf.isz, ib, MIN(vf.isz, 256u));
++}
++
++/* Collect the leaf extents of an extent tree node (i_block or a tree block). */
++static int
++vf_ext_collect(const uint8_t *node, uint32_t nodesz, int level)
++{
++	if (level > 4 || nodesz < 12 || le16(node) != 0xF30A) {
++		return EINVAL;
++	}
++	uint16_t n = le16(node + 2), depth = le16(node + 6);
++	if (12u + n * 12u > nodesz) {
++		return EINVAL;
++	}
++	for (uint16_t i = 0; i < n; i++) {
++		const uint8_t *e = node + 12 + i * 12;
++		if (depth > 0) {
++			uint64_t leaf = le32(e + 4) | (uint64_t)le16(e + 8) << 32;
++			uint8_t *sub = (uint8_t *)IOMalloc(vf.bs);
++			if (sub == NULL) {
++				return ENOMEM;
++			}
++			int err = vf_lp_read(leaf * vf.bs, sub, vf.bs);
++			if (!err) {
++				err = vf_ext_collect(sub, vf.bs, level + 1);
++			}
++			IOFree(sub, vf.bs);
++			if (err) {
++				return err;
++			}
++		} else {
++			if (vf.nfe >= VF_MAX_FEXT) {
++				return E2BIG;
++			}
++			uint32_t len = le16(e + 4);
++			uint8_t zero = 0;
++			if (len > 32768) {
++				len -= 32768;
++				zero = 1;
++			}
++			vf.fe[vf.nfe].lblk = le32(e);
++			vf.fe[vf.nfe].len = len;
++			vf.fe[vf.nfe].pblk = le32(e + 8) | (uint64_t)le16(e + 6) << 32;
++			vf.fe[vf.nfe].zero = zero;
++			vf.nfe++;
++		}
++	}
++	return 0;
++}
++
++static int
++vf_load_inode(uint32_t ino, uint32_t *mode)
++{
++	uint8_t ib[256];
++	int err = vf_inode(ino, ib);
++	if (err) {
++		return err;
++	}
++	uint32_t flags = le32(ib + 0x20);
++	*mode = le16(ib);
++	vf.fsize = le32(ib + 4) | (uint64_t)le32(ib + 0x6C) << 32;
++	vf.nfe = 0;
++	if (!(flags & 0x80000u) || (flags & 0x10000000u)) {
++		printf("SWEET VENDORFW: inode %u flags %#x: not an extent file\n", ino, flags);
++		return ENOTSUP;
++	}
++	return vf_ext_collect(ib + 0x28, 60, 0);
++}
++
++int
++sweet_vendorfw_read(uint64_t off, void *dst, uint32_t len)
++{
++	if (!vf.ok || off > vf.fsize || len > vf.fsize - off) {
++		return EINVAL;
++	}
++	uint32_t done = 0;
++	while (done < len) {
++		uint64_t pos = off + done;
++		uint32_t lblk = (uint32_t)(pos / vf.bs), in = (uint32_t)(pos % vf.bs);
++		unsigned i;
++		for (i = 0; i < vf.nfe; i++) {
++			if (lblk >= vf.fe[i].lblk && lblk - vf.fe[i].lblk < vf.fe[i].len) {
++				break;
++			}
++		}
++		uint32_t n;
++		if (i == vf.nfe || vf.fe[i].zero) {
++			/* hole or uninitialized: zeros up to the end of this block */
++			n = MIN(len - done, vf.bs - in);
++			memset((char *)dst + done, 0, n);
++		} else {
++			uint64_t run_end = (uint64_t)(vf.fe[i].lblk + vf.fe[i].len) * vf.bs;
++			n = (uint32_t)MIN((uint64_t)(len - done), run_end - pos);
++			uint64_t p = (vf.fe[i].pblk + (lblk - vf.fe[i].lblk)) * vf.bs + in;
++			int err = vf_lp_read(p, (char *)dst + done, n);
++			if (err) {
++				return err;
++			}
++		}
++		done += n;
++	}
++	return 0;
++}
++
++static int
++vf_lookup(uint32_t dir, const char *name, uint32_t *out)
++{
++	uint32_t mode = 0;
++	int err = vf_load_inode(dir, &mode);
++	if (err) {
++		return err;
++	}
++	if ((mode & 0xF000) != 0x4000) {
++		return ENOTDIR;
++	}
++	vf.ok = true;
++	size_t nl = strlen(name);
++	uint64_t dsize = vf.fsize;
++	for (uint64_t off = 0; off < dsize; off += vf.bs) {
++		err = sweet_vendorfw_read(off, vf_blk, vf.bs);
++		if (err) {
++			break;
++		}
++		for (uint32_t p = 0; p + 8 <= vf.bs;) {
++			uint32_t ino = le32(vf_blk + p);
++			uint16_t rl = le16(vf_blk + p + 4);
++			uint8_t l = vf_blk[p + 6];
++			if (rl < 8 || p + rl > vf.bs) {
++				break;
++			}
++			if (ino != 0 && l == nl && p + 8 + l <= vf.bs && memcmp(vf_blk + p + 8, name, nl) == 0) {
++				*out = ino;
++				vf.ok = false;
++				return 0;
++			}
++			p += rl;
++		}
++	}
++	vf.ok = false;
++	return err ? err : ENOENT;
++}
++
++int
++sweet_vendorfw_open(const char *lp_part, unsigned lp_slot, const char *path, uint64_t *size)
++{
++	vf.ok = false;
++	int err = vf_lp_open(lp_part, lp_slot);
++	if (err) {
++		return err;
++	}
++	uint8_t sb[256];
++	err = vf_lp_read(1024, sb, sizeof(sb));
++	if (err) {
++		return err;
++	}
++	uint32_t logbs = le32(sb + 0x18), firstdata = le32(sb + 0x14), incompat = le32(sb + 0x60);
++	vf.ipg = le32(sb + 0x28);
++	vf.isz = le16(sb + 0x58);
++	vf.dsz = (incompat & 0x80u) ? le16(sb + 0xFE) : 32;
++	if (le16(sb + 0x38) != 0xEF53 || logbs > 2 || vf.ipg == 0 || vf.isz < 128 || vf.dsz < 32 || vf.dsz > 64) {
++		printf("SWEET VENDORFW: %s is not a supported ext4 (magic %#x)\n", lp_part, le16(sb + 0x38));
++		return ENOTSUP;
++	}
++	vf.bs = 1024u << logbs;
++	vf.gdt = (uint64_t)(firstdata + 1) * vf.bs;
++	printf("SWEET VENDORFW: ext4 block %u inodes/group %u inode %u desc %u incompat %#x\n", vf.bs, vf.ipg, vf.isz, vf.dsz, incompat);
++	uint32_t ino = 2;	/* root */
++	char comp[256];
++	const char *s = path;
++	while (*s) {
++		while (*s == '/') {
++			s++;
++		}
++		size_t n = 0;
++		while (s[n] && s[n] != '/') {
++			n++;
++		}
++		if (n == 0) {
++			break;
++		}
++		if (n >= sizeof(comp)) {
++			return ENAMETOOLONG;
++		}
++		memcpy(comp, s, n);
++		comp[n] = 0;
++		err = vf_lookup(ino, comp, &ino);
++		if (err) {
++			printf("SWEET VENDORFW: %s: lookup of \"%s\" failed (%d)\n", path, comp, err);
++			return err;
++		}
++		s += n;
++	}
++	uint32_t mode = 0;
++	err = vf_load_inode(ino, &mode);
++	if (err) {
++		return err;
++	}
++	if ((mode & 0xF000) != 0x8000) {
++		return EISDIR;
++	}
++	vf.ok = true;
++	*size = vf.fsize;
++	printf("SWEET VENDORFW: %s:%s inode %u, %llu bytes, %u extents\n", lp_part, path, ino, vf.fsize, vf.nfe);
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */

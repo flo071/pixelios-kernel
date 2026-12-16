@@ -360,3 +360,18 @@ Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This inv
   - Suspected, unverified: GSA (part of the bootloader image) rejects this aoc.bin.
   - Next: an aoc.bin from the build matching bootloader 16334835. Web hint, unverified: Android 17 QPR3 Beta 1 DP11.260918.006.
     Alternatively, read the phone's own vendor partition.
+
+## Firmware from the phone's own vendor partition, 2026-12-16 (runs tr16-tr17, patch 0484, sweetaocsrc=2)
+- Patch 0484 reads `/firmware/aoc.bin` read-only straight out of `super`: liblp metadata, then ext4.
+  - Host check: through a synthetic super image it returns the factory vendor.img file byte-identical to `debugfs dump`.
+- Fastboot: `current-slot:b`, version-bootloader cloudripper-17.0-16334835.
+- **LP metadata, identical in slots 0, 1 and 2** (12 partitions):
+  - Every `_a` partition has data: system_a 1055 MiB, vendor_a 790 MiB, product_a 4158 MiB, and so on.
+  - Of the `_b` partitions only system_b has data (137 MiB, the usual system_other).
+  - vendor_b, product_b, system_ext_b, system_dlkm_b and vendor_dlkm_b have **0 extents**.
+- **vendor_a:/firmware/aoc.bin** (21328448 bytes, header +0 d5343057 fea461f8 ...) is the same build as the overlay file used in tr11-tr15 (CP3A.261005.002.A1).
+- **Conclusion (measured layout, unverified cause):**
+  - The Android on this phone (CP3A) lives entirely in slot a.
+  - The active slot b only has bootloader-side images; by version, these come from an earlier beta.
+  - No aoc.bin matching slot b's GSA exists on the phone.
+  - Next, needs the user: either boot from slot a (its bootloader should match vendor_a, unverified), or get the aoc.bin of the slot-b build.
