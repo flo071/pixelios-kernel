@@ -499,3 +499,9 @@ IOMMU (sysmmu@1A090000), which Linux maps from the aoc.bin image table (aoc.c:12
 The kernel panicked with "Unhandled implementation specific error" (SError) right after the service list, i.e. at the first
 read-only dump of the AoC sysmmu registers, before any write. Patch 0499 prints the CMU_AOC gates of the sysmmu and reads its
 registers one at a time.
+
+## Patch 0499: AoC IOMMU probe (run tr39)
+
+CMU_AOC sysmmu gates 0x200000 (clock on), Q-channels 0x3f0002. Sysmmu CTRL 0x24: MMU_ENABLE clear, so it passes the AoC's DMA
+addresses (carveout at 0x98000000 in the AoC view) untranslated, which explains the ring-independent 80 ms loop. CFG 0, STATUS 0.
+Reading +0xc (FLPT_BASE of the non-VM register set) raised the SError; patch 0500 skips it.

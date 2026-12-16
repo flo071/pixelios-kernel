@@ -1,0 +1,43 @@
+Cheetah audio: AoC IOMMU register probe. Run tr38 (patch 0498) panicked with an SError right after the AoC service list, at the
+first read of the AoC sysmmu (sysmmu@1A090000) and before anything was written. Print the CMU_AOC clock gates and Q-channels of
+the sysmmu first, then read its registers one at a time, each read announced, so the faulting offset (or a gated clock) shows in
+the log. Reads only, before the unchanged enable step of patch 0498.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -781,17 +781,30 @@
+ static void
+ st_aoc_iommu_dump(const char *when)
+ {
++	/* run tr38: the first dump of this block ended in an SError ("Unhandled implementation specific error") right after the
++	 * service list. Print the CMU_AOC clock gates of the sysmmu first (CMU_AOC 0x1a000000: CLK_S1 / CLK_S2 gates 0x207c / 0x2080,
++	 * CG_VAL bit 21, MANUAL bit 20, auto gating bit 28; QCH_S1 / S2 0x30a8 / 0x30ac, ENABLE bit 0; gs201 cmucal-sfr.c:48,
++	 * 1032-1033, 2933-2934, 6815-6820, 12533-12540), then read the sysmmu one register at a time, each read announced. */
++	static volatile uint32_t *cmu;
++	if (cmu == NULL) {
++		cmu = (volatile uint32_t *)ml_io_map(0x1a000000u, 0x4000);
++	}
++	if (cmu != NULL) {
++		STP("SWEET AOC IOMMU %s: CMU_AOC sysmmu gate s1 %#x s2 %#x qch s1 %#x s2 %#x\n", when, cmu[0x207c / 4], cmu[0x2080 / 4],
++		    cmu[0x30a8 / 4], cmu[0x30ac / 4]);
++	}
+ 	if (st_smmu == NULL) {
+ 		st_smmu = (volatile uint32_t *)ml_io_map(ST_AOC_SYSMMU_PA, 0x10000);
+ 	}
+ 	if (st_smmu == NULL) {
+ 		return;
+ 	}
+-	volatile uint32_t *r = st_smmu;
+-	STP("SWEET AOC IOMMU %s: ctrl %#x cfg %#x status %#x flpt %#x version %#x capa0 %#x capa1 %#x\n", when, r[0], r[1], r[2], r[3],
+-	    r[0x34 / 4], r[0x870 / 4], r[0x874 / 4]);
+-	STP("SWEET AOC IOMMU %s: vm0 ctrl %#x cfg %#x flpt %#x fault va %#x info %#x\n", when, r[0x8000 / 4], r[0x8004 / 4],
+-	    r[0x800c / 4], r[0x1000 / 4], r[0x1004 / 4]);
++	static const uint32_t offs[] = { 0x0, 0x4, 0x8, 0xc, 0x34, 0x870, 0x874, 0x8000, 0x8004, 0x800c, 0x1000, 0x1004 };
++	for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
++		STP("SWEET AOC IOMMU %s: reading +%#x\n", when, offs[i]);
++		uint32_t v = st_smmu[offs[i] / 4];
++		STP("SWEET AOC IOMMU %s: +%#x = %#x\n", when, offs[i], v);
++	}
+ }
+ 
+ /* boot-arg sweetaociommu=1: map the firmware's table and enable VID 0, only if the IOMMU is off and has the VM register set */
