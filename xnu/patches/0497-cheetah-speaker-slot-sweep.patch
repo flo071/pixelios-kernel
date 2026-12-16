@@ -1,0 +1,110 @@
+Cheetah audio: silence / sine / square and amp RX slot sweep, for a microphone recording. A laptop microphone recording of run
+tr36 (patch 0496) showed the same spectrum for the fed 1 kHz sine and the fed 250 Hz square (lines every 12.5 Hz = the 80 ms ring
+length, strongest near 950, 1012, 3388 and 5488 Hz, no 1000 Hz or 250 Hz line): what the amps play does not follow the data
+written to the ring. This run plays 2 s segments: silence, sine, square with the amps on ASPRX1 slots 0/1, then the sine with both
+amps on slot 2, 3, ..., 7, so the recording shows whether the speaker output depends on the ring data and whether the AoC puts the
+stream into another TDM slot. Status reads drop to once a second. Writes amp registers; not independently reviewed (local wip,
+rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -753,6 +753,8 @@
+ extern void sweet_amp_snap(uint32_t *out);
+ extern void sweet_amp_clear(void);
+ extern void sweet_amp_format(int v);	/* sweet_amp.c (patch 0494) */
++extern void sweet_amp_rxslot(int left, int right);	/* sweet_amp.c (patch 0497) */
++static int st_zero;	/* patch 0497: feed silence */
+ static int st_fb_pass;	/* patch 0493: 0 = no feedback, 1 = VMON/IMON feedback on */
+ static const int16_t st_sine1k[48] = {
+ 	0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2030, 2048, 2030, 1978, 1892, 1774, 1625, 1448, 1247, 1024, 784, 530,
+@@ -808,6 +810,9 @@
+ 		if (st_sq) {
+ 			v = ((st_sq_n++ % 192u) < 96u) ? 2048 : -2048;
+ 		}
++		if (st_zero) {
++			v = 0;
++		}
+ 		if (st_seg_on) {
+ 			uint32_t seg = (uint32_t)(st_seg_frames / 144000u);
+ 			if (seg == 0 || seg >= 4) {
+@@ -924,12 +929,15 @@
+ 		}
+ 		uint64_t t0 = mach_absolute_time();
+ 		int volup = 0;
+-		int dur = st_amp_play ? 8000 : 3000;	/* patch 0496: fed sine, then fed square, 3 s each, ring at most half full */
++		/* patch 0497: 2 s segments, recorded by a microphone next to the phone: 0 silence, 1 sine, 2 square (amp RX slots 0/1 as
++		 * mixer_paths.xml), 3-8 sine with both amps on ASPRX1 slot 2..7 */
++		int dur = st_amp_play ? 19000 : 3000;
+ 		int var = 0;
+ 		st_ring_static = 0;
+ 		st_sq = 0;
++		st_zero = st_amp_play;
+ 		if (st_amp_play) {
+-			printf("SWEET AOC PLAY: segment 0: 1 kHz sine, ring at most half full\n");
++			printf("SWEET AOC PLAY: segment 0: silence\n");
+ 		}
+ 		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+@@ -940,34 +948,22 @@
+ 				volup = 1;
+ 			}
+ 			if (st_amp_play) {
+-				uint32_t played = (dn[4] - rx0) / (3u * 192000u);
+-				if (played >= 2) {
++				uint32_t played = (dn[4] - rx0) / (2u * 192000u);
++				if (played >= 9) {
+ 					break;
+ 				}
+ 				if ((int)played != var) {
+ 					var = (int)played;
+-					if (var == 1) {
+-						st_sq = 1;
+-						printf("SWEET AOC PLAY: segment 1: 250 Hz square, ring at most half full\n");
+-					} else if (0) {
+-						/* 20 periods of a 250 Hz square (192 frames), peak 2048, written once */
+-						for (uint32_t f = 0; f < rsz / 4; f++) {
+-							int16_t v = ((f % 192u) < 96u) ? 2048 : -2048;
+-							ring[4 * f] = (uint8_t)v;
+-							ring[4 * f + 1] = (uint8_t)((uint16_t)v >> 8);
+-							ring[4 * f + 2] = (uint8_t)v;
+-							ring[4 * f + 3] = (uint8_t)((uint16_t)v >> 8);
+-						}
+-						__asm__ volatile("dsb sy" ::: "memory");
+-						printf("SWEET AOC PLAY: segment 1: static ring, 250 Hz square\n");
+-					} else {
+-						st_ring_static = 0;
+-						phase = (dn[5] / 4u) % 48u;
+-						printf("SWEET AOC PLAY: segment 2: sine written while playing (as tr31-tr34)\n");
++					st_zero = 0;
++					st_sq = (var == 2);
++					if (var >= 3) {
++						sweet_amp_rxslot(var - 1, var - 1);
+ 					}
++					printf("SWEET AOC PLAY: segment %d: %s\n", var, var == 1 ? "1 kHz sine" : var == 2 ? "250 Hz square" :
++					    "1 kHz sine, amps on another RX slot");
+ 				}
+ 			}
+-			if (st_amp_play && ms % 50 == 0) {
++			if (st_amp_play && ms % 1000 == 0) {	/* patch 0497: fewer SPI reads during playback */
+ 				sweet_amp_snap(snapc);
+ 				for (int k = 0; k < 4; k++) {
+ 					if (chg_ms[k] == 0 && snapc[k] != snap0[k]) {
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -630,3 +630,16 @@
+ 	printf("SWEET AMP: format variant %d (%s): SP_FORMAT %#x\n", v,
+ 	    v == 0 ? "dsp_a NB_NF" : v == 1 ? "dsp_a SCLK inverted" : v == 2 ? "dsp_a LRCLK inverted" : "i2s NB_NF", f);
+ }
++
++/* patch 0497: ASPRX1 slot of both amps (SP_FRAME_RX_SLOT 0x4820 bits 5:0, range 0-7, c:1772-1773) */
++void sweet_amp_rxslot(int left, int right);
++void
++sweet_amp_rxslot(int left, int right)
++{
++	amp_upd(0, 0x4820, 0x3F, (uint32_t)left);
++	amp_upd(1, 0x4820, 0x3F, (uint32_t)right);
++	uint32_t l = 0, r = 0;
++	sweet_amp_read(0, 0x4820, &l);
++	sweet_amp_read(1, 0x4820, &r);
++	printf("SWEET AMP: RX_SLOT left %#x right %#x\n", l, r);
++}

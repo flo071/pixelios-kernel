@@ -486,3 +486,10 @@ Still heard as stutter. The AoC kept pulling 192 000 B/s with the ring at most h
 spectrum: lines 12.5 Hz apart (the 80 ms ring length), strongest near 950, 1012, 3388 and 5488 Hz, nothing at 1000 Hz or at the
 250 Hz square's odd harmonics. So the speaker output does not follow the ring data. Patch 0497 sweeps silence / sine / square and
 the amp RX slot.
+
+## Patch 0497: silence / sine / square and RX slot sweep (run tr37, recorded)
+
+The recording holds sound only in the first 6 s (amp RX slots 0/1): silence, sine and square sound alike, an exact 80.000 ms
+loop (autocorrelation 0.97 at 80 ms and 160 ms) - the ring length - independent of the data written. RX slots 2-7 are silent.
+The AoC audio DMA therefore reads a ring-sized buffer from another address. The AoC sees its carveout at 0x98000000 through its
+IOMMU (sysmmu@1A090000), which Linux maps from the aoc.bin image table (aoc.c:1229-1283) and the port never set up. Patch 0498.
