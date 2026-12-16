@@ -1,0 +1,411 @@
+From: flo071 <17823651+flo071@users.noreply.github.com>
+Subject: [PATCH] cheetah audio: 0515 - AoC microphone capture API and boot test
+
+Kernel side of the built-in microphone: audio_capture0 (Linux UC_AUDIO_RECORD, PCM device 8), AP reads the AOC_UP ring;
+commands on audio_input_control as Linux's normal capture sends them (224, 359, 233, 208, 293; stop 209). Optional
+MIC_POWER_ON 203. Boot test sweetaocmictest=S prints level per 0.5 s (MIC_POWER_ON for mic 0 after half the time);
+sweetaocmich=N records mics 0..N-1 (N <= 4); the boot test reads the PDM parameters (block 139) and powers the mics first.
+Unreviewed hardware path: local wip only (rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -985,9 +985,17 @@
+  * (firmware strings such as "Buffer for Entrypoint %u is at %p"; hits with '%' are the firmware image itself and are skipped)
+  * and (b) copies of the 750 Hz ring data elsewhere in the carveout (two adjacent stereo frames of st_sine750). */
+ static void
++st_carveout_scan_keys(const char *const *keys, unsigned nkeys);
++static void
+ st_carveout_scan(void)
+ {
+-	static const char *keys[] = { "Entrypoint", "ntrypoint 0", "nderrun", "Mode Playback", "SigGen", "ALSA" };
++	static const char *const keys[] = { "Entrypoint", "ntrypoint 0", "nderrun", "Mode Playback", "SigGen", "ALSA" };
++	st_carveout_scan_keys(keys, sizeof(keys) / sizeof(keys[0]));
++}
++
++static void
++st_carveout_scan_keys(const char *const *keys, unsigned nkeys)
++{
+ 	uint32_t w0 = ((uint16_t)st_sine750[16]) | ((uint32_t)(uint16_t)st_sine750[16] << 16);
+ 	uint32_t w1 = ((uint16_t)st_sine750[17]) | ((uint32_t)(uint16_t)st_sine750[17] << 16);
+ 	int texthits = 0, pathits = 0;
+@@ -1013,10 +1021,13 @@
+ 			pathits++;
+ 		}
+ 		for (uint32_t i = 0; i < (1u << 20) - 64 && texthits < 60; i++) {
+-			if (m[i] != 'E' && m[i] != 'n' && m[i] != 'M' && m[i] != 'S' && m[i] != 'A') {
++			unsigned k0;
++			for (k0 = 0; k0 < nkeys && m[i] != (uint8_t)keys[k0][0]; k0++) {
++			}
++			if (k0 == nkeys) {
+ 				continue;
+ 			}
+-			for (unsigned k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
++			for (unsigned k = 0; k < nkeys; k++) {
+ 				const char *key = keys[k];
+ 				unsigned j = 0;
+ 				while (key[j] != 0 && i + j < (1u << 20) && m[i + j] == (uint8_t)key[j]) {
+@@ -1497,6 +1508,339 @@
+ 	IOLockUnlock(sa_lock);
+ }
+ 
++/*
++ * Patch 0515: built-in microphone over the AoC (AP side of Linux's normal capture, UC_AUDIO_RECORD = PCM device 8):
++ * service audio_capture0, the AP reads its AOC_UP ring (regions[0]: offset, size, slots, tx, rx, wp, rp; the AoC advances tx/wp,
++ * the AP rx/rp: aoc_ipc_core_internal.h:76-98, aoc_ipc_core.c:67-183). Commands on audio_input_control (aoc_alsa.h:41), in the
++ * order of aoc_audio_capture_set_params / ap_data_control_trigger (aoc_alsa_hw.c:1839-2006, 1497-1520), ids from
++ * aoc-interface-gs201.h: MIC_RECORD_AP_SET_PARAMS 224, MIC_RECORD_AP_SET_PARAMS2 359, SET_PARAMETER 233 (mic mask, block 139),
++ * AP_INPUT_START 208 (source 1 = AP_INPUT_PROCESSOR_MIC_INPUT_INDEX), MIC_RECORD_AP_START_DATA 293; stop: AP_INPUT_STOP 209.
++ * Format: 48 kHz s16, sa_mch channels (default mono, mic id 0 = Linux's default buildin_mic_id_list, aoc_alsa_card.c:1828-1852).
++ * Optional MIC_POWER_ON 203 {mic_index} (only Linux mixer controls send it, aoc_alsa_ctl.c:2518-2526).
++ */
++int sweet_aoc_mic_start(void);
++int sweet_aoc_mic_read(uint8_t *buf, uint32_t len, uint32_t *avail);
++void sweet_aoc_mic_stop(void);
++int sweet_aoc_mic_power(uint32_t mic, int on);
++
++static int sa_ic = -1, sa_cap = -1, sa_mic_running;
++static uint32_t sa_mch = 1, sa_crsz;
++static int32_t sa_micgain = 22;	/* dB, boot-arg sweetaocmicgain (value + 100, so 0 means 'not set': 122 = 22 dB) */
++static volatile uint8_t *sa_cring;
++static void *sa_cringh;
++static uint64_t sa_mic_read, sa_mic_overruns;
++/* our own read position (bytes, 32-bit like tx): run mic3 showed the AoC keeps rx at 0 (writes to it do not stick) while
++ * wp == tx % size, so the AP tracks where it is itself; rx/rp are still written as Linux does */
++static uint32_t sa_mic_pos;
++
++static volatile uint32_t *
++sa_up(void)
++{
++	volatile uint32_t *ph = (volatile uint32_t *)(sa_sw + sa_soff + (uint32_t)sa_cap * sa_ssz);
++	return ph + 9;	/* regions[AOC_UP] */
++}
++
++static int
++sa_icmd(const char *what, const uint8_t *c, uint32_t len)
++{
++	int r = st_aoc_ctl(sa_sw, sa_soff, sa_ssz, sa_ic, what, c, len);
++	if (r != 0) {
++		printf("SWEET AOC MIC: %s failed (%d)\n", what, r);
++	}
++	return r;
++}
++
++int
++sweet_aoc_mic_power(uint32_t mic, int on)
++{
++	if (sa_ic < 0 || sa_sw == NULL) {
++		return -1;
++	}
++	uint8_t c[16];
++	bzero(c, sizeof(c));
++	st_hdr(c, on ? 203 : 204, 9);	/* CMD_AUDIO_INPUT_MIC_POWER_ON/OFF {u8 mic_index} (gs201.h:851-854) */
++	c[8] = (uint8_t)mic;
++	IOLockLock(sa_lock);
++	int r = sa_icmd(on ? "MIC_POWER_ON" : "MIC_POWER_OFF", c, 9);
++	IOLockUnlock(sa_lock);
++	return r;
++}
++
++int
++sweet_aoc_mic_start(void)
++{
++	if (sa_ic < 0 || sa_cap < 0 || sa_sw == NULL || sa_lock == NULL) {
++		return -1;
++	}
++	IOLockLock(sa_lock);
++	volatile uint32_t *up = sa_up();
++	uint32_t sz = up[1];
++	if (sa_mic_running) {
++		IOLockUnlock(sa_lock);
++		return (int)sz;
++	}
++	if (sz == 0 || sz > (1u << 20)) {
++		printf("SWEET AOC MIC: capture0 AOC_UP ring size %u unusable\n", sz);
++		IOLockUnlock(sa_lock);
++		return -2;
++	}
++	if (sa_cring == NULL) {
++		sa_cring = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + up[0], sz, &sa_cringh);
++		sa_crsz = sz;
++	}
++	if (sa_cring == NULL) {
++		IOLockUnlock(sa_lock);
++		return -3;
++	}
++	uint8_t c[32];
++	bzero(c, sizeof(c));
++	st_hdr(c, 224, 22);	/* MIC_RECORD_AP_SET_PARAMS (gs201.h:811-834) */
++	/* cheetah's handset-mic path lists PDM mics 0, 3, 2 (device/google/pantah audio/cheetah/config/mixer_paths.xml:721-726,
++	 * "BUILDIN MIC ID CAPTURE LIST"); runs mic1-mic4 used 0..n-1 */
++	static const uint8_t ids[4] = { 0, 3, 2, 0xff };
++	uint8_t il[4] = { 0xff, 0xff, 0xff, 0xff }, mask = 0;
++	for (uint32_t i = 0; i < sa_mch && i < 3; i++) {
++		il[i] = ids[i];
++		mask |= (uint8_t)(1u << ids[i]);
++	}
++	c[8] = (uint8_t)sa_mch;	/* requested_format.chan */
++	c[9] = 1;	/* WIDTH_16_BIT */
++	c[10] = 5;	/* SR_48KHZ */
++	c[11] = 1;	/* FRMT_FIXED_POINT */
++	c[12] = 0;	/* offset */
++	c[13] = mask;	/* pdm_mask */
++	c[14] = 10;	/* period_ms */
++	c[15] = 4;	/* num_periods */
++	c[16] = il[0];
++	c[17] = il[1];
++	c[18] = il[2];
++	c[19] = il[3];
++	c[20] = 5;	/* sample_rate SR_48KHZ */
++	c[21] = 0;	/* AP_MIC_PROCESS_RAW */
++	int e = sa_icmd("MIC_SET_PARAMS", c, 22);
++	if (e == 0) {
++		uint32_t per = 480u * 2u * sa_mch, buf = per * 4u;
++		bzero(c, sizeof(c));
++		st_hdr(c, 359, 17);	/* MIC_RECORD_AP_SET_PARAMS2 {u8 channel = PCM device 8, u32 buffer_size, u32 period_size} */
++		c[8] = 8;
++		for (int i = 0; i < 4; i++) {
++			c[9 + i] = (uint8_t)(buf >> (8 * i));
++			c[13 + i] = (uint8_t)(per >> (8 * i));
++		}
++		e = sa_icmd("MIC_SET_PARAMS2", c, 17);
++	}
++	if (e == 0) {
++		bzero(c, sizeof(c));
++		st_hdr(c, 233, 18);	/* SET_PARAMETER {block 139 ABLOCK_INPUT_PDM_MIC, component 0, u32 key 0, u32 val mic list} */
++		c[8] = 139;
++		c[14] = il[0];
++		c[15] = il[1];
++		c[16] = il[2];
++		c[17] = il[3];
++		e = sa_icmd("MIC_MASK", c, 18);
++	}
++	if (e == 0) {
++		bzero(c, sizeof(c));
++		st_hdr(c, 208, 9);	/* AP_INPUT_START {mic_input_source 1} */
++		c[8] = 1;
++		e = sa_icmd("AP_INPUT_START", c, 9);
++	}
++	if (e == 0) {
++		/* "MIC Record Soft Gain (dB)": SET_PARAMETER block 136, component 30, key 16, val dB (aoc_alsa_hw.c:2236-2255). The
++		 * mixer default is -40 dB, cheetah's handset-mic-post path sets 22 (mixer_paths.xml:239, 731): at -40 dB a quiet room
++		 * rounds to exact zeros in s16 (runs mic1-mic4: every sample 0). Read first (GET_PARAMETER 235), then set. */
++		uint8_t r[64];
++		bzero(c, sizeof(c));
++		bzero(r, sizeof(r));
++		st_hdr(c, 235, 18);
++		c[8] = 136;
++		c[9] = 30;
++		c[10] = 16;
++		int n = st_aoc_cmd(sa_sw, sa_soff, sa_ssz, sa_ic, c, 18, r, sizeof(r), 500);
++		printf("SWEET AOC MIC: record gain before: len %d reply %d val %d dB\n", n, n >= 8 ? (int16_t)(r[6] | (r[7] << 8)) : -9999,
++		    (int32_t)(r[14] | (r[15] << 8) | (r[16] << 16) | ((uint32_t)r[17] << 24)));
++		int32_t g = sa_micgain;
++		bzero(c, sizeof(c));
++		st_hdr(c, 233, 18);
++		c[8] = 136;
++		c[9] = 30;
++		c[10] = 16;
++		for (int i = 0; i < 4; i++) {
++			c[14 + i] = (uint8_t)((uint32_t)g >> (8 * i));
++		}
++		(void)sa_icmd("MIC_RECORD_GAIN", c, 18);
++	}
++	if (e == 0) {
++		up[4] = up[3];	/* flush (aoc_ring_flush_read_data): rx := tx, rp := wp */
++		up[6] = up[5];
++		sa_mic_pos = up[3];
++		__asm__ volatile("dsb sy" ::: "memory");
++		bzero(c, sizeof(c));
++		st_hdr(c, 293, 8);	/* MIC_RECORD_AP_START_DATA */
++		e = sa_icmd("START_DATA", c, 8);
++	}
++	if (e == 0) {
++		/* as the backend's runtime trigger does once the stream runs (aoc_alsa_path.c:985 -> aoc_alsa_hw.c:1434-1457):
++		 * SET_AP_MIC_INDEX 319 {mic_process_index 0 = AP_MIC_PROCESS_RAW}, then START_DATA again */
++		bzero(c, sizeof(c));
++		st_hdr(c, 319, 9);
++		c[8] = 0;
++		(void)sa_icmd("SET_AP_MIC_INDEX", c, 9);
++		bzero(c, sizeof(c));
++		st_hdr(c, 293, 8);
++		(void)sa_icmd("START_DATA again", c, 8);
++	}
++	if (e == 0) {
++		sa_mic_running = 1;
++	}
++	printf("SWEET AOC MIC: start %s (capture0 svc %d, input control svc %d, ring %u bytes, slots %u, %u ch)\n", e == 0 ? "ok" : "FAILED",
++	    sa_cap, sa_ic, sz, up[2], sa_mch);
++	IOLockUnlock(sa_lock);
++	return e == 0 ? (int)sz : -4;
++}
++
++int
++sweet_aoc_mic_read(uint8_t *buf, uint32_t len, uint32_t *avail)
++{
++	if (sa_cring == NULL || sa_lock == NULL) {
++		return -1;
++	}
++	IOLockLock(sa_lock);
++	volatile uint32_t *up = sa_up();
++	uint32_t sz = sa_crsz, tx = up[3], rx = sa_mic_pos;
++	uint32_t have = tx - rx;
++	if (have > sz - sz / 8) {	/* the AoC lapped us (or nearly): resync to half a ring behind tx */
++		sa_mic_overruns++;
++		if (sa_mic_overruns <= 6) {
++			printf("SWEET AOC MIC: overrun #%llu: tx %u rx %u wp %u rp %u size %u slots %u\n", sa_mic_overruns, tx, rx, up[5], up[6], sz, up[2]);
++		}
++		rx = tx - sz / 2;
++		have = sz / 2;
++	}
++	uint32_t n = have < len ? have : len;
++	uint32_t rp = rx % sz;
++	for (uint32_t i = 0; i < n; i++) {
++		buf[i] = sa_cring[(rp + i) % sz];
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	sa_mic_pos = rx + n;
++	up[4] = rx + n;
++	up[6] = (rp + n) % sz;
++	sa_mic_read += n;
++	if (avail != NULL) {
++		*avail = have - n;
++	}
++	IOLockUnlock(sa_lock);
++	return (int)n;
++}
++
++void
++sweet_aoc_mic_stop(void)
++{
++	if (sa_ic < 0 || sa_lock == NULL) {
++		return;
++	}
++	IOLockLock(sa_lock);
++	if (sa_mic_running) {
++		uint8_t c[16];
++		bzero(c, sizeof(c));
++		st_hdr(c, 209, 8);	/* AP_INPUT_STOP */
++		(void)sa_icmd("AP_INPUT_STOP", c, 8);
++		sa_mic_running = 0;
++		{
++		/* AoC firmware log text in the carveout around the capture (keys are words of the AoC log, not constants) */
++		static const char *const mk[] = { "PDM", "pdm", "Mic", "mic ", "MIC", "Capture", "capture" };
++		st_carveout_scan_keys(mk, sizeof(mk) / sizeof(mk[0]));
++	}
++	printf("SWEET AOC MIC: stop (read %llu bytes, overruns %llu)\n", sa_mic_read, sa_mic_overruns);
++	}
++	IOLockUnlock(sa_lock);
++}
++
++/* boot-arg sweetaocmictest=S: record S seconds at boot and print level per 0.5 s; MIC_POWER_ON for mic 0 after the first half */
++static void
++sa_mic_boot_test(uint32_t secs)
++{
++	static uint8_t b[8192];
++	/* read-only: CMD_AUDIO_INPUT_GET_PARAMETER 235 {block 139 ABLOCK_INPUT_PDM_MIC, component 0, u32 key, u32 val} (gs201.h:1446-1453),
++	 * keys 0..17 (2+i = PDM_POWER cfg of mic i, aoc_alsa_hw.c:4156-4174; 16 = mic broken state, hw.c:2301-2320) */
++	for (uint32_t k = 0; k < 18; k++) {
++		uint8_t c[24], r[64];
++		bzero(c, sizeof(c));
++		bzero(r, sizeof(r));
++		st_hdr(c, 235, 18);
++		c[8] = 139;
++		c[10] = (uint8_t)k;
++		IOLockLock(sa_lock);
++		int n = st_aoc_cmd(sa_sw, sa_soff, sa_ssz, sa_ic, c, 18, r, sizeof(r), 500);
++		IOLockUnlock(sa_lock);
++		printf("SWEET AOC MIC: PDM param key %u -> len %d reply %d val %#x\n", k, n, n >= 8 ? (int16_t)(r[6] | (r[7] << 8)) : -9999,
++		    (uint32_t)(r[14] | (r[15] << 8) | (r[16] << 16) | ((uint32_t)r[17] << 24)));
++	}
++	static const uint32_t pw[3] = { 0, 3, 2 };
++	for (uint32_t m = 0; m < sa_mch; m++) {
++		printf("SWEET AOC MIC: MIC_POWER_ON mic %u -> %d\n", pw[m], sweet_aoc_mic_power(pw[m], 1));
++	}
++	if (sweet_aoc_mic_start() < 0) {
++		return;
++	}
++	printf("SWEET AOC MIC: test start (%u s)\n", secs);
++	for (int k = 0; k < 4; k++) {
++		volatile uint32_t *u = sa_up();
++		printf("SWEET AOC MIC: ring after start +%d ms: tx %u rx %u wp %u rp %u\n", k * 20, u[3], u[4], u[5], u[6]);
++		IOSleep(20);
++	}
++	uint32_t steps = secs * 10;
++	uint64_t sum2 = 0, cnt = 0, tot = 0, cs2[4] = { 0 }, nz = 0;
++	int peak = 0;
++	uint32_t ch = 0;
++	for (uint32_t s = 1; s <= steps; s++) {
++		IOSleep(100);
++		uint32_t av = 0;
++		int n;
++		while ((n = sweet_aoc_mic_read(b, sizeof(b), &av)) > 0) {
++			tot += (uint32_t)n;
++			for (int i = 0; i + 1 < n; i += 2) {
++				int v = (int16_t)(b[i] | (b[i + 1] << 8));
++				sum2 += (uint64_t)((int64_t)v * v);
++				cs2[ch] += (uint64_t)((int64_t)v * v);
++				ch = (ch + 1) % sa_mch;
++				nz += v != 0;
++				cnt++;
++				peak = v > peak ? v : -v > peak ? -v : peak;
++			}
++			if (av == 0) {
++				break;
++			}
++		}
++		if (s % 5 == 0) {
++			uint64_t ms2 = cnt ? sum2 / cnt : 0;
++			uint32_t rms = 0;
++			while ((uint64_t)(rms + 1) * (rms + 1) <= ms2) {
++				rms++;
++			}
++			uint32_t cr[4] = { 0 }, rnz = 0;
++			for (uint32_t q = 0; q < sa_crsz; q++) {
++				rnz += sa_cring[q] != 0;
++			}
++			for (uint32_t q = 0; q < sa_mch; q++) {
++				uint64_t m2 = cnt ? cs2[q] * sa_mch / cnt : 0;
++				while ((uint64_t)(cr[q] + 1) * (cr[q] + 1) <= m2) {
++					cr[q]++;
++				}
++				cs2[q] = 0;
++			}
++			printf("SWEET AOC MIC: t %u ms bytes %llu rms %u (ch %u %u %u %u) peak %d nonzero %llu ring-nonzero %u first %02x%02x%02x%02x tx %u\n", s * 100,
++			    tot, rms, cr[0], cr[1], cr[2], cr[3], peak, nz, rnz, b[0], b[1], b[2], b[3], sa_up()[3]);
++			sum2 = cnt = nz = 0;
++			peak = 0;
++		}
++	}
++	sweet_aoc_mic_stop();
++	printf("SWEET AOC MIC: test end\n");
++}
++
++
+ 
+ static int
+ st_aoc_load(void)
+@@ -2100,6 +2444,24 @@
+ 							swh = NULL;	/* never unmapped */
+ 							printf("SWEET AOC SPK: ready for SweetAoCAudio (audio_playback1 = svc %d, control svc %d, amps %s)\n", pb1, oc,
+ 							    sa_amp ? "set up" : "NOT set up (sweetamp=1 sweetampplay=1)");
++							/* patch 0515: microphone services */
++							sa_ic = st_svc_find(sw, soff, ssz, nsv, "audio_input_control");
++							sa_cap = st_svc_find(sw, soff, ssz, nsv, "audio_capture0");
++							PE_parse_boot_argn("sweetaocmich", &sa_mch, sizeof(sa_mch));
++							sa_mch = sa_mch < 1 ? 1 : sa_mch > 3 ? 3 : sa_mch;
++							uint32_t mg = 0;
++							if (PE_parse_boot_argn("sweetaocmicgain", &mg, sizeof(mg)) && mg != 0) {
++								sa_micgain = (int32_t)mg - 100;
++							}
++							printf("SWEET AOC MIC: audio_input_control = svc %d, audio_capture0 = svc %d\n", sa_ic, sa_cap);
++							if (sa_cap >= 0) {
++								st_svc_print(sw, soff, ssz, sa_cap, "audio_capture0");
++							}
++							uint32_t mt = 0;
++							PE_parse_boot_argn("sweetaocmictest", &mt, sizeof(mt));
++							if (mt != 0 && sa_ic >= 0 && sa_cap >= 0) {
++								sa_mic_boot_test(mt > 30 ? 30 : mt);
++							}
+ 						}
+ 					}
+ 					if (swh != NULL) {
