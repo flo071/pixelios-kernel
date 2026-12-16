@@ -606,3 +606,11 @@ Result: the session routes to "Speaker/Speaker", the kernel logs "start #1 ok (r
 5.0 s each, 440.00 Hz, 90-96 % of the energy at 440 Hz. The first sound on cheetah's built-in speaker that iOS produced itself.
 Open: the HAL clock is mach time, not the AoC's read position (drift over long playback not measured); amps and source are
 started and stopped per IO session; mediaserverd started IO once before the AoC was ready (discarded); microphone path not built.
+
+## Listening runs aud2 / aud3 (user at the phone, 2026-12-16)
+
+aud2 (0514 + PixOSAudio a7cbc40): test tone and ringtone heard; Safari stuttered. Log: "ring full", 2.6 of 17 MB dropped:
+media playback renders 4096-frame IO cycles (16 KiB), the ring takes at most 12 KiB per write window. aud3 (userland: 1 s FIFO
+and a 4 ms feeder thread): user heard no stutter in Safari; fifo max fill 5632 frames, 0 frames dropped. mediaserverd still
+aborts (sig 6) when Safari prepares a video track (known, not the plug-in); the restarted mediaserverd reopened the speaker.
+The timing witness windows (4 and 11 s, read position steps of ~1024 frames) give -1695 / +709 ppm: too coarse to measure drift.
