@@ -27,10 +27,10 @@ Sources for mic5: cheetah `mixer_paths.xml` lines 236-239, 260-265, 721-731 (dev
 1. The PDM block is not clocked or not configured: firmware strings name `/dev/pdm base_clk_hz=24576000`,
    "Override PDM CLK Configuration" and `AUD_CAP_PDM [DISABLED]` [log]. Something that Android's audio HAL or the AoC
    boot path does (e.g. a mic bias / PDM power vote through the AoC control service) may be missing.
-2. The AP-record pipe (`MIC_AP_PIPE`, `mic_capture_outputs_[PDM_AP_OUTPUT_INDEX]`) [log] may need a source selection
-   ("Audio Capture Mic Source" = Builtin_MIC in mixer_paths) that we have not sent; the ALSA control behind it was not
-   traced yet.
+2. ~~Missing source selection~~ ruled out: "Audio Capture Mic Source" = Builtin_MIC only becomes AP_INPUT_START
+   {mic_input_source = AP_INPUT_PROCESSOR_MIC_INPUT_INDEX = 1} (aoc_alsa_hw.c:405-440, aoc-interface-gs201.h:1831-1838)
+   [code], which every run already sent.
 3. Hardware mic supply rail outside the AoC (PMIC LDO) not on under PixOS.
 
-Next step when resumed: trace "Audio Capture Mic Source" and "Mic Spatial Module Enable" in aoc_alsa_ctl.c to their
-AoC commands and send them before AP_INPUT_START; then look for the PMIC rail the PDM mics use in the DT.
+Next step when resumed: trace "Mic Spatial Module Enable" (aoc_alsa_ctl.c:1565) to its AoC command; look for the PMIC
+rail / mic bias the PDM mics use (DT, AoC `/dev/pdm` config); compare with what the AoC boot does on Android.
