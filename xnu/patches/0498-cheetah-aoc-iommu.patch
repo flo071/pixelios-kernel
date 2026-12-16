@@ -1,0 +1,140 @@
+Cheetah audio: map and enable the AoC IOMMU. A microphone recording of run tr37 (patch 0497) holds 6 s of sound for the silence,
+sine and square segments alike: an exact 80.000 ms loop (autocorrelation 0.97), the ring length, whatever was written; with the
+amps on TDM slots 2-7 it is silent. So the AoC audio DMA plays 15360 bytes from somewhere else. Linux maps the IOMMU table from
+the image config of aoc.bin into the AoC IOMMU domain (aoc.c:1229-1283; the AoC sees its carveout at 0x98000000, aoc.c:1884); the
+port never did. With boot-arg sweetaociommu=1 this fills a level-1 table with the six 1 MiB-aligned entries of the loaded image
+and enables VID 0 of the AoC sysmmu (DTS sysmmu@1A090000) - only if it is off and has the VM register set - before the play test
+(silence, sine, square, 2 s each). Without the boot-arg the sysmmu registers are only read. Writes IOMMU and amp registers; not
+independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -755,6 +755,88 @@
+ extern void sweet_amp_format(int v);	/* sweet_amp.c (patch 0494) */
+ extern void sweet_amp_rxslot(int left, int right);	/* sweet_amp.c (patch 0497) */
+ static int st_zero;	/* patch 0497: feed silence */
++
++/*
++ * patch 0498: the AoC IOMMU. A microphone recording of runs tr36/tr37 showed the speaker plays an exact 80.000 ms loop (the ring
++ * length) whatever is written to the ring, silence included, and nothing on other TDM slots: the AoC audio DMA reads the ring
++ * size from somewhere else. The AoC sees its carveout at 0x98000000 (aoc.c:1884-1885); Linux maps the IOMMU table from the
++ * image config of aoc.bin into the AoC IOMMU domain (aoc.c:1229-1283, aoc_firmware.h:18-25) - the port never did. The table of the
++ * loaded aoc.bin (vendor build 16269273, image_config at 0x560, iommu_offset 0xc0, 48 bytes, decoded with IOMMU_VADDR/PADDR/SIZE):
++ */
++static const struct { uint32_t va; uint64_t pa; uint32_t size; } st_aoc_iommu_map[] = {
++	{ 0x98000000u, 0x094000000ull, 0x3000000u },
++	{ 0x9b000000u, 0x097000000ull, 0x400000u },
++	{ 0x9e000000u, 0x018200000ull, 0x200000u },
++	{ 0x9e200000u, 0x017c00000ull, 0x100000u },
++	{ 0x9e500000u, 0x011200000ull, 0x100000u },
++	{ 0x9e300000u, 0x040000000ull, 0x100000u },
++};
++/* AoC sysmmu: DTS sysmmu@1A090000 ("samsung,sysmmu-v8", port ASOC, qos 0x0f), the AoC node's iommus. Registers, VM set and
++ * the level-1 table (65536 x 4-byte entries, 1 MiB section = (pa >> 4) | 2): samsung-iommu.h:125-222, samsung-iommu.c:38-70,
++ * 182-232, 529-605, 1368-1383. */
++#define ST_AOC_SYSMMU_PA 0x1a090000u
++static volatile uint32_t *st_smmu;
++static uint32_t st_aoc_pt[65536] __attribute__((aligned(65536)));
++
++static void
++st_aoc_iommu_dump(const char *when)
++{
++	if (st_smmu == NULL) {
++		st_smmu = (volatile uint32_t *)ml_io_map(ST_AOC_SYSMMU_PA, 0x10000);
++	}
++	if (st_smmu == NULL) {
++		return;
++	}
++	volatile uint32_t *r = st_smmu;
++	STP("SWEET AOC IOMMU %s: ctrl %#x cfg %#x status %#x flpt %#x version %#x capa0 %#x capa1 %#x\n", when, r[0], r[1], r[2], r[3],
++	    r[0x34 / 4], r[0x870 / 4], r[0x874 / 4]);
++	STP("SWEET AOC IOMMU %s: vm0 ctrl %#x cfg %#x flpt %#x fault va %#x info %#x\n", when, r[0x8000 / 4], r[0x8004 / 4],
++	    r[0x800c / 4], r[0x1000 / 4], r[0x1004 / 4]);
++}
++
++/* boot-arg sweetaociommu=1: map the firmware's table and enable VID 0, only if the IOMMU is off and has the VM register set */
++static void
++st_aoc_iommu_enable(void)
++{
++	st_aoc_iommu_dump("before");
++	if (st_smmu == NULL) {
++		return;
++	}
++	volatile uint32_t *r = st_smmu;
++	uint32_t ctrl = r[0], capa1 = r[0x874 / 4];
++	if (ctrl & 1u) {
++		STP("SWEET AOC IOMMU: already enabled, left alone\n");
++		return;
++	}
++	if (((capa1 >> 14) & 1u) == 0) {
++		STP("SWEET AOC IOMMU: no VM register set (capa1 %#x), left alone\n", capa1);
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(st_aoc_iommu_map) / sizeof(st_aoc_iommu_map[0]); i++) {
++		for (uint32_t off = 0; off < st_aoc_iommu_map[i].size; off += 0x100000u) {
++			st_aoc_pt[(st_aoc_iommu_map[i].va + off) >> 20] = (uint32_t)((st_aoc_iommu_map[i].pa + off) >> 4) | 2u;
++		}
++	}
++	uint64_t pt = kvtophys((vm_offset_t)st_aoc_pt);
++	flush_dcache64((addr64_t)pt, sizeof(st_aoc_pt), TRUE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	int noblock = (int)((capa1 >> 15) & 1u);
++	if (!noblock) {
++		r[0] = ctrl | 2u;			/* CTRL_MMU_BLOCK */
++	}
++	uint32_t cfg = r[1];
++	cfg &= ~(0xFu << 7);
++	cfg |= (1u << 11) | (0xFu << 7);	/* CFG_QOS_OVRRIDE | CFG_QOS(0xf), DTS qos */
++	r[1] = cfg;
++	r[0x800c / 4] = (uint32_t)(pt >> 12);	/* FLPT_BASE VID 0 */
++	r[0x8010 / 4] = 1;			/* ALL_INV VID 0 */
++	r[0x8000 / 4] = r[0x8000 / 4] | 8u | 1u;	/* CTRL_VM: fault stall mode, VID enable */
++	__asm__ volatile("dsb sy" ::: "memory");
++	r[0] = ctrl | 1u;			/* CTRL_MMU_ENABLE, block cleared */
++	__asm__ volatile("dsb sy" ::: "memory");
++	STP("SWEET AOC IOMMU: page table at %#llx, enabled (no_block_mode %d)\n", pt, noblock);
++	st_aoc_iommu_dump("after");
++}
+ static int st_fb_pass;	/* patch 0493: 0 = no feedback, 1 = VMON/IMON feedback on */
+ static const int16_t st_sine1k[48] = {
+ 	0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2030, 2048, 2030, 1978, 1892, 1774, 1625, 1448, 1247, 1024, 784, 530,
+@@ -931,7 +1013,7 @@
+ 		int volup = 0;
+ 		/* patch 0497: 2 s segments, recorded by a microphone next to the phone: 0 silence, 1 sine, 2 square (amp RX slots 0/1 as
+ 		 * mixer_paths.xml), 3-8 sine with both amps on ASPRX1 slot 2..7 */
+-		int dur = st_amp_play ? 19000 : 3000;
++		int dur = st_amp_play ? 7000 : 3000;	/* patch 0498: silence, sine, square */
+ 		int var = 0;
+ 		st_ring_static = 0;
+ 		st_sq = 0;
+@@ -949,7 +1031,7 @@
+ 			}
+ 			if (st_amp_play) {
+ 				uint32_t played = (dn[4] - rx0) / (2u * 192000u);
+-				if (played >= 9) {
++				if (played >= 3) {
+ 					break;
+ 				}
+ 				if ((int)played != var) {
+@@ -976,6 +1058,7 @@
+ 				printf("SWEET AOC PLAY: t %d ms rx %u (+%u) tx %u\n", ms, dn[4], dn[4] - rx0, dn[3]);
+ 			}
+ 		}
++		st_aoc_iommu_dump("after play");
+ 		uint64_t ns = 0;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+ 		STP("SWEET AOC PLAY: fed %llu bytes, AoC read %u bytes in %llu ms (192000 B/s = 48 kHz s16 stereo)\n", total, dn[4] - rx0,
+@@ -1535,6 +1618,13 @@
+ 							}
+ 						}
+ 						if (play != 0 && n == 9 && pb0 >= 0) {
++							uint32_t im = 0;
++							PE_parse_boot_argn("sweetaociommu", &im, sizeof(im));
++							if (im != 0) {
++								st_aoc_iommu_enable();
++							} else {
++								st_aoc_iommu_dump("read-only");
++							}
+ 							st_fb_pass = 0;
+ 							st_aoc_play_test(sw, soff, ssz, oc, pb0);
+ 

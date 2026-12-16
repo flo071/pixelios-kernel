@@ -493,3 +493,9 @@ The recording holds sound only in the first 6 s (amp RX slots 0/1): silence, sin
 loop (autocorrelation 0.97 at 80 ms and 160 ms) - the ring length - independent of the data written. RX slots 2-7 are silent.
 The AoC audio DMA therefore reads a ring-sized buffer from another address. The AoC sees its carveout at 0x98000000 through its
 IOMMU (sysmmu@1A090000), which Linux maps from the aoc.bin image table (aoc.c:1229-1283) and the port never set up. Patch 0498.
+
+## Patch 0498: AoC IOMMU (run tr38)
+
+The kernel panicked with "Unhandled implementation specific error" (SError) right after the service list, i.e. at the first
+read-only dump of the AoC sysmmu registers, before any write. Patch 0499 prints the CMU_AOC gates of the sysmmu and reads its
+registers one at a time.
