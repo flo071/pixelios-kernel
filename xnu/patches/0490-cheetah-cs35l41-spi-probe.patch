@@ -1,0 +1,298 @@
+Cheetah audio: CS35L41 speaker amplifiers, SPI bring-up and identification (boot-arg sweetamp=1, called from the AoC test path).
+Sets up PERIC0 USI7 (spi@10960000) clock, USI mode and pins like the touch bus, pulses both amp resets (low 3 ms, high), then
+reads IRQ1_STATUS4/STATUS3, DEVID and REVID of the left and right amp. Constants and their sources are in the header comment of
+bsd/dev/sweet_amp.c. Only register reads go to the amps. Not independently reviewed (local wip, rule 8).
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -132,6 +132,7 @@
+ bsd/dev/sweet_exitlog.c		standard
+ bsd/dev/sweet_probe.c		standard
+ bsd/dev/sweet_trusty.c		standard
++bsd/dev/sweet_amp.c		standard
+ bsd/dev/sweet_vendorfw.c	standard
+ bsd/dev/sweet_wlan_en0.c			standard
+ bsd/dev/sweet_wlan_a80211.c			standard
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -89,6 +89,7 @@
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern void *sweet_phys_map_wc(uint64_t pa, uint64_t len, void **handle);	/* SweetCPU.cpp (patch 0483) */
+ extern void sweet_phys_unmap(void *handle);
++extern void sweet_amp_probe(void);	/* sweet_amp.c (patch 0490) */
+ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
+ extern uint64_t mach_absolute_time(void);
+ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+@@ -1411,6 +1412,12 @@
+ 						/* Patch 0489: speaker path test, boot-arg sweetaocplay=1 */
+ 						uint32_t play = 0;
+ 						PE_parse_boot_argn("sweetaocplay", &play, sizeof(play));
++						/* Patch 0490: CS35L41 identification over SPI first, boot-arg sweetamp=1 */
++						uint32_t amp = 0;
++						PE_parse_boot_argn("sweetamp", &amp, sizeof(amp));
++						if (amp != 0) {
++							sweet_amp_probe();
++						}
+ 						if (play != 0 && n == 9 && pb0 >= 0) {
+ 							st_aoc_play_test(sw, soff, ssz, oc, pb0);
+ 							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -0,0 +1,257 @@
++/*
++ * Cheetah (Pixel 7 Pro) CS35L41 speaker amplifiers: SPI access and identification (xnu patch 0490).
++ *
++ * Bus: spi@10960000 = PERIC0 USI7 (DTS: clocks <0x74 0x537 0x74 0x51c> = VDOUT_CLK_PERIC0_USI7_USI 1335, GATE_PERIC0_TOP0_USI7_USI
++ * 1308, gs201.h CLK_PERIC0_BASE 1300; samsung,usi-phandle syscon@10821000 + samsung,usi-offset 0x18; swap-mode only affects 16/32-bit
++ * words, spi-s3c64xx.c:808-835, so 0 for byte transfers; spi-feedback-delay 1). Clock: PLL_CON0_MUX_CLKCMU_PERIC0_USI7_USI_USER
++ * 0x108006b0 select bit 4 cleared = OSCCLK, DIV_CLK_PERIC0_USI7_USI 0x10801828 ratio field [3:0] (cal-if/gs201 cmucal-sfr.c:45,
++ * 571, 962, 5696-5697, 6642-6643); ratio 5 as the touch bus (slow SCK, well under the 25 MHz spi-max-frequency).
++ * Pins (pinctrl-gs201.c:59-62 bank_type_6 CON +0 4 bit, DAT +4, PUD +8; PERIC0 pinctrl 0x10840000: gpp14 +0x1c0, gpp17 +0x220;
++ * PERIC1 0x10C40000: gpp22 +0x40, gpp25 +0xa0): gpp14-0/1/2 function 3 spi7 clk/mosi/miso (DTS spi7-bus), miso pull 1
++ * (cs35l41-miso); chip selects are cs-gpios gpp14-3 (left, cs35l41@0) and gpp22-1 (right, cs35l41@1), driven as GPIO outputs;
++ * resets gpp17-1 (left) and gpp25-2 (right), reset-gpios flags 0 (active high in Linux: value 1 = out of reset).
++ * Supplies: VA = S2MPG13 BUCKA, VP = V_SYS dummy, both regulator-always-on in the DTS; not touched here.
++ * Protocol (kernel/google-modules/amplifiers cs35l41-spi.c:33-47): 32-bit big-endian register, 16 pad bits, 32-bit big-endian
++ * value; regmap's default SPI read flag sets bit 7 of the first byte. Probe order (cs35l41.c:4154-4260): reset low >= 2 ms, high,
++ * 2 ms, poll IRQ1_STATUS4 (0x1001c) for OTP_BOOT_DONE (bit 1), check IRQ1_STATUS3 (0x10018) bit 31 OTP_BOOT_ERR, read DEVID (0x0,
++ * 0x35a40 or 0x35b40) and REVID (0x4). Only register reads are sent to the amps by this patch.
++ * Not independently reviewed (local wip, rule 8).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <mach/vm_param.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void IOSleep(unsigned int);
++extern void IODelay(unsigned int);
++void sweet_amp_probe(void);
++int sweet_amp_read(int amp, uint32_t reg, uint32_t *val);
++
++#define AMP_SPI_PA    0x10960000u
++#define AMP_USI_PA    0x10821018u
++#define AMP_MUX_PA    0x108006b0u
++#define AMP_DIV_PA    0x10801828u
++#define GPP14_PA      0x108401c0u
++#define GPP17_PA      0x10840220u
++#define GPP22_PA      0x10c40040u
++#define GPP25_PA      0x10c400a0u
++
++#define SPI_CH_CFG      0x00u
++#define SPI_MODE_CFG    0x08u
++#define SPI_CS_REG      0x0cu
++#define SPI_INT_EN      0x10u
++#define SPI_STATUS      0x14u
++#define SPI_TX_DATA     0x18u
++#define SPI_RX_DATA     0x1cu
++#define SPI_PACKET_CNT  0x20u
++#define SPI_PENDING_CLR 0x24u
++#define SPI_SWAP_CFG    0x28u
++#define SPI_FB_CLK      0x2cu
++#define SPI_USI_CON     0xc4u
++#define CH_SW_RST       (1u << 5)
++#define CH_ON           3u
++#define MODE_TRAILCNT   (0x3ffu << 19)
++#define PKT_EN          (1u << 16)
++#define RX_LVL(v)       (((v) >> 15) & 0x1ffu)
++
++static volatile uint32_t *a_spi, *a_usi, *a_mux, *a_div, *a_p14, *a_p17, *a_p22, *a_p25;
++static int a_ready;
++
++static volatile uint32_t *
++amap(uint64_t pa)
++{
++	uint64_t base = pa & ~(uint64_t)PAGE_MASK;
++	vm_offset_t va = ml_io_map((vm_offset_t)base, PAGE_SIZE);
++	return va ? (volatile uint32_t *)(va + (pa - base)) : NULL;
++}
++
++static inline uint32_t rd(volatile uint32_t *b, uint32_t off) { return b[off / 4]; }
++static inline void wr(volatile uint32_t *b, uint32_t off, uint32_t v) { b[off / 4] = v; }
++
++static void
++pin_con(volatile uint32_t *bank, int pin, uint32_t fn)
++{
++	bank[0] = (bank[0] & ~(0xfu << (4 * pin))) | (fn << (4 * pin));
++}
++
++static void
++pin_dat(volatile uint32_t *bank, int pin, int v)
++{
++	bank[1] = (bank[1] & ~(1u << pin)) | ((v ? 1u : 0u) << pin);
++}
++
++static void
++pin_pud(volatile uint32_t *bank, int pin, uint32_t v)
++{
++	bank[2] = (bank[2] & ~(0xfu << (4 * pin))) | (v << (4 * pin));
++}
++
++static void
++cs(int amp, int active)
++{
++	if (active) {
++		if (amp == 0) {
++			pin_dat(a_p14, 3, 0);
++		} else {
++			pin_dat(a_p22, 1, 0);
++		}
++		IODelay(2);
++		wr(a_spi, SPI_CS_REG, 0);
++	} else {
++		wr(a_spi, SPI_CS_REG, 1);
++		if (amp == 0) {
++			pin_dat(a_p14, 3, 1);
++		} else {
++			pin_dat(a_p22, 1, 1);
++		}
++	}
++}
++
++static void
++spi_flush(void)
++{
++	wr(a_spi, SPI_PACKET_CNT, 0);
++	wr(a_spi, SPI_CH_CFG, rd(a_spi, SPI_CH_CFG) & ~CH_ON);
++	wr(a_spi, SPI_CH_CFG, rd(a_spi, SPI_CH_CFG) | CH_SW_RST);
++	for (int n = 0; n < 200 && RX_LVL(rd(a_spi, SPI_STATUS)); n++) {
++		(void)rd(a_spi, SPI_RX_DATA);
++	}
++	wr(a_spi, SPI_CH_CFG, rd(a_spi, SPI_CH_CFG) & ~CH_SW_RST);
++}
++
++static int
++spi_burst(const uint8_t *tx, uint8_t *rx, unsigned len)
++{
++	int n;
++	spi_flush();
++	wr(a_spi, SPI_PACKET_CNT, len | PKT_EN);
++	for (unsigned i = 0; i < len; i++) {
++		wr(a_spi, SPI_TX_DATA, tx[i]);
++	}
++	wr(a_spi, SPI_CH_CFG, rd(a_spi, SPI_CH_CFG) | CH_ON);
++	for (n = 0; n < 20000 && RX_LVL(rd(a_spi, SPI_STATUS)) < len; n++) {
++		IODelay(1);
++	}
++	if (n >= 20000) {
++		wr(a_spi, SPI_CH_CFG, rd(a_spi, SPI_CH_CFG) & ~CH_ON);
++		return -1;
++	}
++	for (unsigned i = 0; i < len; i++) {
++		uint32_t d = rd(a_spi, SPI_RX_DATA);
++		rx[i] = (uint8_t)d;
++	}
++	wr(a_spi, SPI_CH_CFG, rd(a_spi, SPI_CH_CFG) & ~CH_ON);
++	wr(a_spi, SPI_PACKET_CNT, 0);
++	return 0;
++}
++
++int
++sweet_amp_read(int amp, uint32_t reg, uint32_t *val)
++{
++	uint8_t tx[10] = { (uint8_t)((reg >> 24) | 0x80u), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg, 0, 0, 0, 0, 0, 0 };
++	uint8_t rx[10] = { 0 };
++	if (!a_ready) {
++		return -2;
++	}
++	cs(amp, 1);
++	int r = spi_burst(tx, rx, sizeof(tx));
++	cs(amp, 0);
++	*val = ((uint32_t)rx[6] << 24) | ((uint32_t)rx[7] << 16) | ((uint32_t)rx[8] << 8) | rx[9];
++	return r;
++}
++
++static int
++wait_clear(volatile uint32_t *r, uint32_t mask)
++{
++	for (int n = 0; n < 1000; n++) {
++		if (!(*r & mask)) {
++			return 1;
++		}
++		IODelay(1);
++	}
++	return 0;
++}
++
++void
++sweet_amp_probe(void)
++{
++	a_spi = amap(AMP_SPI_PA);
++	a_usi = amap(AMP_USI_PA);
++	a_mux = amap(AMP_MUX_PA);
++	a_div = amap(AMP_DIV_PA);
++	a_p14 = amap(GPP14_PA);
++	a_p17 = amap(GPP17_PA);
++	a_p22 = amap(GPP22_PA);
++	a_p25 = amap(GPP25_PA);
++	if (!a_spi || !a_usi || !a_mux || !a_div || !a_p14 || !a_p17 || !a_p22 || !a_p25) {
++		printf("SWEET AMP: ml_io_map failed\n");
++		return;
++	}
++	printf("SWEET AMP: before: usi %#x mux %#x div %#x spi ch %#x mode %#x | gpp14 con %#x dat %#x pud %#x | gpp17 con %#x dat %#x | "
++	    "gpp22 con %#x dat %#x | gpp25 con %#x dat %#x\n", *a_usi, *a_mux, *a_div, rd(a_spi, SPI_CH_CFG), rd(a_spi, SPI_MODE_CFG),
++	    a_p14[0], a_p14[1], a_p14[2], a_p17[0], a_p17[1], a_p22[0], a_p22[1], a_p25[0], a_p25[1]);
++	IOSleep(150);
++	/* chip selects inactive (high) before they become outputs; spi7 bus pins */
++	pin_dat(a_p14, 3, 1);
++	pin_con(a_p14, 3, 1);
++	pin_dat(a_p22, 1, 1);
++	pin_con(a_p22, 1, 1);
++	pin_con(a_p14, 0, 3);
++	pin_con(a_p14, 1, 3);
++	pin_con(a_p14, 2, 3);
++	pin_pud(a_p14, 2, 1);
++	/* resets: low >= 2 ms, then high (cs35l41.c:4210-4222) */
++	pin_dat(a_p17, 1, 0);
++	pin_con(a_p17, 1, 1);
++	pin_dat(a_p25, 2, 0);
++	pin_con(a_p25, 2, 1);
++	IOSleep(3);
++	pin_dat(a_p17, 1, 1);
++	pin_dat(a_p25, 2, 1);
++	IOSleep(3);
++	/* clock and engine (as the touch bus, sweet_touch_tcm.c hw_init) */
++	*a_mux &= ~(1u << 4);
++	if (!wait_clear(a_mux, 1u << 16)) {
++		printf("SWEET AMP: clock mux busy\n");
++		return;
++	}
++	*a_div = (*a_div & ~0xfu) | 5u;
++	if (!wait_clear(a_div, 1u << 16)) {
++		printf("SWEET AMP: clock divider busy\n");
++		return;
++	}
++	*a_usi = (*a_usi & ~7u) | 2u;
++	wr(a_spi, SPI_USI_CON, 0);
++	IODelay(10);
++	wr(a_spi, SPI_CS_REG, 1);
++	wr(a_spi, SPI_INT_EN, 0);
++	wr(a_spi, SPI_MODE_CFG, 0);
++	wr(a_spi, SPI_PACKET_CNT, 0);
++	wr(a_spi, SPI_PENDING_CLR, 0x1e);
++	wr(a_spi, SPI_PENDING_CLR, 0);
++	wr(a_spi, SPI_SWAP_CFG, 0);
++	wr(a_spi, SPI_CH_CFG, 0);
++	wr(a_spi, SPI_FB_CLK, 1);
++	wr(a_spi, SPI_MODE_CFG, MODE_TRAILCNT);
++	spi_flush();
++	a_ready = 1;
++	for (int amp = 0; amp < 2; amp++) {
++		uint32_t s4 = 0, s3 = 0, id = 0, rev = 0;
++		int t, r = 0;
++		for (t = 0; t < 100; t++) {
++			r = sweet_amp_read(amp, 0x1001c, &s4);
++			if (r == 0 && (s4 & 2u) && s4 != 0xffffffffu) {
++				break;
++			}
++			IOSleep(1);
++		}
++		sweet_amp_read(amp, 0x10018, &s3);
++		sweet_amp_read(amp, 0x0, &id);
++		sweet_amp_read(amp, 0x4, &rev);
++		printf("SWEET AMP: %s amp: spi rc %d, IRQ1_STATUS4 %#x after %d ms, STATUS3 %#x, DEVID %#x (%s), REVID %#x\n",
++		    amp == 0 ? "left" : "right", r, s4, t, s3, id, (id == 0x35a40 || id == 0x35b40) ? "CS35L41" : "unexpected", rev);
++		IOSleep(150);
++	}
++}

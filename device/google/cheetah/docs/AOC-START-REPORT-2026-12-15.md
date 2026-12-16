@@ -436,3 +436,10 @@ unbind were all answered within 1 ms with reply 0 (the AoC echoes the command). 
 audio_playback0 ring at a steady rate: about 107 000 bytes per 500 ms log step, 657 216 bytes during the feed loop (the loop's
 IODelay timing runs long, so this is consistent with 192 000 B/s = 48 kHz s16 stereo). The ring ended drained (tx = rx = 672 576).
 The amplifiers were not set up, so there was no sound; the AoC side of playback works.
+
+## Patch 0490: CS35L41 identification over SPI (run tr30, cycle-20261216T091816Z)
+
+State left by the bootloader: USI7 mode 0 (not configured), clock mux 0x10 (bit 4 set, not OSCCLK), divider 0, gpp14/gpp17/gpp22
+unconfigured (CON 0), gpp25 CON 0x22 DAT 0x3. After the bring-up in sweet_amp.c both amps answered on the first read:
+IRQ1_STATUS4 0x3 (OTP_BOOT_DONE), IRQ1_STATUS3 0x20000000 (OTP_BOOT_ERR clear), DEVID 0x35a40 (CS35L41), REVID 0xb2 (rev B2,
+so the B2 errata table applies). The AoC playback test in the same run behaved as in tr29.
