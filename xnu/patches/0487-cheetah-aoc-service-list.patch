@@ -1,0 +1,47 @@
+Cheetah audio, AoC: once the AoC is up (run tr26: control-block magic 0xa0c00a0c after 290 ms, 0x52 services of 0x5c bytes), print
+the firmware name and the name of every AoC IPC service (layout from kernel/google-modules/aoc-ipc 13f1816
+aoc_ipc_core_internal.h:44-98). Read-only. Not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -1050,6 +1050,40 @@
+ 		STP("SWEET AOC: control block word after %d ms: %#x (%s)\n", t * 10, w, (w == AOC_PARAM_MAGIC || w == 0) ? "unchanged: AoC not up" : "AoC up");
+ 		if (w != AOC_PARAM_MAGIC && w != 0) {
+ 			STP("SWEET AOC: control block +0..+28: %08x %08x %08x %08x %08x %08x %08x %08x\n", cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]);
++			/* Patch 0487: list the AoC services (aoc_ipc 13f1816 aoc_ipc_core_internal.h:44-98: control block {magic, fw_version,
++			 * hw_version, status, u64 features, services, service_size, services_offset, fw_version_name[48], hw_version_name[48]};
++			 * service i at ipc_base + services_offset + i * service_size, name[32] first). Read-only, write-combine window. */
++			uint32_t nsv = cb[6], ssz = cb[7], soff = cb[8];
++			char fwn[49];
++			for (int i = 0; i < 48; i++) {
++				fwn[i] = ((volatile char *)cb)[36 + i];
++			}
++			fwn[48] = 0;
++			STP("SWEET AOC: firmware \"%s\" status %#x: %u services of %u bytes at +%#x\n", fwn, cb[3], nsv, ssz, soff);
++			if (nsv > 0 && nsv <= 256 && ssz >= 32 && ssz <= 256 && soff < 0x10000 && soff + nsv * ssz <= 0x40000) {
++				void *swh = NULL;
++				volatile char *sw = (volatile char *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off, 0x40000, &swh);
++				if (sw != NULL) {
++					for (uint32_t i = 0; i < nsv; i += 4) {
++						char nm[4][33];
++						for (int k = 0; k < 4; k++) {
++							nm[k][0] = 0;
++							if (i + k < nsv) {
++								for (int c = 0; c < 32; c++) {
++									char ch = sw[soff + (i + k) * ssz + c];
++									nm[k][c] = (ch >= 0x20 && ch < 0x7f) ? ch : 0;
++									if (ch == 0) {
++										break;
++									}
++								}
++								nm[k][32] = 0;
++							}
++						}
++						STP("SWEET AOC: svc %u-%u: %s | %s | %s | %s\n", i, i + 3, nm[0], nm[1], nm[2], nm[3]);
++					}
++					sweet_phys_unmap(swh);
++				}
++			}
+ 			volatile uint32_t *req = (volatile uint32_t *)ml_io_map(AOC_REQ_PA, PAGE_SIZE);
+ 			if (req != NULL) {
+ 				req[0] = 0;	/* aoc.c:1335: release the request once online */

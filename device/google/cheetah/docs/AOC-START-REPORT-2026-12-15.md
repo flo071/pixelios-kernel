@@ -414,3 +414,9 @@ Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This inv
   not filtered (unverified).
 - **Next:** check that the AoC firmware has booted (its control block or mailboxes), then the AoC IPC channels for audio, then the
   CS35L41 amplifiers.
+
+## Patch 0487: service list (run tr27, cycle-20261216T083527Z)
+
+The AoC reports firmware `AOC sha: 003f22c5...`, status 0, 82 services of 92 bytes at control block + 0xc0. Index 9 is
+`audio_output_control`, 11 `audio_input_control`, 24-30 `audio_playback0`-`6`, 57-60 `audio_capture0`-`3` (full list in the run
+log). These are the services the Linux ALSA driver (kernel/google-modules/aoc alsa/) uses for speaker playback and mic capture.
