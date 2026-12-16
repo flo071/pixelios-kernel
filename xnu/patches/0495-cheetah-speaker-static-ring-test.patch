@@ -1,0 +1,74 @@
+Cheetah audio: static ring test. Run tr34 showed no ASP format variant gives a tone; since a periodic signal stays periodic under
+any per-sample format error, the noise more likely comes from the ring feeding (data overwritten before the AoC has played it).
+The ring now holds exactly 80 periods of the 1 kHz sine and only tx/wp are advanced (the data is never rewritten, as for mmap
+playback, aoc_alsa_pcm.c:620-628), then 20 periods of a 250 Hz square the same way, then the old write-while-playing sine;
+3 s each, amps at 0 dB in the original dsp_a NB_NF format. Writes amp registers; not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -743,6 +743,7 @@
+  * and 578-600 (reset the write pointer to the ring start); the ring is not push, so no doorbell (aoc_service_core.c:194-195).
+  */
+ static int st_seg_on;		/* patch 0492 */
++static int st_ring_static;	/* patch 0495: advance tx/wp without writing (the ring holds whole periods, as mmap playback) */
+ static uint64_t st_seg_frames;
+ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+ extern void sweet_amp_volume(uint32_t vol);	/* sweet_amp.c (patch 0492) */
+@@ -795,7 +796,7 @@
+ 	uint32_t n = want < room ? want : room;
+ 	n &= ~3u;	/* whole stereo frames */
+ 	uint32_t wp = dn[5];
+-	for (uint32_t i = 0; i < n; i += 4) {
++	for (uint32_t i = 0; i < n && !st_ring_static; i += 4) {
+ 		/* patch 0492: segmented test signal when st_seg_on: 3 s each of silence, 1 kHz sine, 250 Hz square, 1 kHz sine */
+ 		int16_t v = st_sine1k[*phase];
+ 		*phase = (*phase + 1) % 48;
+@@ -915,8 +916,12 @@
+ 		}
+ 		uint64_t t0 = mach_absolute_time();
+ 		int volup = 0;
+-		int dur = st_amp_play ? 14000 : 3000;	/* patch 0494: four 3 s format variants */
++		int dur = st_amp_play ? 11000 : 3000;	/* patch 0495: static sine, static square, fed sine, 3 s each */
+ 		int var = 0;
++		st_ring_static = st_amp_play;
++		if (st_amp_play) {
++			printf("SWEET AOC PLAY: segment 0: static ring, 80 periods of the 1 kHz sine\n");
++		}
+ 		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
+@@ -927,17 +932,27 @@
+ 			}
+ 			if (st_amp_play) {
+ 				uint32_t played = (dn[4] - rx0) / (3u * 192000u);
+-				if (played >= 4) {
++				if (played >= 3) {
+ 					break;
+ 				}
+ 				if ((int)played != var) {
+ 					var = (int)played;
+-					sweet_amp_off();
+-					total += st_ring_feed(dn, ring, &phase, rsz);
+-					sweet_amp_format(var);
+-					sweet_amp_clear();
+-					sweet_amp_on();
+-					total += st_ring_feed(dn, ring, &phase, rsz);
++					if (var == 1) {
++						/* 20 periods of a 250 Hz square (192 frames), peak 2048, written once */
++						for (uint32_t f = 0; f < rsz / 4; f++) {
++							int16_t v = ((f % 192u) < 96u) ? 2048 : -2048;
++							ring[4 * f] = (uint8_t)v;
++							ring[4 * f + 1] = (uint8_t)((uint16_t)v >> 8);
++							ring[4 * f + 2] = (uint8_t)v;
++							ring[4 * f + 3] = (uint8_t)((uint16_t)v >> 8);
++						}
++						__asm__ volatile("dsb sy" ::: "memory");
++						printf("SWEET AOC PLAY: segment 1: static ring, 250 Hz square\n");
++					} else {
++						st_ring_static = 0;
++						phase = (dn[5] / 4u) % 48u;
++						printf("SWEET AOC PLAY: segment 2: sine written while playing (as tr31-tr34)\n");
++					}
+ 				}
+ 			}
+ 			if (st_amp_play && ms % 50 == 0) {

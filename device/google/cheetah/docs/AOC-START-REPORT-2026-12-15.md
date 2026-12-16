@@ -471,3 +471,10 @@ output follows the signal but is garbled: a frame format mismatch is the next su
 dsp_a NB_NF, dsp_a SCLK inverted, dsp_a LRCLK inverted and i2s NB_NF were audibly different but all noise, none a tone. A wrong
 per-sample format keeps a periodic input periodic (a distorted tone or buzz), so the time structure is broken before the amps:
 next suspect is the ring feeding (patch 0495).
+
+## Patch 0495: static ring (run tr35)
+
+Static sine ring, static square ring and the write-while-playing sine all sounded like stuttering noise; only at the very end of
+the third segment, after the feeder stopped, a short clean high tone was heard and then silence. The static segments advanced
+tx/wp to keep the ring full as well, so the common factor is a ring kept full to the last byte (wp == rp). Patch 0496 keeps it at
+most half full.
