@@ -478,3 +478,11 @@ Static sine ring, static square ring and the write-while-playing sine all sounde
 the third segment, after the feeder stopped, a short clean high tone was heard and then silence. The static segments advanced
 tx/wp to keep the ring full as well, so the common factor is a ring kept full to the last byte (wp == rp). Patch 0496 keeps it at
 most half full.
+
+## Patch 0496: ring at most half full (run tr36, rerun tr36b recorded)
+
+Still heard as stutter. The AoC kept pulling 192 000 B/s with the ring at most half full. A recording with the laptop microphone
+(tr36b, phone next to the laptop) holds 6 s of sound; the sine part (0-3 s) and the square part (3-6 s) have nearly the same
+spectrum: lines 12.5 Hz apart (the 80 ms ring length), strongest near 950, 1012, 3388 and 5488 Hz, nothing at 1000 Hz or at the
+250 Hz square's odd harmonics. So the speaker output does not follow the ring data. Patch 0497 sweeps silence / sine / square and
+the amp RX slot.

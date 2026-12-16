@@ -1,0 +1,72 @@
+Cheetah audio: keep the playback ring at most half full. In runs tr31-tr35 the feeder filled the 15360-byte ring to the last byte
+on every pass (wp == rp); the speaker stuttered (noise) as long as the ring was kept full, and a clean 1 kHz tone was heard only in
+the last ~80 ms after feeding stopped, when the AoC drained the ring alone. The feeder now keeps at most half the ring (40 ms)
+queued, as period-wise ALSA playback does. Test: 3 s of the fed 1 kHz sine, then 3 s of a fed 250 Hz square, amps at 0 dB.
+Writes amp registers; not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -743,6 +743,8 @@
+  * and 578-600 (reset the write pointer to the ring start); the ring is not push, so no doorbell (aoc_service_core.c:194-195).
+  */
+ static int st_seg_on;		/* patch 0492 */
++static int st_sq;	/* patch 0496: feed a 250 Hz square instead of the sine */
++static uint32_t st_sq_n;
+ static int st_ring_static;	/* patch 0495: advance tx/wp without writing (the ring holds whole periods, as mmap playback) */
+ static uint64_t st_seg_frames;
+ extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+@@ -792,7 +794,10 @@
+ {
+ 	uint32_t sz = dn[1];
+ 	uint32_t used = dn[3] - dn[4];
+-	uint32_t room = used >= sz ? 0 : sz - used;
++	/* patch 0496: keep the ring at most half full. Filled to the last byte, wp == rp and the AoC reader stutters (runs tr31-tr35:
++	 * noise while the ring was kept full, a clean tone in the last ~80 ms after the feeding stopped). */
++	uint32_t lim = sz / 2;
++	uint32_t room = used >= lim ? 0 : lim - used;
+ 	uint32_t n = want < room ? want : room;
+ 	n &= ~3u;	/* whole stereo frames */
+ 	uint32_t wp = dn[5];
+@@ -800,6 +805,9 @@
+ 		/* patch 0492: segmented test signal when st_seg_on: 3 s each of silence, 1 kHz sine, 250 Hz square, 1 kHz sine */
+ 		int16_t v = st_sine1k[*phase];
+ 		*phase = (*phase + 1) % 48;
++		if (st_sq) {
++			v = ((st_sq_n++ % 192u) < 96u) ? 2048 : -2048;
++		}
+ 		if (st_seg_on) {
+ 			uint32_t seg = (uint32_t)(st_seg_frames / 144000u);
+ 			if (seg == 0 || seg >= 4) {
+@@ -916,11 +924,12 @@
+ 		}
+ 		uint64_t t0 = mach_absolute_time();
+ 		int volup = 0;
+-		int dur = st_amp_play ? 11000 : 3000;	/* patch 0495: static sine, static square, fed sine, 3 s each */
++		int dur = st_amp_play ? 8000 : 3000;	/* patch 0496: fed sine, then fed square, 3 s each, ring at most half full */
+ 		int var = 0;
+-		st_ring_static = st_amp_play;
++		st_ring_static = 0;
++		st_sq = 0;
+ 		if (st_amp_play) {
+-			printf("SWEET AOC PLAY: segment 0: static ring, 80 periods of the 1 kHz sine\n");
++			printf("SWEET AOC PLAY: segment 0: 1 kHz sine, ring at most half full\n");
+ 		}
+ 		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+@@ -932,12 +941,15 @@
+ 			}
+ 			if (st_amp_play) {
+ 				uint32_t played = (dn[4] - rx0) / (3u * 192000u);
+-				if (played >= 3) {
++				if (played >= 2) {
+ 					break;
+ 				}
+ 				if ((int)played != var) {
+ 					var = (int)played;
+ 					if (var == 1) {
++						st_sq = 1;
++						printf("SWEET AOC PLAY: segment 1: 250 Hz square, ring at most half full\n");
++					} else if (0) {
+ 						/* 20 periods of a 250 Hz square (192 frames), peak 2048, written once */
+ 						for (uint32_t f = 0; f < rsz / 4; f++) {
+ 							int16_t v = ((f % 192u) < 96u) ? 2048 : -2048;
