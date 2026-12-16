@@ -1,0 +1,25 @@
+Cheetah audio: stream changing data on the working entry point. Run tr52 (patch 0512): entry point 1 plays the static 750 Hz ring
+cleanly. With sweetaocep != 0 the ring is no longer static: 2 s silence, 2 s 750 Hz sine, 2 s 250 Hz square, written as the AoC
+reads (ring at most half full, patch 0496). The recording must follow the segments; the log shows the AoC's read rate.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -1197,7 +1197,8 @@
+ 			dur = 9000;	/* patch 0506: three 3 s generator segments */
+ 		}
+ 		int var = 0;
+-		st_ring_static = st_amp_play;	/* patch 0501: static sine ring for the whole test */
++		st_ring_static = st_amp_play && st_ep == 0;	/* patch 0501: static sine ring for the whole test; patch 0513: streaming
++								 * (silence, sine, square written as played) on the working entry points */
+ 		st_sq = 0;
+ 		st_zero = st_siggen != 0;
+ 		if (st_amp_play && !st_siggen) {
+@@ -1234,7 +1235,7 @@
+ 					if (var >= 3) {
+ 						sweet_amp_rxslot(var - 1, var - 1);
+ 					}
+-					printf("SWEET AOC PLAY: segment %d: %s\n", var, var == 1 ? "1 kHz sine" : var == 2 ? "250 Hz square" :
++					printf("SWEET AOC PLAY: segment %d: %s\n", var, var == 1 ? "750 Hz sine" : var == 2 ? "250 Hz square" :
+ 					    "1 kHz sine, amps on another RX slot");
+ 				}
+ 			}

@@ -585,3 +585,12 @@ audio_playback1 (ring 16384 bytes at ipc +0xec000) and entry point 1. Result, la
 point playing 1 ms blocks from somewhere other than the ring. Open: the AoC's rx advanced about 213 000 B/s during the static-ring
 test (more than 192 000); the next run streams changing data (silence, sine, square) to check pacing and that the sound follows
 the data.
+
+## Patch 0513: streaming on entry point 1 (run tr53, recorded)
+
+Data written as the AoC reads (ring at most half full). The recording follows the data: about 3.75 s of 750 Hz sine (99 % of the
+energy, level constant within +-7 % in 4 ms windows, phase continuous within 0.044 rad per 20 ms, no measurable drift, i.e.
+gapless at 48 kHz), then the 250 Hz square (odd harmonics 250/750/1250 Hz, the small speaker attenuates 250 Hz), switching
+exactly at the data change. The intended 2 s of silence before the sine was not written (st_zero stays 0 outside SIGGEN since
+patch 0506), so segment 0 played the sine as well. The loop's "t ms" counter runs slow (each 5 ms step takes longer), which
+explains the apparent 213 000 B/s; the phase measurement shows the real rate is 48 kHz. Speaker playback from the AP works.
