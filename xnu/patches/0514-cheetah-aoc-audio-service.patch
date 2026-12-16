@@ -1,0 +1,479 @@
+Cheetah audio: SweetAoCAudio, the built-in speaker as an IOKit service for the PixOSAudio AudioServerPlugIn (boot-arg
+sweetaocaudio=1). Runs tr52/tr53 (patches 0512/0513) proved the path: s16 stereo 48 kHz PCM in the audio_playback1 ring, entry
+point 1 bound to SINK_SPEAKER, the CS35L41 amps on, plays clean and gapless.
+- bsd/dev/sweet_trusty.c: after the AoC IPC is up the boot keeps the control-area mapping and records audio_playback1 and the
+  control service; sweet_aoc_spk_start / _write / _stop send the same commands as the test (EP_SETUP, EP_SETUP2, BIND2, SOURCE;
+  amps on after the source, off before it stops), write into the ring with wrap (ring at most 3/4 full, the rest is counted as
+  dropped) and report the bytes the AoC has read. One IOLock; runtime calls are quiet (STP neither prints nor sleeps then).
+- iokit/Kernel/arm/SweetAoCAudio.cpp: IOResources-matched service and a user client (one open; root or mediaserverd):
+  0 start, 1 write (<= 4096 bytes), 2 stop, 3 status. Closing the client stops the speaker.
+Unreviewed hardware path: local wip only (rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -103,7 +103,8 @@
+ 
+ /* run tr2 (cycle-20261215T225315Z): the USB log dropped about half of a burst of lines; space them, and let a watcher thread
+  * report the step and the last std call so that a hang inside an SMC is visible. */
+-#define STP(...) do { printf(__VA_ARGS__); IOSleep(150); } while (0)
++static int st_quiet;	/* patch 0514: runtime speaker calls (SweetAoCAudio) print nothing and do not sleep */
++#define STP(...) do { if (!st_quiet) { printf(__VA_ARGS__); IOSleep(150); } } while (0)
+ static volatile uint32_t st_step, st_last_nr, st_done;
+ static volatile int32_t st_last_ret;
+ 
+@@ -1284,6 +1285,218 @@
+ }
+ 
+ 
++/*
++ * Patch 0514: runtime speaker API for the SweetAoCAudio IOKit service (boot-arg sweetaocaudio=1), the AP side of the built-in
++ * speaker as the PixOSAudio AudioServerPlugIn uses it. Same commands as the working test (patches 0512/0513, runs tr52/tr53):
++ * entry point 1 / audio_playback1 (Linux's normal playback device 1; device 0 is the AAudio MMAP service), EP_SETUP s16 stereo
++ * 48 kHz mode 0, EP_SETUP2 ring size / quarter, BIND2 -> SINK_SPEAKER 0, SOURCE on; the CS35L41 amps on after the source runs
++ * (patch 0491 order). Writes follow aoc_ipc_core.c:185-210 / 53-65 (copy at wp with wrap, then tx += n, wp = (wp + n) % size),
++ * the ring kept at most 3/4 full. One lock serialises start, write and stop. The control-area mapping of the boot is kept.
++ */
++int sweet_aoc_spk_ready(void);
++int sweet_aoc_spk_start(void);
++int sweet_aoc_spk_write(const uint8_t *pcm, uint32_t len, uint64_t *played, uint32_t *queued);
++void sweet_aoc_spk_stop(void);
++static volatile char *sa_sw;
++static uint32_t sa_soff, sa_ssz, sa_ep = 1;
++static int sa_oc = -1, sa_pb = -1, sa_amp, sa_running;
++static void *sa_ringh;
++static volatile uint8_t *sa_ring;
++static uint32_t sa_rsz;
++static IOLock *sa_lock;
++static uint64_t sa_rx64, sa_dropped, sa_written;
++static uint32_t sa_rx_last, sa_starts;
++
++int
++sweet_aoc_spk_ready(void)
++{
++	return sa_sw != NULL && sa_pb >= 0 && sa_oc >= 0 && sa_lock != NULL;
++}
++
++static volatile uint32_t *
++sa_dn(void)
++{
++	volatile uint32_t *ph = (volatile uint32_t *)(sa_sw + sa_soff + (uint32_t)sa_pb * sa_ssz);
++	return ph + 16;	/* regions[AOC_DOWN] (aoc_ipc_core_internal.h:76-98) */
++}
++
++static int
++sa_cmd(const char *what, uint8_t *c, uint32_t len)
++{
++	int r = st_aoc_ctl(sa_sw, sa_soff, sa_ssz, sa_oc, what, c, len);
++	if (r != 0) {
++		printf("SWEET AOC SPK: %s failed (%d)\n", what, r);
++	}
++	return r;
++}
++
++/* returns the ring size in bytes, or a negative error */
++int
++sweet_aoc_spk_start(void)
++{
++	if (!sweet_aoc_spk_ready()) {
++		return -1;
++	}
++	IOLockLock(sa_lock);
++	int ret = (int)sa_rsz;
++	if (sa_running) {
++		IOLockUnlock(sa_lock);
++		return ret;
++	}
++	volatile uint32_t *dn = sa_dn();
++	volatile uint32_t *ph = dn - 16;
++	uint32_t rsz = dn[1];
++	if ((ph[8] & AOC_SVC_TYPE_MASK) != 0x10000u || rsz == 0 || rsz > (1u << 20) || dn[2] != 1) {
++		printf("SWEET AOC SPK: playback%u is not a 1-slot ring (flags %#x size %u)\n", sa_ep, ph[8], rsz);
++		IOLockUnlock(sa_lock);
++		return -2;
++	}
++	if (sa_ring == NULL) {
++		sa_ring = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + dn[0], rsz, &sa_ringh);
++		sa_rsz = rsz;
++	}
++	if (sa_ring == NULL) {
++		IOLockUnlock(sa_lock);
++		return -3;
++	}
++	st_quiet = 1;
++	uint8_t c[32];
++	bzero(c, sizeof(c));
++	st_hdr(c, 206, 28);	/* EP_SETUP {address 0, watermark 48000, length 0, {chan 2, bits 1, sr 5, format 1, offset 0}, channel, wrap 1}, mode 0 */
++	c[12] = (uint8_t)48000;
++	c[13] = (uint8_t)(48000 >> 8);
++	c[20] = 2;
++	c[21] = 1;
++	c[22] = 5;
++	c[23] = 1;
++	c[25] = (uint8_t)sa_ep;
++	c[26] = 1;
++	int e = sa_cmd("EP_SETUP", c, 28);
++	if (e == 0) {
++		bzero(c, sizeof(c));
++		st_hdr(c, 298, 18);	/* EP_SETUP2 {channel, buffer_size, period_size, mode 0} */
++		c[8] = (uint8_t)sa_ep;
++		for (int i = 0; i < 4; i++) {
++			c[9 + i] = (uint8_t)(rsz >> (8 * i));
++			c[13 + i] = (uint8_t)((rsz / 4) >> (8 * i));
++		}
++		e = sa_cmd("EP_SETUP2", c, 18);
++	}
++	if (e == 0) {
++		bzero(c, sizeof(c));
++		st_hdr(c, 271, 11);	/* BIND2 {src, dst SINK_SPEAKER 0, bind 1} */
++		c[8] = (uint8_t)sa_ep;
++		c[10] = 1;
++		e = sa_cmd("BIND2", c, 11);
++	}
++	if (e == 0) {
++		/* reset the write pointer to the ring start (aoc_ipc_core.c:578-600), then half a ring of silence (42 ms) */
++		if (dn[5] != 0) {
++			dn[3] = dn[3] + (rsz - dn[5]);
++			dn[5] = 0;
++		}
++		uint32_t pre = (rsz / 2) & ~3u;
++		for (uint32_t i = 0; i < pre; i++) {
++			sa_ring[i] = 0;
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++		dn[3] = dn[3] + pre;
++		dn[5] = pre % rsz;
++		sa_rx_last = dn[4];
++		bzero(c, sizeof(c));
++		st_hdr(c, 201, 10);	/* SOURCE {source, on 1} */
++		c[8] = (uint8_t)sa_ep;
++		c[9] = 1;
++		e = sa_cmd("SOURCE on", c, 10);
++	}
++	if (e == 0) {
++		if (sa_amp) {
++			IODelay(20000);	/* the amps' PLL runs from the TDM clock the AoC starts (patch 0491) */
++			sweet_amp_volume(817);
++			sweet_amp_format(0);
++			sweet_amp_clear();
++			sweet_amp_on();
++		}
++		sa_running = 1;
++		sa_starts++;
++	} else {
++		ret = -4;
++	}
++	st_quiet = 0;
++	if (sa_starts <= 20 || e != 0) {
++		printf("SWEET AOC SPK: start #%u %s (ring %u bytes, amps %s)\n", sa_starts, e == 0 ? "ok" : "FAILED", rsz, sa_amp ? "on" : "not set up");
++	}
++	IOLockUnlock(sa_lock);
++	return ret;
++}
++
++/* copy up to len bytes of s16 stereo; returns the bytes taken. *played = bytes the AoC read since boot, *queued = bytes waiting */
++int
++sweet_aoc_spk_write(const uint8_t *pcm, uint32_t len, uint64_t *played, uint32_t *queued)
++{
++	if (!sweet_aoc_spk_ready()) {
++		return -1;
++	}
++	IOLockLock(sa_lock);
++	volatile uint32_t *dn = sa_dn();
++	uint32_t rx = dn[4];
++	sa_rx64 += (uint32_t)(rx - sa_rx_last);
++	sa_rx_last = rx;
++	uint32_t n = 0;
++	if (sa_running && sa_ring != NULL) {
++		uint32_t sz = sa_rsz, used = dn[3] - rx, lim = (sz / 4) * 3;
++		uint32_t room = used >= lim ? 0 : lim - used;
++		n = (len < room ? len : room) & ~3u;
++		uint32_t wp = dn[5];
++		for (uint32_t i = 0; i < n; i++) {
++			sa_ring[(wp + i) % sz] = pcm[i];
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++		dn[3] = dn[3] + n;
++		dn[5] = (wp + n) % sz;
++		sa_written += n;
++		sa_dropped += len - n;
++	}
++	if (played != NULL) {
++		*played = sa_rx64;
++	}
++	if (queued != NULL) {
++		*queued = dn[3] - dn[4];
++	}
++	IOLockUnlock(sa_lock);
++	return (int)n;
++}
++
++void
++sweet_aoc_spk_stop(void)
++{
++	if (!sweet_aoc_spk_ready()) {
++		return;
++	}
++	IOLockLock(sa_lock);
++	if (sa_running) {
++		st_quiet = 1;
++		if (sa_amp) {
++			sweet_amp_off();
++		}
++		uint8_t c[32];
++		bzero(c, sizeof(c));
++		st_hdr(c, 201, 10);
++		c[8] = (uint8_t)sa_ep;
++		sa_cmd("SOURCE off", c, 10);
++		bzero(c, sizeof(c));
++		st_hdr(c, 271, 11);
++		c[8] = (uint8_t)sa_ep;
++		sa_cmd("BIND2 unbind", c, 11);
++		st_quiet = 0;
++		sa_running = 0;
++		if (sa_starts <= 20) {
++			printf("SWEET AOC SPK: stop (written %llu bytes, dropped %llu, AoC read %llu)\n", sa_written, sa_dropped, sa_rx64);
++		}
++	}
++	IOLockUnlock(sa_lock);
++}
++
+ 
+ static int
+ st_aoc_load(void)
+@@ -1871,8 +2084,27 @@
+ 							st_carveout_scan();
+ 							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
+ 						}
++						/* patch 0514: hand the speaker to SweetAoCAudio (boot-arg sweetaocaudio=1); keeps the control mapping */
++						uint32_t aa = 0;
++						PE_parse_boot_argn("sweetaocaudio", &aa, sizeof(aa));
++						int pb1 = st_svc_find(sw, soff, ssz, nsv, "audio_playback1");
++						if (aa != 0 && n == 9 && pb1 >= 0 && oc >= 0) {
++							sa_lock = IOLockAlloc();
++							sa_soff = soff;
++							sa_ssz = ssz;
++							sa_oc = oc;
++							sa_pb = pb1;
++							sa_ep = 1;
++							sa_amp = st_amp_play;
++							sa_sw = sw;
++							swh = NULL;	/* never unmapped */
++							printf("SWEET AOC SPK: ready for SweetAoCAudio (audio_playback1 = svc %d, control svc %d, amps %s)\n", pb1, oc,
++							    sa_amp ? "set up" : "NOT set up (sweetamp=1 sweetampplay=1)");
++						}
++					}
++					if (swh != NULL) {
++						sweet_phys_unmap(swh);
+ 					}
+-					sweet_phys_unmap(swh);
+ 				}
+ 			}
+ 			volatile uint32_t *req = (volatile uint32_t *)ml_io_map(AOC_REQ_PA, PAGE_SIZE);
+diff --git a/iokit/Kernel/arm/SweetAoCAudio.cpp b/iokit/Kernel/arm/SweetAoCAudio.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/SweetAoCAudio.cpp
+@@ -0,0 +1,179 @@
++/*
++ * SweetAoCAudio (patch 0514, cheetah 2026-12-16): the built-in speaker for the PixOSAudio AudioServerPlugIn.
++ *
++ * The AoC (Always-on Compute) owns the speaker path on gs201: the AP writes s16 stereo 48 kHz PCM into the audio_playback1 ring
++ * in the AoC carveout and the AoC drives TDM_0 to the two CS35L41 amps. Runs tr52/tr53 (patches 0512/0513) played a clean and
++ * gapless tone this way. bsd/dev/sweet_trusty.c keeps the AoC control mapping after boot and exports start / write / stop; this
++ * service is the user-space door to them.
++ *
++ * User client (type 0), one open at a time; root or mediaserverd (the AudioServerPlugIn host). No sandbox on this port, so the
++ * check is clientHasPrivilege plus the caller's process name, as SweetMali does (patch 0111).
++ *   selector 0 start:  scalar out [0] ring bytes
++ *   selector 1 write:  struct in = s16 stereo PCM (multiple of 4 bytes, at most 4096); scalar out [0] bytes taken,
++ *                      [1] bytes the AoC has read since boot (64 bit), [2] bytes queued in the ring
++ *   selector 2 stop
++ *   selector 3 status: scalar out [0] played bytes, [1] queued bytes
++ * Closing the client stops the speaker if this client started it.
++ * Opt-in: boot-arg sweetaocaudio=1 (with the AoC bring-up boot-args and sweetamp=1 sweetampplay=1). Unreviewed: local wip only.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++#include <string.h>
++
++extern "C" int sweet_aoc_spk_ready(void);
++extern "C" int sweet_aoc_spk_start(void);
++extern "C" int sweet_aoc_spk_write(const uint8_t *pcm, uint32_t len, uint64_t *played, uint32_t *queued);
++extern "C" void sweet_aoc_spk_stop(void);
++
++class SweetAoCAudio : public IOService {
++	OSDeclareDefaultStructors(SweetAoCAudio);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetAoCAudio, IOService);
++
++bool
++SweetAoCAudio::start(IOService *provider)
++{
++	uint32_t on = 0;
++
++	if (!PE_parse_boot_argn("sweetaocaudio", &on, sizeof(on)) || on == 0) {
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	/* IOKit matches this before the Trusty thread has brought the AoC up; the user client checks readiness on every call */
++	setProperty(kIOUserClientClassKey, "SweetAoCAudioUserClient");
++	registerService();
++	IOLog("SWEET AOC SPK: SweetAoCAudio registered (AoC %s)\n", sweet_aoc_spk_ready() ? "ready" : "not ready yet");
++	return true;
++}
++
++class SweetAoCAudioUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(SweetAoCAudioUserClient);
++
++	bool fStarted;
++	bool fOwner;
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SweetAoCAudioUserClient, IOUserClient);
++
++static volatile UInt32 sweet_aoc_audio_open;   /* single-client token */
++
++bool
++SweetAoCAudioUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	char pname[32] = { 0 };
++
++	fStarted = false;
++	fOwner = false;
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	proc_selfname(pname, sizeof(pname));   /* IOServiceOpen runs in the caller's thread */
++	if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
++	    strcmp(pname, "mediaserverd") != 0) {
++		IOLog("SWEET AOC SPK: open refused, not root and not mediaserverd (%s)\n", pname);
++		return false;
++	}
++	if (!OSCompareAndSwap(0, 1, &sweet_aoc_audio_open)) {
++		IOLog("SWEET AOC SPK: second client refused (%s)\n", pname);
++		return false;
++	}
++	fOwner = true;
++	IOLog("SWEET AOC SPK: client opened by %s\n", pname);
++	return true;
++}
++
++IOReturn
++SweetAoCAudioUserClient::clientClose(void)
++{
++	if (fStarted) {
++		sweet_aoc_spk_stop();
++		fStarted = false;
++	}
++	if (fOwner) {
++		fOwner = false;
++		OSCompareAndSwap(1, 0, &sweet_aoc_audio_open);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++SweetAoCAudioUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch __unused, OSObject *target __unused, void *reference __unused)
++{
++	if (!sweet_aoc_spk_ready()) {
++		return kIOReturnNotReady;
++	}
++	switch (selector) {
++	case 0: {                       /* start */
++		if (args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		int r = sweet_aoc_spk_start();
++		if (r < 0) {
++			return kIOReturnIOError;
++		}
++		fStarted = true;
++		args->scalarOutput[0] = (uint64_t)r;
++		return kIOReturnSuccess;
++	}
++	case 1: {                       /* write */
++		uint64_t played = 0;
++		uint32_t queued = 0;
++		uint32_t len = args->structureInputSize;
++
++		if (args->structureInput == NULL || len > 4096 || (len & 3u) != 0 || args->scalarOutputCount < 3) {
++			return kIOReturnBadArgument;
++		}
++		int r = sweet_aoc_spk_write((const uint8_t *)args->structureInput, len, &played, &queued);
++		if (r < 0) {
++			return kIOReturnIOError;
++		}
++		args->scalarOutput[0] = (uint64_t)r;
++		args->scalarOutput[1] = played;
++		args->scalarOutput[2] = queued;
++		return kIOReturnSuccess;
++	}
++	case 2:                         /* stop */
++		if (fStarted) {
++			sweet_aoc_spk_stop();
++			fStarted = false;
++		}
++		return kIOReturnSuccess;
++	case 3: {                       /* status */
++		uint64_t played = 0;
++		uint32_t queued = 0;
++
++		if (args->scalarOutputCount < 2) {
++			return kIOReturnBadArgument;
++		}
++		(void)sweet_aoc_spk_write(NULL, 0, &played, &queued);
++		args->scalarOutput[0] = played;
++		args->scalarOutput[1] = queued;
++		return kIOReturnSuccess;
++	}
++	default:
++		return kIOReturnBadArgument;
++	}
++}
++#endif /* SWEET */
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetBacklight.cpp                              optional iokitcpp
++iokit/Kernel/arm/SweetAoCAudio.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetMali.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetMaliCSF.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/SweetWlanRegistry.cpp                           optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -88,6 +88,11 @@
+     "     'IOMatchCategory' = SweetBacklight;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetAoCAudio;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetAoCAudio;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"

@@ -594,3 +594,15 @@ gapless at 48 kHz), then the 250 Hz square (odd harmonics 250/750/1250 Hz, the s
 exactly at the data change. The intended 2 s of silence before the sine was not written (st_zero stays 0 outside SIGGEN since
 patch 0506), so segment 0 played the sine as well. The loop's "t ms" counter runs slow (each 5 ms step takes longer), which
 explains the apparent 213 000 B/s; the phase measurement shows the real rate is 48 kHz. Speaker playback from the AP works.
+
+## Patch 0514: SweetAoCAudio, sound from iOS (run tr54, recorded)
+
+Kernel service SweetAoCAudio (boot-arg sweetaocaudio=1, with sweetamp=1 sweetampplay=1 and the AoC bring-up args; no boot test
+tone) plus PixOSAudio (userland tools/pixosaudio): the plug-in's "Speaker" device opens the user client at StartIO, converts each
+WriteMix (float32 x master volume -> s16) and hands it over in chunks of at most 1024 frames; the last StopIO stops the speaker.
+The dev overlay ov-aud1 adds the pixtone job (440 Hz, 5 s every 30 s, 4 times, MediaPlayback session, no Bluetooth pick).
+Result: the session routes to "Speaker/Speaker", the kernel logs "start #1 ok (ring 16384 bytes, amps on)" for every tone and
+"written 1372160 bytes, dropped 0" per stop; the laptop microphone recorded all four tones at 140.5, 170.5, 200.5 and 231 s,
+5.0 s each, 440.00 Hz, 90-96 % of the energy at 440 Hz. The first sound on cheetah's built-in speaker that iOS produced itself.
+Open: the HAL clock is mach time, not the AoC's read position (drift over long playback not measured); amps and source are
+started and stopped per IO session; mediaserverd started IO once before the AoC was ready (discarded); microphone path not built.
