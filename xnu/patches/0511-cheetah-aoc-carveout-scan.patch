@@ -1,0 +1,93 @@
+Cheetah audio: read-only scan of the AoC carveout after playback. Run tr50 (patch 0510): with 750 Hz written to the ring the
+recorded 80 ms loop holds no 750 Hz at all, only 1 kHz harmonics (lines 1000, 2000, 3000, 4000 Hz): the AoC plays 1 ms blocks
+that are not the ring data, and the earlier "pieces of 1 kHz" were these harmonics, not the 1 kHz sine. The AoC still advances
+rx at 192000 B/s. The scan looks for formatted AoC log text (firmware format strings with '%' skipped) and for copies of the
+750 Hz frames outside the ring, to see whether the data reaches any AoC-side buffer in DRAM.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -978,6 +978,76 @@
+ /* patch 0506: CMD_AUDIO_OUTPUT_CFG_SIGGEN (225) {hdr, u8 wf_type, u16 wf_period, u32 wf_amplitude}, packed, 15 bytes
+  * (aoc-interface-gs201.h:146, 1232-1237). wf_type order as the AoC firmware prints it: DC, Square, Triangular, Sawtooth
+  * (aoc.bin strings "SigGen (DC)" .. "SigGen (Sawtooth)"); units of period and amplitude are not documented. */
++/* patch 0511: read-only scan of the whole AoC carveout after playback. Run tr50 (patch 0510): with 750 Hz in the ring the 80 ms
++ * loop still holds only 1 kHz harmonics (1 ms blocks): the AoC never plays the ring data. Look for (a) formatted AoC log text
++ * (firmware strings such as "Buffer for Entrypoint %u is at %p"; hits with '%' are the firmware image itself and are skipped)
++ * and (b) copies of the 750 Hz ring data elsewhere in the carveout (two adjacent stereo frames of st_sine750). */
++static void
++st_carveout_scan(void)
++{
++	static const char *keys[] = { "Entrypoint", "ntrypoint 0", "nderrun", "Mode Playback", "SigGen", "ALSA" };
++	uint32_t w0 = ((uint16_t)st_sine750[16]) | ((uint32_t)(uint16_t)st_sine750[16] << 16);
++	uint32_t w1 = ((uint16_t)st_sine750[17]) | ((uint32_t)(uint16_t)st_sine750[17] << 16);
++	int texthits = 0, pathits = 0;
++	for (uint32_t mb = 0; mb < AOC_CARVEOUT_SZ >> 20; mb++) {
++		void *h = NULL;
++		volatile uint8_t *m = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + ((uint64_t)mb << 20), 1u << 20, &h);
++		if (m == NULL) {
++			printf("SWEET SCAN: map failed at mb %u\n", mb);
++			continue;
++		}
++		volatile uint32_t *w = (volatile uint32_t *)m;
++		uint32_t cnt = 0, first = 0;
++		for (uint32_t i = 0; i + 1 < (1u << 18); i++) {
++			if (w[i] == w0 && w[i + 1] == w1) {
++				if (cnt == 0) {
++					first = i * 4;
++				}
++				cnt++;
++			}
++		}
++		if (cnt != 0 && pathits < 40) {
++			printf("SWEET SCAN: 750 Hz frames at carveout +%#x: %u hits, first +%#x\n", mb << 20, cnt, (mb << 20) + first);
++			pathits++;
++		}
++		for (uint32_t i = 0; i < (1u << 20) - 64 && texthits < 60; i++) {
++			if (m[i] != 'E' && m[i] != 'n' && m[i] != 'M' && m[i] != 'S' && m[i] != 'A') {
++				continue;
++			}
++			for (unsigned k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
++				const char *key = keys[k];
++				unsigned j = 0;
++				while (key[j] != 0 && i + j < (1u << 20) && m[i + j] == (uint8_t)key[j]) {
++					j++;
++				}
++				if (key[j] != 0) {
++					continue;
++				}
++				/* context: 48 bytes before, 80 after, printable only */
++				char ctx[132];
++				int pct = 0, o = 0;
++				uint32_t s0 = i >= 48 ? i - 48 : 0;
++				for (uint32_t q = s0; q < i + 80 && q < (1u << 20) && o < 130; q++) {
++					uint8_t ch = m[q];
++					if (ch == '%') {
++						pct = 1;
++					}
++					ctx[o++] = (ch >= 32 && ch < 127) ? (char)ch : '.';
++				}
++				ctx[o] = 0;
++				if (!pct) {
++					printf("SWEET SCAN: text at carveout +%#x: %s\n", (mb << 20) + i, ctx);
++					texthits++;
++				}
++				i += 16;
++				break;
++			}
++		}
++		sweet_phys_unmap(h);
++	}
++	printf("SWEET SCAN: done, %d text hits, %d MB with 750 Hz frames (ring at +%#x)\n", texthits, pathits, (uint32_t)(st_ring_pa - AOC_CARVEOUT_PA));
++}
++
+ static void
+ st_siggen_cfg(volatile char *sw, uint32_t soff, uint32_t ssz, int oc, uint8_t type, uint16_t period, uint32_t amp)
+ {
+@@ -1785,6 +1855,7 @@
+ 							}
+ 
+ 							st_aoc_s2mpu_dump("after play");
++							st_carveout_scan();
+ 							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
+ 						}
+ 					}

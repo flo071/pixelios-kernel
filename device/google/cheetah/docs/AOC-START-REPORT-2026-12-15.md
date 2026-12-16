@@ -546,3 +546,42 @@ By physical address flush_dcache64 panicked (phystokv_range: illegal PA 0x956e80
 physical map); by virtual address it ran. No change: about 5.5 s of the 80.000 ms loop (lines 800, 838, 912, 950, 1000, 2338 Hz),
 then the 1 ms periodic tail, then silence. AP cache is not the cause. Next idea (not run yet): the AoC signal generator
 (EP_SETUP mode ENTRYPOINT_MODE_SIGGEN + CMD_AUDIO_OUTPUT_CFG_SIGGEN 225) to split the ring read path from the TDM/amp path.
+
+## Patches 0506-0508: AoC signal generator (runs tr46-tr48, recorded)
+
+EP_SETUP with mode ENTRYPOINT_MODE_SIGGEN (5, aoc-interface-gs201.h:978-989) and CMD_AUDIO_OUTPUT_CFG_SIGGEN (225,
+aoc-interface-gs201.h:1232-1237) are accepted (reply 0); wf_type order DC, Square, Triangular, Sawtooth from the firmware's own
+strings "SigGen (DC)" .. "SigGen (Sawtooth)". The AoC does not read the ring in this mode (rx stays 0). Six settings (square /
+triangle / sawtooth, periods 48-480, amplitudes 0x1000-0x40000000) gave no sound at all. tr46 and tr47 were recorded by the wrong
+microphone (the laptop's default source had changed to a USB camera), so 0508 adds a control in the same boot: after the
+generator, the normal ring playback. tr48, all three microphones: the generator stays silent, the control is the loud 80 ms loop.
+
+## Patch 0509: AoC S2MPU (run tr49)
+
+Read-only: the AoC's own S2MPU at 0x1a0b0000 (google,aoc.yaml "aoc_s2mpu", untouched by Linux) is enabled (ctrl0 0x5, version
+0x11000002), gigabyte 2 (the carveout) is open 1G RW (attr 0x6) for all eight VIDs, no fault recorded. Not the cause.
+
+## Patch 0510: 750 Hz in the ring (run tr50, recorded)
+
+All earlier runs wrote 1 kHz. With a 750 Hz sine (64-sample period, 60 whole periods per ring) the loop has no 750 Hz at all
+(0.2 % of the energy) and the same lines as before: 1000, 2000, 3000, 4000 Hz, i.e. harmonics of a 1 ms block period (1 kHz
+holds 36 % in both tr49 and tr50). The AoC plays 1 ms blocks that are not the ring data; the "pieces of 1 kHz" seen in tr41-tr45
+were these harmonics, not the written sine. It still advances rx at exactly 192000 B/s. Patch 0511 scans the carveout for AoC
+log text and for copies of the 750 Hz frames.
+
+## Patch 0511: carveout scan (run tr51)
+
+Read-only scan of all 48 MiB after playback: the 750 Hz frames exist only in the ring itself (60 periods at carveout +0x16e8000),
+nowhere else; no formatted AoC log text in DRAM (every text hit is the firmware image: entry point class names, "SigGen (...)",
+"ALSA_ULL ALSA_0 .. ALSA_3"). The data is in DRAM where the AoC should read it, but no AoC-side copy of it exists in DRAM.
+
+## Patch 0512: entry point 1 - first clean tone (run tr52, recorded)
+
+audio_playback0 / entry point 0 is Linux's AAudio MMAP service (AOC_MMAP_PLAYBACK_SERVICE "audio_playback0", aoc_alsa.h:46;
+device 0 is MMAPED in aoc_alsa_hw.c:170-176) and Android uses it only for UC_MMAP_PLAYBACK (1 ms periods); normal playback is
+device 1 (UC_LOW_LATENCY_PLAYBACK, vendor audio_platform_configuration.xml). With sweetaocep=1 the same commands go to
+audio_playback1 (ring 16384 bytes at ipc +0xec000) and entry point 1. Result, laptop microphone: a steady 750 Hz tone for about
+6 s, 99 % of the energy at 750 Hz, constant level, no stutter, no 80 ms loop. All of tr22-tr51's "stutter" was the MMAP entry
+point playing 1 ms blocks from somewhere other than the ring. Open: the AoC's rx advanced about 213 000 B/s during the static-ring
+test (more than 192 000); the next run streams changing data (silence, sine, square) to check pacing and that the sound follows
+the data.

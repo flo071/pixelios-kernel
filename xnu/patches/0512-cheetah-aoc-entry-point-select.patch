@@ -1,0 +1,79 @@
+Cheetah audio: choose the playback entry point (boot-arg sweetaocep, default 0). Run tr51 (patch 0511): the carveout holds the
+750 Hz frames only in the ring itself (60 periods at +0x16e8000), no copy and no formatted AoC log text (all text hits are the
+firmware image). audio_playback0 / entry point 0 is Linux's AAudio MMAP service (AOC_MMAP_PLAYBACK_SERVICE, aoc_alsa.h:46;
+device 0 is MMAPED in aoc_alsa_hw.c:170-176; Android's audio_platform_configuration.xml uses device 0 only for UC_MMAP_PLAYBACK
+with 1 ms periods and device 1 for UC_LOW_LATENCY_PLAYBACK). The recorded 1 ms block loop fits a MMAP/ULL path that does not take
+the data from where we write it. With sweetaocep=N the test uses audio_playbackN and entry point N in EP_SETUP, EP_SETUP2, BIND2
+and SOURCE.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -780,6 +780,7 @@
+ static int st_zero;	/* patch 0497: feed silence */
+ static int st_full;	/* patch 0501: prefill the whole ring */
+ static uint64_t st_ring_pa;	/* patch 0505 */
++static uint32_t st_ep;	/* patch 0512: boot-arg sweetaocep, entry point and audio_playbackN service (0 = Linux's MMAP service) */
+ static uint32_t st_siggen;	/* patch 0506: boot-arg sweetaocsiggen, AoC signal generator instead of the ring */
+ static int st_alias_dump;	/* patch 0503: the alias dump of patch 0502 is off (run tr42: no match) */
+ static uint32_t st_iommu_mode;	/* boot-arg sweetaociommu: 1 before playback (patch 0498), 2 before GSA_AOC_START (patch 0503) */
+@@ -1094,7 +1095,7 @@
+ 	c[22] = 5;
+ 	c[23] = 1;
+ 	c[24] = 0;
+-	c[25] = 0;
++	c[25] = (uint8_t)st_ep;	/* patch 0512 */
+ 	c[26] = 1;
+ 	c[27] = st_siggen ? 5 : 0;	/* patch 0506: ENTRYPOINT_MODE_SIGGEN (aoc-interface-gs201.h:978-989) */
+ 	if (st_aoc_ctl(sw, soff, ssz, oc, st_siggen ? "EP_SETUP ep0 mode SIGGEN" : "EP_SETUP ep0 s16 stereo 48k", c, 28) != 0) {
+@@ -1105,6 +1106,7 @@
+ 		c[i] = 0;
+ 	}
+ 	st_hdr(c, 298, 18);
++	c[8] = (uint8_t)st_ep;	/* patch 0512: channel */
+ 	/* patch 0504: half the buffer (7680 bytes = 40 ms) and period (1920 bytes = 10 ms): if the recorded 80 ms loop shrinks to
+ 	 * 40 ms, it is the AoC's endpoint buffer sized by this command */
+ 	uint32_t bs = rsz, ps = rsz / 4;	/* patch 0505: back to 15360 / 3840 (tr44: the loop stayed 80 ms with 7680 / 1920) */
+@@ -1120,7 +1122,7 @@
+ 		c[i] = 0;
+ 	}
+ 	st_hdr(c, 271, 11);
+-	c[8] = 0;
++	c[8] = (uint8_t)st_ep;	/* patch 0512: src */
+ 	c[9] = 0;
+ 	c[10] = 1;
+ 	if (st_aoc_ctl(sw, soff, ssz, oc, "BIND2 ep0 -> speaker", c, 11) != 0) {
+@@ -1168,7 +1170,7 @@
+ 		c[i] = 0;
+ 	}
+ 	st_hdr(c, 201, 10);
+-	c[8] = 0;
++	c[8] = (uint8_t)st_ep;	/* patch 0512: source */
+ 	c[9] = 1;
+ 	if (st_aoc_ctl(sw, soff, ssz, oc, "SOURCE ep0 on", c, 10) == 0) {
+ 		uint64_t total = fed;
+@@ -1274,6 +1276,7 @@
+ 		c[i] = 0;
+ 	}
+ 	st_hdr(c, 271, 11);
++	c[8] = (uint8_t)st_ep;	/* patch 0512 */
+ 	st_aoc_ctl(sw, soff, ssz, oc, "BIND2 unbind", c, 11);
+ out:
+ 	sweet_phys_unmap(rh);
+@@ -1801,7 +1804,16 @@
+ 					uint32_t ipc = 0;
+ 					PE_parse_boot_argn("sweetaocipc", &ipc, sizeof(ipc));
+ 					int oc = st_svc_find(sw, soff, ssz, nsv, "audio_output_control");
+-					int pb0 = st_svc_find(sw, soff, ssz, nsv, "audio_playback0");
++					/* patch 0512: audio_playback0 is Linux's AAudio MMAP service (aoc_alsa.h:46; stream type MMAPED for
++					 * device 0, aoc_alsa_hw.c:170-176; Android: UC_MMAP_PLAYBACK dev1 0, normal playback dev1 1) */
++					PE_parse_boot_argn("sweetaocep", &st_ep, sizeof(st_ep));
++					if (st_ep > 6) {
++						st_ep = 0;
++					}
++					char pbname[20];
++					snprintf(pbname, sizeof(pbname), "audio_playback%u", st_ep);
++					printf("SWEET AOC PLAY: entry point %u, service %s\n", st_ep, pbname);
++					int pb0 = st_svc_find(sw, soff, ssz, nsv, pbname);
+ 					if (oc >= 0) {
+ 						st_svc_print(sw, soff, ssz, oc, "audio_output_control");
+ 					}

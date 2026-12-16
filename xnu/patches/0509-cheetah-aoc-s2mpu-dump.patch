@@ -1,0 +1,54 @@
+Cheetah audio: read-only dump of the AoC S2MPU (0x1a0b0000, google,aoc.yaml "aoc_s2mpu"; never touched by Linux, no pKVM here).
+Run tr48 (patch 0508), three microphones: the signal generator is silent in all three segments (accepted, ring not read), the
+control ring playback in the same boot is the loud 80 ms loop again. The EP_SETUP fields match Linux (aoc_alsa_hw.c:1735-1800,
+enums aoc-interface-gs201.h:776-810). If the AoC's own S2MPU denies part of the ring pages, the AoC would play stale data that does
+not follow what the AP writes: dump ctrl, version, fault registers and the gigabyte-2 L1 entries before and after playback.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -516,6 +516,29 @@
+  * sysmmu_sync (DTS sysmmu_sync_gsa@17c70000) SYNC_CMD 0x0 := 1 and wait for SYNC_COMP 0x4 bit 0 (hyp/s2mpu.c:255-326).
+  * Opens one gigabyte for all 8 VIDs only if it is fully closed (attr 0, no L2 table), and puts the old values back afterwards.
+  */
++/* patch 0509: read-only dump of the AoC's own S2MPU (google,aoc.yaml reg "aoc_s2mpu" 0x1a0b0000; aoc/aoc.h:36-38 defines
++ * AOC_S2MPU_* but Linux never touches it). Same register offsets as above (kvm_s2mpu.h:224-250). One register per line, so a
++ * bus error shows which read caused it. */
++static void
++st_aoc_s2mpu_dump(const char *when)
++{
++	static volatile uint32_t *a;
++	static const uint32_t off[] = { 0x0, 0x4, 0x10, 0x60, 0x64, 0x68, 0x2000, 0x2004, 0x2008, 0x2010, 0x2024, 0x2028, 0x2030 };
++	if (a == NULL) {
++		a = (volatile uint32_t *)ml_io_map(0x1a0b0000u, 0x8000);
++	}
++	if (a == NULL) {
++		return;
++	}
++	for (unsigned k = 0; k < sizeof(off) / sizeof(off[0]); k++) {
++		printf("SWEET AOC S2MPU %s: +%#x = %#x\n", when, off[k], a[off[k] / 4]);
++	}
++	for (unsigned v = 0; v < 8; v++) {
++		printf("SWEET AOC S2MPU %s: L1 gb 2 vid %u attr %#x l2 %#x\n", when, v, a[(0x4004 + v * 0x200 + 2 * 8) / 4],
++		    a[(0x4000 + v * 0x200 + 2 * 8) / 4]);
++	}
++}
++
+ static uint32_t st_s2_saved[8];
+ static int st_s2_gb = -1;
+ 
+@@ -1741,6 +1764,7 @@
+ 								st_aoc_iommu_dump("read-only");
+ 							}
+ 							st_fb_pass = 0;
++							st_aoc_s2mpu_dump("before play");
+ 							PE_parse_boot_argn("sweetaocsiggen", &st_siggen, sizeof(st_siggen));
+ 							st_aoc_play_test(sw, soff, ssz, oc, pb0);
+ 							if (st_siggen) {
+@@ -1752,6 +1776,7 @@
+ 								st_aoc_play_test(sw, soff, ssz, oc, pb0);
+ 							}
+ 
++							st_aoc_s2mpu_dump("after play");
+ 							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
+ 						}
+ 					}

@@ -1,0 +1,33 @@
+Cheetah audio: 750 Hz instead of 1 kHz in the playback ring. Run tr49 (patch 0509): the AoC S2MPU is enabled (ctrl0 0x5, version
+0x11000002) with gigabyte 2 open RW for all VIDs and no fault: not the cause. Every earlier run wrote a 1 kHz sine and the loops
+held pieces of 1 kHz. A frequency never written before (64-sample period, 60 whole periods per 15360-byte ring) shows whether the
+AoC plays this boot's ring data (750 Hz pieces) or contents left in DRAM by earlier boots (1 kHz pieces).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -886,6 +886,12 @@
+ 	267, 0, -267, -530, -784, -1024, -1247, -1448, -1625, -1774, -1892, -1978, -2030, -2048, -2030, -1978, -1892, -1774, -1625,
+ 	-1448, -1247, -1024, -784, -530, -267,
+ };	/* 1 kHz at 48 kHz, peak 2048 (about -24 dBFS) */
++static const int16_t st_sine750[64] = {
++	0, 201, 400, 595, 784, 965, 1138, 1299, 1448, 1583, 1703, 1806, 1892, 1960, 2009, 2038,
++	2048, 2038, 2009, 1960, 1892, 1806, 1703, 1583, 1448, 1299, 1138, 965, 784, 595, 400, 201,
++	0, -201, -400, -595, -784, -965, -1138, -1299, -1448, -1583, -1703, -1806, -1892, -1960, -2009, -2038,
++	-2048, -2038, -2009, -1960, -1892, -1806, -1703, -1583, -1448, -1299, -1138, -965, -784, -595, -400, -201,
++};	/* patch 0510: 750 Hz at 48 kHz, peak 2048; 3840 frames of the ring = 60 whole periods */
+ static uint8_t st_cmdcntr = 1;
+ 
+ static void
+@@ -930,8 +936,10 @@
+ 	uint32_t wp = dn[5];
+ 	for (uint32_t i = 0; i < n && !st_ring_static; i += 4) {
+ 		/* patch 0492: segmented test signal when st_seg_on: 3 s each of silence, 1 kHz sine, 250 Hz square, 1 kHz sine */
+-		int16_t v = st_sine1k[*phase];
+-		*phase = (*phase + 1) % 48;
++		/* patch 0510: a frequency no earlier run wrote (all used 1 kHz): tells whether the 80 ms loop comes from this boot's data
++		 * or from ring contents left in DRAM by earlier boots */
++		int16_t v = st_sine750[*phase % 64];
++		*phase = (*phase + 1) % 64;
+ 		if (st_sq) {
+ 			v = ((st_sq_n++ % 192u) < 96u) ? 2048 : -2048;
+ 		}

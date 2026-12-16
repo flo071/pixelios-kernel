@@ -1,0 +1,32 @@
+Cheetah audio: positive control after the signal generator. Run tr47 (patch 0507): SIGGEN accepted again, the ring not read, and
+no tone, click or loop anywhere in the recording, also at Q31 -6 dB. Since run tr46 the laptop's default source is another
+microphone (a USB camera), so silence alone does not prove much. After the generator pass, the same boot now runs the old ring
+playback (heard in every run tr40-tr45) as a control; the boot-arg is read at the call site.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -979,7 +979,6 @@
+ 	if (ring == NULL) {
+ 		return;
+ 	}
+-	PE_parse_boot_argn("sweetaocsiggen", &st_siggen, sizeof(st_siggen));
+ 	uint8_t c[32];
+ 	/* EP_SETUP: hdr, {address 0, watermark 48000, length 0, {chan 2, bits 1, sr 5, format 1, offset 0}, channel 0, wraparound 1},
+ 	 * mode 0 */
+@@ -1742,7 +1741,16 @@
+ 								st_aoc_iommu_dump("read-only");
+ 							}
+ 							st_fb_pass = 0;
++							PE_parse_boot_argn("sweetaocsiggen", &st_siggen, sizeof(st_siggen));
+ 							st_aoc_play_test(sw, soff, ssz, oc, pb0);
++							if (st_siggen) {
++								/* patch 0508: positive control in the same boot: the ring playback that was always heard
++								 * (80 ms loop, runs tr40-tr45) right after the generator segments */
++								st_siggen = 0;
++								IODelay(2000000);
++								printf("SWEET AOC PLAY: control pass, ring playback\n");
++								st_aoc_play_test(sw, soff, ssz, oc, pb0);
++							}
+ 
+ 							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
+ 						}

@@ -1,0 +1,42 @@
+Cheetah audio: AoC signal generator with large amplitudes. Run tr46 (patch 0506): all SIGGEN commands accepted, the AoC did not read
+the ring (rx stayed 0) and the recording held neither a tone nor the 80 ms loop between the amp on/off clicks (14 s apart, as the
+log's 14131 ms). Amplitudes 0x1000 and 0x01000000 may be inaudible if wf_amplitude is Q31. Now square period 96 amp 0x10000000,
+square period 480 amp 0x40000000, sawtooth period 100 amp 0x40000000.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -1028,7 +1028,8 @@
+ 	}
+ 	if (st_siggen) {
+ 		/* segment 0: square, small amplitude (audible only if the amplitude is on a 16-bit scale) */
+-		st_siggen_cfg(sw, soff, ssz, oc, 1, 96, 0x1000);
++		/* patch 0507: tr46 heard nothing for 0x1000 and 0x01000000: larger amplitudes (Q31 -18 dB, -6 dB) */
++		st_siggen_cfg(sw, soff, ssz, oc, 1, 96, 0x10000000);
+ 	}
+ 	/* reset the write pointer to the ring start (aoc_ipc_core.c:578-600) */
+ 	if (dn[5] != 0) {
+@@ -1101,7 +1102,7 @@
+ 			printf("SWEET AOC PLAY: segment 0: silence\n");
+ 		}
+ 		if (st_siggen) {
+-			printf("SWEET AOC PLAY: siggen segment 0: square period 96 amp 0x1000\n");
++			printf("SWEET AOC PLAY: siggen segment 0: square period 96 amp 0x10000000\n");
+ 		}
+ 		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+@@ -1113,11 +1114,11 @@
+ 			}
+ 			if (st_siggen) {
+ 				if (ms == 3000) {
+-					st_siggen_cfg(sw, soff, ssz, oc, 1, 96, 0x01000000);
+-					printf("SWEET AOC PLAY: siggen segment 1: square period 96 amp 0x01000000\n");
++					st_siggen_cfg(sw, soff, ssz, oc, 1, 480, 0x40000000);
++					printf("SWEET AOC PLAY: siggen segment 1: square period 480 amp 0x40000000\n");
+ 				} else if (ms == 6000) {
+-					st_siggen_cfg(sw, soff, ssz, oc, 2, 48, 0x01000000);
+-					printf("SWEET AOC PLAY: siggen segment 2: triangle period 48 amp 0x01000000\n");
++					st_siggen_cfg(sw, soff, ssz, oc, 3, 100, 0x40000000);
++					printf("SWEET AOC PLAY: siggen segment 2: sawtooth period 100 amp 0x40000000\n");
+ 				}
+ 			} else if (st_amp_play) {
+ 				uint32_t played = (dn[4] - rx0) / (2u * 192000u);

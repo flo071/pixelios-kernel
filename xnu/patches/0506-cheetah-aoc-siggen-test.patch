@@ -1,0 +1,121 @@
+Cheetah audio: AoC signal generator test, boot-arg sweetaocsiggen=1. Runs tr38-tr45 ruled out the amps, the ring fill level, the
+AoC IOMMU, the alias address, the endpoint buffer size and the AP cache; the speaker still plays an 80 ms loop unrelated to the
+ring data. With sweetaocsiggen=1 entry point 0 is set up in ENTRYPOINT_MODE_SIGGEN (5, aoc-interface-gs201.h:978-989) and fed by
+CMD_AUDIO_OUTPUT_CFG_SIGGEN (225, aoc-interface-gs201.h:1232-1237); the ring holds silence. Three 3 s segments: square period 96
+amplitude 0x1000, square period 96 amplitude 0x01000000, triangle period 48 amplitude 0x01000000 (wf_type order from the firmware's
+own strings; period and amplitude units unknown, the segments bracket them). A clean tone means the TDM/amp path is fine and the
+fault is in how the AoC reads the ring; the same stutter means it is after the ring.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -757,6 +757,7 @@
+ static int st_zero;	/* patch 0497: feed silence */
+ static int st_full;	/* patch 0501: prefill the whole ring */
+ static uint64_t st_ring_pa;	/* patch 0505 */
++static uint32_t st_siggen;	/* patch 0506: boot-arg sweetaocsiggen, AoC signal generator instead of the ring */
+ static int st_alias_dump;	/* patch 0503: the alias dump of patch 0502 is off (run tr42: no match) */
+ static uint32_t st_iommu_mode;	/* boot-arg sweetaociommu: 1 before playback (patch 0498), 2 before GSA_AOC_START (patch 0503) */
+ 
+@@ -943,6 +944,25 @@
+ 	return n;
+ }
+ 
++/* patch 0506: CMD_AUDIO_OUTPUT_CFG_SIGGEN (225) {hdr, u8 wf_type, u16 wf_period, u32 wf_amplitude}, packed, 15 bytes
++ * (aoc-interface-gs201.h:146, 1232-1237). wf_type order as the AoC firmware prints it: DC, Square, Triangular, Sawtooth
++ * (aoc.bin strings "SigGen (DC)" .. "SigGen (Sawtooth)"); units of period and amplitude are not documented. */
++static void
++st_siggen_cfg(volatile char *sw, uint32_t soff, uint32_t ssz, int oc, uint8_t type, uint16_t period, uint32_t amp)
++{
++	uint8_t g[16] = { 0 };
++	char what[64];
++	st_hdr(g, 225, 15);
++	g[8] = type;
++	g[9] = (uint8_t)period;
++	g[10] = (uint8_t)(period >> 8);
++	for (int i = 0; i < 4; i++) {
++		g[11 + i] = (uint8_t)(amp >> (8 * i));
++	}
++	snprintf(what, sizeof(what), "CFG_SIGGEN type %u period %u amp %#x", type, period, amp);
++	st_aoc_ctl(sw, soff, ssz, oc, what, g, 15);
++}
++
+ static void
+ st_aoc_play_test(volatile char *sw, uint32_t soff, uint32_t ssz, int oc, int pb)
+ {
+@@ -959,6 +979,7 @@
+ 	if (ring == NULL) {
+ 		return;
+ 	}
++	PE_parse_boot_argn("sweetaocsiggen", &st_siggen, sizeof(st_siggen));
+ 	uint8_t c[32];
+ 	/* EP_SETUP: hdr, {address 0, watermark 48000, length 0, {chan 2, bits 1, sr 5, format 1, offset 0}, channel 0, wraparound 1},
+ 	 * mode 0 */
+@@ -975,8 +996,8 @@
+ 	c[24] = 0;
+ 	c[25] = 0;
+ 	c[26] = 1;
+-	c[27] = 0;
+-	if (st_aoc_ctl(sw, soff, ssz, oc, "EP_SETUP ep0 s16 stereo 48k", c, 28) != 0) {
++	c[27] = st_siggen ? 5 : 0;	/* patch 0506: ENTRYPOINT_MODE_SIGGEN (aoc-interface-gs201.h:978-989) */
++	if (st_aoc_ctl(sw, soff, ssz, oc, st_siggen ? "EP_SETUP ep0 mode SIGGEN" : "EP_SETUP ep0 s16 stereo 48k", c, 28) != 0) {
+ 		goto out;
+ 	}
+ 	/* EP_SETUP2: hdr, channel 0, buffer_size, period_size, mode 0 */
+@@ -1005,6 +1026,10 @@
+ 	if (st_aoc_ctl(sw, soff, ssz, oc, "BIND2 ep0 -> speaker", c, 11) != 0) {
+ 		goto out;
+ 	}
++	if (st_siggen) {
++		/* segment 0: square, small amplitude (audible only if the amplitude is on a 16-bit scale) */
++		st_siggen_cfg(sw, soff, ssz, oc, 1, 96, 0x1000);
++	}
+ 	/* reset the write pointer to the ring start (aoc_ipc_core.c:578-600) */
+ 	if (dn[5] != 0) {
+ 		uint32_t rem = rsz - dn[5];
+@@ -1017,6 +1042,7 @@
+ 	st_seg_frames = 0;
+ 	/* patch 0501: prefill all 15360 bytes (80 whole periods of the sine), then never rewrite the data */
+ 	st_full = st_amp_play;
++	st_zero = st_siggen != 0;	/* patch 0506: the ring holds silence; anything heard comes from the generator */
+ 	uint32_t fed = st_ring_feed(dn, ring, &phase, rsz);
+ 	st_full = 0;
+ 	STP("SWEET AOC PLAY: ring %u bytes at +%#x, prefilled %u (tx %u rx %u)\n", rsz, dn[0], fed, dn[3], dn[4]);
+@@ -1064,13 +1090,19 @@
+ 		/* patch 0497: 2 s segments, recorded by a microphone next to the phone: 0 silence, 1 sine, 2 square (amp RX slots 0/1 as
+ 		 * mixer_paths.xml), 3-8 sine with both amps on ASPRX1 slot 2..7 */
+ 		int dur = st_amp_play ? 7000 : 3000;	/* patch 0498: silence, sine, square */
++		if (st_siggen) {
++			dur = 9000;	/* patch 0506: three 3 s generator segments */
++		}
+ 		int var = 0;
+ 		st_ring_static = st_amp_play;	/* patch 0501: static sine ring for the whole test */
+ 		st_sq = 0;
+-		st_zero = 0;
+-		if (st_amp_play) {
++		st_zero = st_siggen != 0;
++		if (st_amp_play && !st_siggen) {
+ 			printf("SWEET AOC PLAY: segment 0: silence\n");
+ 		}
++		if (st_siggen) {
++			printf("SWEET AOC PLAY: siggen segment 0: square period 96 amp 0x1000\n");
++		}
+ 		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
+@@ -1079,7 +1111,15 @@
+ 				sweet_amp_volume(817);
+ 				volup = 1;
+ 			}
+-			if (st_amp_play) {
++			if (st_siggen) {
++				if (ms == 3000) {
++					st_siggen_cfg(sw, soff, ssz, oc, 1, 96, 0x01000000);
++					printf("SWEET AOC PLAY: siggen segment 1: square period 96 amp 0x01000000\n");
++				} else if (ms == 6000) {
++					st_siggen_cfg(sw, soff, ssz, oc, 2, 48, 0x01000000);
++					printf("SWEET AOC PLAY: siggen segment 2: triangle period 48 amp 0x01000000\n");
++				}
++			} else if (st_amp_play) {
+ 				uint32_t played = (dn[4] - rx0) / (2u * 192000u);
+ 				if (played >= 3) {
+ 					break;
