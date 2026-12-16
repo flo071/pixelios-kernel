@@ -443,3 +443,11 @@ State left by the bootloader: USI7 mode 0 (not configured), clock mux 0x10 (bit 
 unconfigured (CON 0), gpp25 CON 0x22 DAT 0x3. After the bring-up in sweet_amp.c both amps answered on the first read:
 IRQ1_STATUS4 0x3 (OTP_BOOT_DONE), IRQ1_STATUS3 0x20000000 (OTP_BOOT_ERR clear), DEVID 0x35a40 (CS35L41), REVID 0xb2 (rev B2,
 so the B2 errata table applies). The AoC playback test in the same run behaved as in tr29.
+
+## Patch 0491: first sound from the speakers (run tr31, cycle-20261216T093450Z)
+
+Both amps set up without SPI errors (98 OTP fields unpacked, SP_FORMAT 0x20180000, RX slot 0 left / 1 right, PLL 0x510, digital
+volume -20 dB). Powered up after the AoC source was on: IRQ1_STATUS1 0x01400000 (PUP_DONE, no AMP_SHORT / TEMP / BST errors),
+IRQ1_STATUS3 0x2000002f (bit 1 = PLL lock, the bit Linux unmasks as CS35L41_INT3_UNMASK_PLL_LOCK), PWR_CTRL2 0x3321, not muted;
+power-down reached PDN_DONE at once. The user heard sound from the phone for the 3 s of playback, but as noise ("eher ein
+Rauschen"), not as a 1 kHz tone. Patch 0492 plays silence / sine / square / louder sine segments to find out why.
