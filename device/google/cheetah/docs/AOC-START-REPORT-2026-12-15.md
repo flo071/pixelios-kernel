@@ -505,3 +505,11 @@ registers one at a time.
 CMU_AOC sysmmu gates 0x200000 (clock on), Q-channels 0x3f0002. Sysmmu CTRL 0x24: MMU_ENABLE clear, so it passes the AoC's DMA
 addresses (carveout at 0x98000000 in the AoC view) untranslated, which explains the ring-independent 80 ms loop. CFG 0, STATUS 0.
 Reading +0xc (FLPT_BASE of the non-VM register set) raised the SError; patch 0500 skips it.
+
+## Patch 0500: AoC IOMMU enabled (run tr40, recorded)
+
+Sysmmu before: CTRL 0x24, VERSION 0x80200001, CAPA0 0x41085800, CAPA1 0xe051 (VM set, no block mode), CTRL_VM 0, CFG_VM 0x20000.
+After enabling VID 0 with the firmware table: CTRL 0x25, CFG 0xf80, CTRL_VM 0x9, FLPT 0x8824be; no fault (+0x1000/+0x1004 0)
+during or after playback. The recording is unchanged: 6 s of the 80.000 ms loop for silence, sine and square alike. After the
+feeding loop ended the speaker went on for 3.7 s with a waveform of exact 1 ms period (harmonics 1-6 kHz). Patch 0501 tests a
+static full ring.

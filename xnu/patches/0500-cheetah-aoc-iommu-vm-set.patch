@@ -1,0 +1,18 @@
+Cheetah audio: AoC IOMMU probe without the non-VM FLPT register. Run tr39 (patch 0499): the sysmmu clocks are on (CMU_AOC gates
+CG_VAL set), CTRL reads 0x24 (MMU_ENABLE clear, so the AoC's DMA addresses pass untranslated: 0x98000000-based addresses land
+outside the carveout), CFG 0, STATUS 0; reading +0xc raised the SError, as expected for a sysmmu with the VM register set
+(+0xc only exists in the set without VM). Drop +0xc from the probe; the enable step of patch 0498 uses only VM-set registers.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -799,7 +799,9 @@
+ 	if (st_smmu == NULL) {
+ 		return;
+ 	}
+-	static const uint32_t offs[] = { 0x0, 0x4, 0x8, 0xc, 0x34, 0x870, 0x874, 0x8000, 0x8004, 0x800c, 0x1000, 0x1004 };
++	/* run tr39: CTRL +0 = 0x24 (MMU_ENABLE clear: bypass), CFG 0, STATUS 0; reading +0xc (the FLPT_BASE of the register set
++	 * without VM) raised the SError, so this sysmmu has the VM set (FLPT at 0x800c, samsung-iommu.c:57-61) */
++	static const uint32_t offs[] = { 0x0, 0x4, 0x8, 0x34, 0x870, 0x874, 0x8000, 0x8004, 0x800c, 0x1000, 0x1004 };
+ 	for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+ 		STP("SWEET AOC IOMMU %s: reading +%#x\n", when, offs[i]);
+ 		uint32_t v = st_smmu[offs[i] / 4];
