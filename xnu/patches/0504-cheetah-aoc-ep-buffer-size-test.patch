@@ -1,0 +1,18 @@
+Cheetah audio: EP_SETUP2 buffer size test. Run tr43 (patch 0503): the 250 Hz square written into the ring place before the AoC
+started does not appear in the recording (again the 80 ms loop, now with lines near 1 kHz: 912, 950, 1012 Hz, then the 1 ms tail
+the user heard as "stutter, then beep, then off"); the AoC does not play a copy taken at its boot. EP_SETUP2 now announces a
+7680-byte buffer and 1920-byte period instead of 15360 / 3840, to see whether the loop length follows it.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -974,7 +974,9 @@
+ 		c[i] = 0;
+ 	}
+ 	st_hdr(c, 298, 18);
+-	uint32_t bs = rsz, ps = rsz / 4;
++	/* patch 0504: half the buffer (7680 bytes = 40 ms) and period (1920 bytes = 10 ms): if the recorded 80 ms loop shrinks to
++	 * 40 ms, it is the AoC's endpoint buffer sized by this command */
++	uint32_t bs = rsz / 2, ps = rsz / 8;
+ 	for (int i = 0; i < 4; i++) {
+ 		c[9 + i] = (uint8_t)(bs >> (8 * i));
+ 		c[13 + i] = (uint8_t)(ps >> (8 * i));

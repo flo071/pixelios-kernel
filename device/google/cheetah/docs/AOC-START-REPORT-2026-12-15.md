@@ -533,3 +533,9 @@ may not be the whole picture. Patch 0503 pre-fills the ring place before the AoC
 No 250 Hz square in the recording: about 5.5 s of the 80.000 ms loop (lines 912, 950, 1012, 2338, 2962, 3050 Hz), then about
 3.5 s of the 1 ms periodic tail, then silence. The AoC does not play a boot-time copy of the ring place. Patch 0504 halves the
 EP_SETUP2 buffer size.
+
+## Patch 0504: EP_SETUP2 buffer 7680 / period 1920 (run tr44, recorded; user: "stutter/noise, then beep, then off")
+
+The loop stays exactly 80.000 ms (ring length 15360 bytes), so it is not the endpoint buffer. Per-millisecond analysis of the
+averaged loop shows the 1 kHz of the static sine in most blocks, but with jumping phase and amplitude. Patch 0505 cleans the ring
+from the AP data cache after every write.
