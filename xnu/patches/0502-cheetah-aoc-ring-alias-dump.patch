@@ -1,0 +1,32 @@
+Cheetah audio: dump the untranslated ring alias. Run tr41 (patch 0501): with all 15360 ring bytes a seamless 1 kHz sine that is
+never rewritten, the recording is again an 80.000 ms loop without a 1 kHz line (different lines than in tr40), and after the
+feeding stops a 1 ms periodic tail (harmonics differ from tr40). The AoC plays ring-sized data from somewhere else. Read-only dump
+of the 15360 bytes at the AoC view address of the ring taken as a physical address (0x98000000 + ipc + ring offset), before the
+same static-ring playback, to compare their sound with the recording.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -1006,6 +1006,23 @@
+ 	uint32_t fed = st_ring_feed(dn, ring, &phase, rsz);
+ 	st_full = 0;
+ 	STP("SWEET AOC PLAY: ring %u bytes at +%#x, prefilled %u (tx %u rx %u)\n", rsz, dn[0], fed, dn[3], dn[4]);
++	/* patch 0502: the recorded 80 ms loop does not depend on the ring data. If the AoC's DMA address passes the IOMMU untranslated,
++	 * it reads the ring at the AoC view address 0x98000000 + ipc + offset as a physical address (aoc.c:1884-1885). Dump those 15360
++	 * bytes (read only) so their sound can be compared with the recording. */
++	if (st_amp_play) {
++		void *ah = NULL;
++		uint64_t apa = 0x98000000ull + st_ipc_off + dn[0];
++		volatile uint32_t *al = (volatile uint32_t *)sweet_phys_map_wc(apa, rsz, &ah);
++		if (al != NULL) {
++			for (uint32_t i = 0; i < rsz / 4; i += 16) {
++				STP("SWEET ALIAS %04x: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", i * 4,
++				    al[i], al[i + 1], al[i + 2], al[i + 3], al[i + 4], al[i + 5], al[i + 6], al[i + 7], al[i + 8], al[i + 9],
++				    al[i + 10], al[i + 11], al[i + 12], al[i + 13], al[i + 14], al[i + 15]);
++			}
++			sweet_phys_unmap(ah);
++			STP("SWEET ALIAS: dumped %u bytes at PA %#llx\n", rsz, apa);
++		}
++	}
+ 	for (int i = 0; i < 32; i++) {
+ 		c[i] = 0;
+ 	}

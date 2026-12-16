@@ -520,3 +520,10 @@ All 15360 bytes prefilled with 80 periods of the 1 kHz sine and never rewritten 
 The recording is again the 80.000 ms loop, no 1 kHz line, with other lines than in tr40 (4838-5888 Hz, 1862, 1950 Hz). After
 the feeding stops a 1 ms periodic tail follows for about 4 s, its harmonics differ from tr40's. Patch 0502 dumps the untranslated
 alias of the ring address.
+
+## Patch 0502: alias dump (run tr42, recorded)
+
+With the AoC IOMMU left as found (bypass in the non-secure view), the 15360 bytes at PA 0x98000000 + ipc + 0xe8000 were dumped
+(kernel-like words, 27 % zero). Their spectrum (as s16 stereo, looped) does not match the recorded loop (log-spectrum correlation
+0.07). Since gsa-enabled Linux never programs the AoC IOMMU itself (aoc.c:619-632; GSA handles it), the bypass reading of CTRL
+may not be the whole picture. Patch 0503 pre-fills the ring place before the AoC starts.
