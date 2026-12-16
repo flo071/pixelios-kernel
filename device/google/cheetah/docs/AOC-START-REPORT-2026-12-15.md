@@ -539,3 +539,10 @@ EP_SETUP2 buffer size.
 The loop stays exactly 80.000 ms (ring length 15360 bytes), so it is not the endpoint buffer. Per-millisecond analysis of the
 averaged loop shows the 1 kHz of the static sine in most blocks, but with jumping phase and amplitude. Patch 0505 cleans the ring
 from the AP data cache after every write.
+
+## Patch 0505: ring cleaned from the AP data cache (run tr45, recorded; user: "stutter, beep, off")
+
+By physical address flush_dcache64 panicked (phystokv_range: illegal PA 0x956e8000, the carveout is outside the kernel's
+physical map); by virtual address it ran. No change: about 5.5 s of the 80.000 ms loop (lines 800, 838, 912, 950, 1000, 2338 Hz),
+then the 1 ms periodic tail, then silence. AP cache is not the cause. Next idea (not run yet): the AoC signal generator
+(EP_SETUP mode ENTRYPOINT_MODE_SIGGEN + CMD_AUDIO_OUTPUT_CFG_SIGGEN 225) to split the ring read path from the TDM/amp path.

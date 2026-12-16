@@ -1,0 +1,50 @@
+Cheetah audio: clean the playback ring out of the AP data cache. Run tr44 (patch 0504): with a 7680-byte EP_SETUP2 buffer the
+recorded loop is still exactly 80 ms (the ring length, not the endpoint buffer). Inside the loop the 1 kHz of the static sine is
+present in pieces with jumping phase, and the loop differs from boot to boot: consistent with the AoC reading DRAM in which only
+some ring lines hold the data written by the AP while the rest is stale, i.e. the sweet_phys_map_wc mapping behaves as cacheable.
+After every ring write the ring is now cleaned and invalidated by virtual address (flush_dcache64; by physical address it panicked
+in phystokv_range in the first tr45 attempt, the carveout is outside the kernel's physical map). EP_SETUP2 back to 15360 / 3840.
+Static sine ring as in tr41-tr44.
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -756,6 +756,7 @@
+ extern void sweet_amp_rxslot(int left, int right);	/* sweet_amp.c (patch 0497) */
+ static int st_zero;	/* patch 0497: feed silence */
+ static int st_full;	/* patch 0501: prefill the whole ring */
++static uint64_t st_ring_pa;	/* patch 0505 */
+ static int st_alias_dump;	/* patch 0503: the alias dump of patch 0502 is off (run tr42: no match) */
+ static uint32_t st_iommu_mode;	/* boot-arg sweetaociommu: 1 before playback (patch 0498), 2 before GSA_AOC_START (patch 0503) */
+ 
+@@ -929,6 +930,14 @@
+ 		ring[(o + 3) % sz] = (uint8_t)((uint16_t)v >> 8);
+ 	}
+ 	__asm__ volatile("dsb sy" ::: "memory");
++	/* patch 0505: clean the ring out of the AP data cache. Runs tr40-tr44 recorded an 80 ms loop (the ring length) that changes
++	 * from boot to boot and holds only pieces of the static sine: as if most ring lines never left the AP cache, i.e. the
++	 * "write-combine" mapping is cacheable here and the AoC (not coherent) reads stale DRAM. */
++	/* by virtual address: the carveout is outside the kernel's physical map, flush_dcache64(pa, .., TRUE) panics in
++	 * phystokv_range (run tr45) */
++	if (n != 0 && st_ring_pa != 0 && !st_ring_static) {
++		flush_dcache64((addr64_t)(uintptr_t)ring, sz, FALSE);
++	}
+ 	dn[3] = dn[3] + n;
+ 	dn[5] = (wp + n) % sz;
+ 	return n;
+@@ -946,6 +955,7 @@
+ 	}
+ 	void *rh = NULL;
+ 	volatile uint8_t *ring = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + dn[0], rsz, &rh);
++	st_ring_pa = AOC_CARVEOUT_PA + st_ipc_off + dn[0];
+ 	if (ring == NULL) {
+ 		return;
+ 	}
+@@ -976,7 +986,7 @@
+ 	st_hdr(c, 298, 18);
+ 	/* patch 0504: half the buffer (7680 bytes = 40 ms) and period (1920 bytes = 10 ms): if the recorded 80 ms loop shrinks to
+ 	 * 40 ms, it is the AoC's endpoint buffer sized by this command */
+-	uint32_t bs = rsz / 2, ps = rsz / 8;
++	uint32_t bs = rsz, ps = rsz / 4;	/* patch 0505: back to 15360 / 3840 (tr44: the loop stayed 80 ms with 7680 / 1920) */
+ 	for (int i = 0; i < 4; i++) {
+ 		c[9 + i] = (uint8_t)(bs >> (8 * i));
+ 		c[13 + i] = (uint8_t)(ps >> (8 * i));
