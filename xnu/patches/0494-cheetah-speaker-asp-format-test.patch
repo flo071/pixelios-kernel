@@ -1,0 +1,99 @@
+Cheetah audio: ASP frame format test. Runs tr32/tr33 showed the speaker output follows the signal (silence silent, square louder)
+but a 1 kHz sine is heard as noise, with or without VMON/IMON feedback, which points at a frame format mismatch between the AoC
+TDM_0 master and the amps. The sine now plays for 4 x 3 s at 0 dB amp volume, the amps powered down and up between segments
+with SP_FORMAT variants: dsp_a NB_NF (as before), dsp_a with SCLK inverted, dsp_a with LRCLK inverted, i2s NB_NF. Writes amp
+registers; not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -749,6 +749,7 @@
+ extern void sweet_amp_feedback(int on);	/* sweet_amp.c (patch 0493) */
+ extern void sweet_amp_snap(uint32_t *out);
+ extern void sweet_amp_clear(void);
++extern void sweet_amp_format(int v);	/* sweet_amp.c (patch 0494) */
+ static int st_fb_pass;	/* patch 0493: 0 = no feedback, 1 = VMON/IMON feedback on */
+ static const int16_t st_sine1k[48] = {
+ 	0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2030, 2048, 2030, 1978, 1892, 1774, 1625, 1448, 1247, 1024, 784, 530,
+@@ -903,7 +904,7 @@
+ 			IODelay(20000);
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
+ 			sweet_amp_volume(817);
+-			sweet_amp_feedback(st_fb_pass);
++			sweet_amp_format(0);
+ 			sweet_amp_clear();
+ 			sweet_amp_on();
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
+@@ -914,7 +915,8 @@
+ 		}
+ 		uint64_t t0 = mach_absolute_time();
+ 		int volup = 0;
+-		int dur = st_seg_on ? 20000 : 3000;
++		int dur = st_amp_play ? 14000 : 3000;	/* patch 0494: four 3 s format variants */
++		int var = 0;
+ 		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
+@@ -923,8 +925,20 @@
+ 				sweet_amp_volume(817);
+ 				volup = 1;
+ 			}
+-			if (st_seg_on && dn[4] - rx0 >= 4u * 144000u * 4u + 15360u) {
+-				break;	/* all four segments played out */
++			if (st_amp_play) {
++				uint32_t played = (dn[4] - rx0) / (3u * 192000u);
++				if (played >= 4) {
++					break;
++				}
++				if ((int)played != var) {
++					var = (int)played;
++					sweet_amp_off();
++					total += st_ring_feed(dn, ring, &phase, rsz);
++					sweet_amp_format(var);
++					sweet_amp_clear();
++					sweet_amp_on();
++					total += st_ring_feed(dn, ring, &phase, rsz);
++				}
+ 			}
+ 			if (st_amp_play && ms % 50 == 0) {
+ 				sweet_amp_snap(snapc);
+@@ -1500,11 +1514,7 @@
+ 						if (play != 0 && n == 9 && pb0 >= 0) {
+ 							st_fb_pass = 0;
+ 							st_aoc_play_test(sw, soff, ssz, oc, pb0);
+-							if (st_amp_play) {
+-								IOSleep(2000);
+-								st_fb_pass = 1;
+-								st_aoc_play_test(sw, soff, ssz, oc, pb0);
+-							}
++
+ 							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
+ 						}
+ 					}
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -608,3 +608,25 @@
+ 		}
+ 	}
+ }
++
++/*
++ * patch 0494: ASP frame format variants, to find the format the AoC drives on TDM_0 (the DTS only says dsp_a; inversion and
++ * clock edges are not documented in the sources we have). SP_FORMAT 0x4808: ASP_FMT bits 10:8 (0 = DSP_A, 2 = I2S), SCLK_INV
++ * bit 6, LRCLK_INV bit 2 (h:551-558, 614-615; c:2600-2678). Variant 0 = dsp_a NB_NF (patch 0491), 1 = dsp_a SCLK inverted,
++ * 2 = dsp_a LRCLK inverted, 3 = i2s NB_NF.
++ */
++void sweet_amp_format(int v);
++void
++sweet_amp_format(int v)
++{
++	uint32_t fmt = (v == 3) ? 2u : 0u, sinv = (v == 1) ? 1u : 0u, linv = (v == 2) ? 1u : 0u;
++	for (int amp = 0; amp < 2; amp++) {
++		amp_upd(amp, 0x4808, 0x0700, fmt << 8);
++		amp_upd(amp, 0x4808, 0x40, sinv << 6);
++		amp_upd(amp, 0x4808, 0x04, linv << 2);
++	}
++	uint32_t f = 0;
++	sweet_amp_read(0, 0x4808, &f);
++	printf("SWEET AMP: format variant %d (%s): SP_FORMAT %#x\n", v,
++	    v == 0 ? "dsp_a NB_NF" : v == 1 ? "dsp_a SCLK inverted" : v == 2 ? "dsp_a LRCLK inverted" : "i2s NB_NF", f);
++}

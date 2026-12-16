@@ -465,3 +465,9 @@ playback stops on its own at higher level. Patch 0493 tests the VMON/IMON feedba
 Both 3 s passes (amp 0 dB, VMON/IMON feedback off, then on) played the full 3 s, heard as noise, not as a tone. IRQ1_STATUS1 bit 9
 is already set at the start of playback, so it is not a shutdown marker. Together with tr32 (silence silent, square louder) the
 output follows the signal but is garbled: a frame format mismatch is the next suspect (patch 0494).
+
+## Patch 0494: ASP format variants (run tr34)
+
+dsp_a NB_NF, dsp_a SCLK inverted, dsp_a LRCLK inverted and i2s NB_NF were audibly different but all noise, none a tone. A wrong
+per-sample format keeps a periodic input periodic (a distorted tone or buzz), so the time structure is broken before the amps:
+next suspect is the ring feeding (patch 0495).
