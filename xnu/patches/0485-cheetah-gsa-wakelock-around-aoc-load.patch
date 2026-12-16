@@ -1,0 +1,154 @@
+Cheetah audio, AoC: send GSA WAKELOCK_ACQUIRE (150) before LOAD_AOC_FW_IMG (90) and WAKELOCK_RELEASE (151) after it, as the Linux
+pKVM build does for every data-transfer command (soc/gs 057ab18 gsa_mbox.c:435-559). The mailbox exchange is factored into
+st_gsa_cmd. Run tr18 (slot a, bootloader 15902555, firmware from vendor_a of the same build) still got err 1 for command 90 alone, so
+the build mismatch was not the cause. Only commands 90/150/151 are sent. Not independently reviewed (local wip, rule 8).
+Run tr19: 150 and 151 answer err 0, 90 still err 1. Also tries three header addresses in turn: a 16 KiB-aligned buffer inside the
+kernel image (physical address possibly below 4 GiB, like Linux's coherent buffer), the allocated page, and the carveout copy.
+Run tr20: refused for all three (the kernel image is above 4 GiB as well). First candidate now: PA 0xc1000000 in the low DRAM bank,
+in a gap between reserved-memory regions (a guess).
+Run tr21: the low page 0xc1000000 is refused too. Also waits for and logs the AoC power-up ack (aoc_req + 0x40, aoc_v1.c:93-105).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -431,6 +431,43 @@
+ 	    *(uint32_t *)(h + 0x404), *(uint32_t *)(h + 0x408), *(uint32_t *)(h + 0x40C));
+ }
+ 
++/*
++ * Patch 0485: one GSA mailbox command, as exec_mbox_cmd_sync_locked does it (soc/gs 057ab18 gsa_mbox.c:255-330): SR0 cmd, SR1 argc,
++ * SR2.. args; clear + unmask INTMR0 bit 0; INTGR1 := 1; wait for INTSR0 bit 0; reply SR0 cmd|1<<31, SR1 err, SR2 argc. Polled
++ * (10 ms steps, 15 s). Returns the err word, or -1 on timeout / a reply for another command.
++ */
++static int
++st_gsa_cmd(volatile uint32_t *mb, uint32_t cmd, const uint32_t *args, uint32_t argc, const char *what)
++{
++	mb[0x28 / 4] = 0xFFFF;	/* INTMR0: mask all (gsa_mbox.c:234-236) */
++	mb[0x80 / 4] = cmd;
++	mb[0x84 / 4] = argc;
++	for (uint32_t i = 0; i < argc; i++) {
++		mb[(0x88 / 4) + i] = args[i];
++	}
++	mb[0x24 / 4] = 1;	/* INTCR0: clear the response bit */
++	mb[0x28 / 4] = 0xFFFE;	/* INTMR0: unmask bit 0 */
++	__asm__ volatile("dsb sy" ::: "memory");
++	mb[0x40 / 4] = 1;	/* INTGR1: raise the request */
++	int t;
++	for (t = 0; t < 1500 && !(mb[0x2C / 4] & 1); t++) {
++		IOSleep(10);
++	}
++	uint32_t s0 = mb[0x80 / 4], s1 = mb[0x84 / 4], s2 = mb[0x88 / 4];
++	mb[0x24 / 4] = 1;
++	mb[0x28 / 4] = 0xFFFF;
++	STP("SWEET AOC: GSA %s (%u): reply after %d ms: %s, SR0 %#x err %u argc %u\n", what, cmd, t * 10, t < 1500 ? "ok" : "TIMEOUT", s0, s1,
++	    s2);
++	if (t >= 1500 || s0 != (cmd | 0x80000000u)) {
++		return -1;
++	}
++	return (int)s1;
++}
++
++/* run tr19 follow-up: a header buffer inside the kernel image, whose physical address may lie below 4 GiB (normal DRAM, outside
++ * the AoC carveout), as Linux's dma_alloc_coherent buffer would. */
++static uint8_t st_hdr_static[16384] __attribute__((aligned(16384)));
++
+ static uint8_t *st_hdr_low;	/* run tr13 follow-up: a header page below 4 GiB, taken early (sweet_trusty_start) */
+ static volatile uint32_t *st_cv;	/* first page of the carveout (superbin header), write-combine */
+ static volatile uint32_t *st_pb;	/* page of the parameter block / control block at carveout + ipc_offset */
+@@ -522,7 +559,17 @@
+ 	st_step = 100;
+ 	req[0] = 1;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	STP("SWEET AOC: aoc_req := 1\n");
++	/* run tr21 follow-up: wait for the AoC power-up ack as aoc_watchdog_restart does (aoc_v1.c:87-105: aoc_req = 1, then poll
++	 * readl(aoc_req + 0x40) for up to 2 s). Read-only. */
++	{
++		int at;
++		uint32_t ack = req[0x40 / 4];
++		for (at = 0; at < 20 && !(ack & 1); at++) {
++			IOSleep(100);
++			ack = req[0x40 / 4];
++		}
++		STP("SWEET AOC: aoc_req := 1; ack (aoc_req+0x40) %#x after %d ms\n", ack, at * 100);
++	}
+ 	/* body -> carveout offset 0 */
+ 	/* run tr9: one 48 MiB mapping panicked in kmem_alloc (no kernel VA); run tr10: ml_io_unmap of an ml_io_map window panicked (those
+ 	 * mappings are permanent). Copy through 1 MiB write-combine IOMemoryDescriptor windows that are really released. */
+@@ -572,9 +619,32 @@
+ 			memcpy(hw, hdrpg, AOC_AUTH_HDR);
+ 			__asm__ volatile("dsb sy" ::: "memory");
+ 			sweet_phys_unmap(hh);
+-			hpa = 0x96000000u;
+ 		}
+ 	}
++	memcpy(st_hdr_static, hdrpg, AOC_AUTH_HDR);
++	for (uintptr_t a = (uintptr_t)st_hdr_static; a < (uintptr_t)st_hdr_static + AOC_AUTH_HDR; a += 64) {
++		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	/* run tr20: the kernel image is above 4 GiB too (0x88249e000); all three refused. XNU only manages the 0x880000000 bank; the low
++	 * bank 0x80000000-0xffffffff is Linux's normal DRAM there. PA 0xc1000000 lies in the gap 0xc0000000-0xc3000000 between the
++	 * kernel DTS reserved-memory regions (0xb7200000+0x8e00000 and 0xc3000000+0x80000, kernel-devicetree.dts:17642, 17681), far from
++	 * the shim image (0x80000000+), the ABL initrd (0xb0000000-0xb20ed037) and pstore (0xfd3ff000). Guess: a free low page. */
++	uint64_t lowpa = 0xc1000000u;
++	{
++		void *lh = NULL;
++		void *lw = sweet_phys_map_wc(lowpa, PAGE_SIZE, &lh);
++		if (lw != NULL) {
++			memcpy(lw, hdrpg, AOC_AUTH_HDR);
++			__asm__ volatile("dsb sy" ::: "memory");
++			sweet_phys_unmap(lh);
++		} else {
++			lowpa = 0;
++		}
++	}
++	uint64_t hcand[4] = { lowpa, kvtophys((vm_offset_t)st_hdr_static), hpa, 0x96000000u };
++	STP("SWEET AOC: header candidates: low DRAM %#llx, kernel-image buffer %#llx, page %#llx, carveout %#llx\n", hcand[0], hcand[1],
++	    hcand[2], hcand[3]);
+ 	{
+ 		void *uh = NULL;
+ 		volatile uint32_t *u = (volatile uint32_t *)sweet_phys_map_wc(hpa, PAGE_SIZE, &uh);
+@@ -589,27 +659,24 @@
+ 		goto out;
+ 	}
+ 	st_step = 102;
+-	mb[0x28 / 4] = 0xFFFF;	/* INTMR0: mask all (gsa_mbox.c:234-236) */
+-	mb[0x80 / 4] = 90;	/* SR0 cmd */
+-	mb[0x84 / 4] = 4;	/* SR1 argc */
+-	mb[0x88 / 4] = (uint32_t)hpa;
+-	mb[0x8C / 4] = (uint32_t)(hpa >> 32);
+-	mb[0x90 / 4] = AOC_CARVEOUT_PA;
+-	mb[0x94 / 4] = 0;
+-	mb[0x24 / 4] = 1;	/* INTCR0: clear the response bit */
+-	mb[0x28 / 4] = 0xFFFE;	/* INTMR0: unmask bit 0 */
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	mb[0x40 / 4] = 1;	/* INTGR1: raise the request */
+-	STP("SWEET AOC: GSA LOAD_AOC_FW_IMG sent (header pa %#llx)\n", hpa);
+-	int t;
+-	for (t = 0; t < 1500 && !(mb[0x2C / 4] & 1); t++) {
+-		IOSleep(10);
++	/* runs tr11-tr18: command 90 alone is refused at once with err 1, with the matching firmware too (tr18, slot a). Linux pKVM
++	 * builds (the phone's kernel) wrap every data-transfer command, 90 included, in WAKELOCK_ACQUIRE 150 / WAKELOCK_RELEASE 151:
++	 * "DATA XFER command requires proper SYSMMU_S2 configuration ... GSA SYSMMU_S2 is in GSACORE power domain" (gsa_mbox.c:435-559). */
++	int lerr = -1;
++	for (int c = 0; c < 4 && lerr != 0; c++) {
++		hpa = hcand[c];
++		if (hpa == 0 || hpa >= (1ull << 36)) {
++			continue;
++		}
++		int wl = st_gsa_cmd(mb, 150, NULL, 0, "WAKELOCK_ACQUIRE");
++		uint32_t la[4] = { (uint32_t)hpa, (uint32_t)(hpa >> 32), AOC_CARVEOUT_PA, 0 };
++		STP("SWEET AOC: GSA LOAD_AOC_FW_IMG try %d (header pa %#llx)\n", c, hpa);
++		lerr = st_gsa_cmd(mb, 90, la, 4, "LOAD_AOC_FW_IMG");
++		if (wl == 0) {
++			st_gsa_cmd(mb, 151, NULL, 0, "WAKELOCK_RELEASE");
++		}
+ 	}
+-	uint32_t s0 = mb[0x80 / 4], s1 = mb[0x84 / 4], s2 = mb[0x88 / 4];
+-	mb[0x24 / 4] = 1;
+-	mb[0x28 / 4] = 0xFFFF;
+-	STP("SWEET AOC: GSA reply after %d ms: INTSR0 bit %s, SR0 %#x err %u argc %u\n", t * 10, t < 1500 ? "set" : "TIMEOUT", s0, s1, s2);
+-	if (t >= 1500 || s0 != (90u | 0x80000000u) || s1 != 0) {
++	if (lerr != 0) {
+ 		STP("SWEET AOC: stop: GSA load failed (1 invalid args, 2 auth failed, 3 busy, 4 already running, 131 bad state)\n");
+ 		goto out;
+ 	}

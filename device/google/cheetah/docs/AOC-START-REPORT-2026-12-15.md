@@ -375,3 +375,22 @@ Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This inv
   - The active slot b only has bootloader-side images; by version, these come from an earlier beta.
   - No aoc.bin matching slot b's GSA exists on the phone.
   - Next, needs the user: either boot from slot a (its bootloader should match vendor_a, unverified), or get the aoc.bin of the slot-b build.
+
+## Slot a and GSA argument tests, 2026-12-16 (runs tr18-tr22, patch 0485)
+- **Slot a.** The user switched to slot a and restored its factory boot images.
+  - Slot a runs bootloader cloudripper-17.0-15902555, Trusty 15729144 and baseband g5300q-260604-260807-B-16036236, all matching CP3A.
+  - The Trusty client works there unchanged.
+  - Command 90 with the matching `vendor_a` aoc.bin still answers **err 1** at once (tr18). The build mismatch was not the cause.
+- **Wakelock.** WAKELOCK_ACQUIRE 150 and WAKELOCK_RELEASE 151 answer err 0. Command 90 between them still answers err 1 (tr19).
+- **Header address.** Command 90 answered err 1 for every address tried:
+  - a buffer in the kernel image at 0x88249e000 (tr20; XNU only manages the 0x880000000 bank)
+  - the allocated page at 0x885/0x886xxxxxx
+  - the carveout copy at 0x96000000
+  - a low-bank page at 0xc1000000, in a reserved-memory gap (tr21; a guess that the page is free)
+- **AoC power ack.** The AoC power-up ack at aoc_req+0x40 reads 0x1 at once (tr22). Command 90 is refused anyway.
+- **Unchanged.** Every reply comes within the first 10 ms poll, so GSA rejects before it could have read and authenticated 21 MB.
+- **Open hypotheses (unverified):**
+  - The GSA S2MPU (`s2mpu_gsa@17c60000`, off-at-boot) is not configured. Linux pKVM programs it; we do not.
+  - GSA refuses requests that do not come from a pKVM host.
+  - A precondition that is not visible in the GPL sources.
+- **Possible diagnostic:** GSA_MB_CMD_DBG_GET_BOOT_CRUMBS (5). It is not on the user's allowed command list.
