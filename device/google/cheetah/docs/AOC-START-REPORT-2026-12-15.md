@@ -451,3 +451,11 @@ volume -20 dB). Powered up after the AoC source was on: IRQ1_STATUS1 0x01400000 
 IRQ1_STATUS3 0x2000002f (bit 1 = PLL lock, the bit Linux unmasks as CS35L41_INT3_UNMASK_PLL_LOCK), PWR_CTRL2 0x3321, not muted;
 power-down reached PDN_DONE at once. The user heard sound from the phone for the 3 s of playback, but as noise ("eher ein
 Rauschen"), not as a 1 kHz tone. Patch 0492 plays silence / sine / square / louder sine segments to find out why.
+
+## Patch 0492: segment test (run tr32, cycle-20261216T094451Z)
+
+The AoC pulled 2 320 128 bytes in 11 996 ms (193 400 B/s, 48 kHz s16 stereo). Heard by the user: segment 2 (1 kHz sine, amp
+-20 dB) noise; segment 3 (250 Hz square) louder; segment 4 (sine, amp 0 dB) a short high tone, then nothing. After power-down
+both amps showed IRQ1_STATUS1 0x01400200 and IRQ1_STATUS3 0x2000803f: bit 9 of STATUS1 and bit 15 of STATUS3 are new against
+the start of playback; the Linux driver does not name either bit. The data path is right (the tone is audible at 0 dB); the
+playback stops on its own at higher level. Patch 0493 tests the VMON/IMON feedback path Android enables.

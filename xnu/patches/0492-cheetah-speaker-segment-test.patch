@@ -1,0 +1,101 @@
+Cheetah audio: speaker test in four 3 s segments, to tell where the noise heard in run tr31 comes from (amp idle noise vs. a data
+format mismatch): silence, the 1 kHz sine of 0489 (about -24 dBFS), a 250 Hz square wave of the same peak, and the 1 kHz sine again
+with the amp digital volume raised from -20 dB to 0 dB. The loop now reports the real elapsed time (mach_absolute_time) instead of
+assuming 3 s. Active with sweetampplay=1. Writes amp registers; not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -742,6 +742,10 @@
+  * ENTRYPOINT_MODE_PLAYBACK 0. Ring writes follow aoc_ipc_core.c:185-210 (copy at wp, wrap), 53-65 (tx += n, wp = (wp + n) % size)
+  * and 578-600 (reset the write pointer to the ring start); the ring is not push, so no doorbell (aoc_service_core.c:194-195).
+  */
++static int st_seg_on;		/* patch 0492 */
++static uint64_t st_seg_frames;
++extern void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
++extern void sweet_amp_volume(uint32_t vol);	/* sweet_amp.c (patch 0492) */
+ static const int16_t st_sine1k[48] = {
+ 	0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2030, 2048, 2030, 1978, 1892, 1774, 1625, 1448, 1247, 1024, 784, 530,
+ 	267, 0, -267, -530, -784, -1024, -1247, -1448, -1625, -1774, -1892, -1978, -2030, -2048, -2030, -1978, -1892, -1774, -1625,
+@@ -787,8 +791,18 @@
+ 	n &= ~3u;	/* whole stereo frames */
+ 	uint32_t wp = dn[5];
+ 	for (uint32_t i = 0; i < n; i += 4) {
++		/* patch 0492: segmented test signal when st_seg_on: 3 s each of silence, 1 kHz sine, 250 Hz square, 1 kHz sine */
+ 		int16_t v = st_sine1k[*phase];
+ 		*phase = (*phase + 1) % 48;
++		if (st_seg_on) {
++			uint32_t seg = (uint32_t)(st_seg_frames / 144000u);
++			if (seg == 0 || seg >= 4) {
++				v = 0;
++			} else if (seg == 2) {
++				v = ((st_seg_frames % 192u) < 96u) ? 2048 : -2048;
++			}
++			st_seg_frames++;
++		}
+ 		uint32_t o = (wp + i) % sz;
+ 		ring[o] = (uint8_t)v;
+ 		ring[(o + 1) % sz] = (uint8_t)((uint16_t)v >> 8);
+@@ -868,6 +882,8 @@
+ 	}
+ 	uint32_t phase = 0;
+ 	uint32_t rx0 = dn[4];
++	st_seg_on = st_amp_play;
++	st_seg_frames = 0;
+ 	uint32_t fed = st_ring_feed(dn, ring, &phase, rsz);
+ 	STP("SWEET AOC PLAY: ring %u bytes at +%#x, prefilled %u (tx %u rx %u)\n", rsz, dn[0], fed, dn[3], dn[4]);
+ 	for (int i = 0; i < 32; i++) {
+@@ -885,9 +901,20 @@
+ 			sweet_amp_on();
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
+ 		}
+-		for (int ms = 0; ms < 3000; ms += 5) {
++		uint64_t t0 = mach_absolute_time();
++		int volup = 0;
++		int dur = st_seg_on ? 20000 : 3000;
++		for (int ms = 0; ms < dur; ms += 5) {
+ 			IODelay(5000);
+ 			total += st_ring_feed(dn, ring, &phase, rsz);
++			if (st_seg_on && !volup && st_seg_frames >= 3u * 144000u) {
++				/* segment 4 is reaching the ring: digital volume -20 dB -> 0 dB (patch 0492) */
++				sweet_amp_volume(817);
++				volup = 1;
++			}
++			if (st_seg_on && dn[4] - rx0 >= 4u * 144000u * 4u + 15360u) {
++				break;	/* all four segments played out */
++			}
+ 			if (ms % 500 == 0) {
+ 				printf("SWEET AOC PLAY: t %d ms rx %u (+%u) tx %u\n", ms, dn[4], dn[4] - rx0, dn[3]);
+ 				if (st_amp_play && (ms == 0 || ms == 1500)) {
+@@ -896,7 +923,10 @@
+ 				}
+ 			}
+ 		}
+-		STP("SWEET AOC PLAY: fed %llu bytes, AoC read %u bytes in 3 s (%u expected at 192000 B/s)\n", total, dn[4] - rx0, 576000u);
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		STP("SWEET AOC PLAY: fed %llu bytes, AoC read %u bytes in %llu ms (192000 B/s = 48 kHz s16 stereo)\n", total, dn[4] - rx0,
++		    ns / 1000000ull);
+ 		if (st_amp_play) {
+ 			sweet_amp_off();
+ 			sweet_amp_status("after off");
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -534,3 +534,18 @@
+ 		printf("SWEET AMP: %s off, PDN_DONE after %d ms\n", amp == 0 ? "left" : "right", t);
+ 	}
+ }
++
++/* patch 0492: set the digital volume of both amps (1/8 dB steps, 817 = 0 dB, clamped to 0 dB; c:1225-1233) */
++void sweet_amp_volume(uint32_t vol);
++void
++sweet_amp_volume(uint32_t vol)
++{
++	if (vol > 817) {
++		vol = 817;
++	}
++	uint32_t volf = (vol == 0) ? 0 : (vol < 817 ? vol + 0x4CF : vol - 817);
++	for (int amp = 0; amp < 2; amp++) {
++		amp_upd(amp, 0x6000, 0x7FF << 3, volf << 3);
++	}
++	printf("SWEET AMP: digital volume %u\n", vol);
++}
