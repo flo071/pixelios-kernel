@@ -394,3 +394,23 @@ Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This inv
   - GSA refuses requests that do not come from a pKVM host.
   - A precondition that is not visible in the GPL sources.
 - **Possible diagnostic:** GSA_MB_CMD_DBG_GET_BOOT_CRUMBS (5). It is not on the user's allowed command list.
+
+## AoC running, 2026-12-16 (runs tr23-tr26, patch 0486)
+- **tr23.** DBG_GET_BOOT_CRUMBS (5) with no arguments answers err 1. Not used further.
+- **tr24.** TEST_ECHO (34) answers err 1 for argc 1 and for argc 4.
+- **tr25 (cause found).** A read-only dump of the GSA S2MPU at `s2mpu_gsa@17c60000` showed:
+  - Before command 90: ctrl0 0x1 (enabled), version 0x11000002 (v1), no fault.
+  - After command 90: fault status 0x1, **vid0 pa 0xc1000000** (the header page), info 0x470004.
+  - So the S2MPU stops GSA from reading the header, and GSA answers INVALID_ARGS.
+  - On Android, pKVM opens host memory in this S2MPU (soc/gs pkvm-s2mpu/common/hyp/s2mpu.c, io-mpt-s2mpu.c); here nobody does.
+- **tr26 (fix).** The L1 attributes of gigabytes 2, 3, 34 and 35 read 0 (closed) for all 8 VIDs.
+  - With boot-arg `sweetgsas2=1`, while GSA holds its wakelock:
+    - set L1ENTRY_ATTR(vid, 3) = 0x6 (1G RW) for VIDs 0-7, then ALL_INVALIDATION plus the sysmmu_sync at 0x17c70000;
+    - send command 90 with the header at 0xc1000000;
+    - restore the attributes.
+  - **Command 90 answered err 0** (after 30 ms), with no S2MPU fault.
+  - The parameter block was written. **GSA_AOC_START over Trusty answered state 2 (RUNNING).**
+- The body at 0x94000000 sits in gigabyte 2, which stays closed. GSA seems to reach it without the S2MPU, or the body path is
+  not filtered (unverified).
+- **Next:** check that the AoC firmware has booted (its control block or mailboxes), then the AoC IPC channels for audio, then the
+  CS35L41 amplifiers.

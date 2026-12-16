@@ -1,0 +1,188 @@
+Cheetah audio, AoC: diagnostic, user OK 2026-12-16: send GSA_MB_CMD_DBG_GET_BOOT_CRUMBS (5, inherited ROM command, soc/gs gsa_mbox.h:20)
+before and after the LOAD_AOC_FW_IMG attempts and print all 16 mailbox shared registers. Linux never sends it, so the reply layout is
+unknown. Not independently reviewed (local wip, rule 8).
+Run tr23: crumbs with argc 0 answers err 1 too. Adds GSA_MB_TEST_CMD_ECHO (34) with 1 and 4 marker arguments (user OK 2026-12-16).
+Run tr24: ECHO answers err 1 for argc 1 and 4 as well. Adds a read-only dump of the GSA S2MPU (0x17c60000) under the wakelock,
+before and after the first command 90.
+Run tr25: the GSA S2MPU at 0x17c60000 is enabled (ctrl0 1, version 0x11000002) and records a fault at the header PA right after
+command 90 (fault status 1, vid 0, pa 0xc1000000). So GSA cannot read the header, which explains INVALID_ARGS. pKVM opens host
+memory for GSA (hyp/s2mpu.c); here nobody does. New: dump the L1 entries of gigabytes 2, 3, 34 and 35. With boot-arg
+sweetgsas2=1, while GSA holds its wakelock:
+- open the gigabyte that holds the header as 1G RW for VIDs 0-7, only if it is fully closed;
+- invalidate (ALL_INVALIDATION, then the sysmmu_sync at 0x17c70000);
+- send command 90;
+- put the old entries back.
+These are S2MPU writes (user OK 2026-12-16 "mach weiter bis es klappt").
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -468,6 +468,124 @@
+  * the AoC carveout), as Linux's dma_alloc_coherent buffer would. */
+ static uint8_t st_hdr_static[16384] __attribute__((aligned(16384)));
+ 
++/* Patch 0485, user OK 2026-12-16: GSA_MB_CMD_DBG_GET_BOOT_CRUMBS (5, an inherited ROM command, gsa_mbox.h:20; not used by Linux,
++ * reply layout unknown): send it and print all 16 shared registers. */
++static void
++st_gsa_crumbs(volatile uint32_t *mb, const char *when)
++{
++	int e = st_gsa_cmd(mb, 5, NULL, 0, "DBG_GET_BOOT_CRUMBS");
++	uint32_t r[16];
++	for (int i = 0; i < 16; i++) {
++		r[i] = mb[(0x80 / 4) + i];
++	}
++	STP("SWEET AOC: crumbs %s (rc %d): %08x %08x %08x %08x %08x %08x %08x %08x\n", when, e, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
++	STP("SWEET AOC: crumbs %s cont: %08x %08x %08x %08x %08x %08x %08x %08x\n", when, r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]);
++}
++
++/* run tr24 follow-up: read-only dump of the GSA S2MPU (DTS s2mpu_gsa@17c60000, off-at-boot; register offsets
++ * soc/gs pkvm-s2mpu/common/kvm_s2mpu.h:224-243). Only called while GSA holds its wakelock (GSACORE powered). */
++static volatile uint32_t *st_s2;
++
++static void
++st_s2mpu_dump(const char *when)
++{
++	if (st_s2 == NULL) {
++		st_s2 = (volatile uint32_t *)ml_io_map(0x17c60000u, 0x8000);
++	}
++	if (st_s2 == NULL) {
++		return;
++	}
++	volatile uint32_t *r = st_s2;
++	STP("SWEET AOC: s2mpu %s: ctrl0 %#x ctrl1 %#x cfg %#x version %#x info %#x status %#x\n", when, r[0x0 / 4], r[0x4 / 4],
++	    r[0x10 / 4], r[0x60 / 4], r[0x64 / 4], r[0x68 / 4]);
++	STP("SWEET AOC: s2mpu %s: fault status %#x vid0 pa %#x:%#x info %#x; vid1 pa %#x:%#x info %#x\n", when, r[0x2000 / 4],
++	    r[0x2008 / 4], r[0x2004 / 4], r[0x2010 / 4], r[0x2028 / 4], r[0x2024 / 4], r[0x2030 / 4]);
++}
++
++/*
++ * Run tr25: the GSA S2MPU (version 0x11000002 = v1) is enabled and records a fault at the header PA right after command 90 (vid 0,
++ * pa 0xc1000000), so GSA cannot read the header: INVALID_ARGS. pKVM opens host memory for GSA; nobody does here.
++ * L1 entries: REG_NS_L1ENTRY_ATTR(vid, gb) = 0x4004 + vid*0x200 + gb*8, 1G entry = PROT << 1 (RW = 3 -> 0x6), bit 0 = L2 table
++ * (kvm_s2mpu.h:249-250, 340-347, 420-424; io-mpt-s2mpu.c:195-200). Invalidation: ALL_INVALIDATION 0x1000 := 1, then the
++ * sysmmu_sync (DTS sysmmu_sync_gsa@17c70000) SYNC_CMD 0x0 := 1 and wait for SYNC_COMP 0x4 bit 0 (hyp/s2mpu.c:255-326).
++ * Opens one gigabyte for all 8 VIDs only if it is fully closed (attr 0, no L2 table), and puts the old values back afterwards.
++ */
++static uint32_t st_s2_saved[8];
++static int st_s2_gb = -1;
++
++static void
++st_s2mpu_l1_dump(void)
++{
++	if (st_s2 == NULL) {
++		return;
++	}
++	static const unsigned gbs[] = { 2, 3, 34, 35 };
++	for (unsigned k = 0; k < 4; k++) {
++		unsigned gb = gbs[k];
++		STP("SWEET AOC: s2mpu L1 gb %u attr vid0-7: %x %x %x %x %x %x %x %x l2addr vid0 %#x\n", gb,
++		    st_s2[(0x4004 + 0 * 0x200 + gb * 8) / 4], st_s2[(0x4004 + 1 * 0x200 + gb * 8) / 4], st_s2[(0x4004 + 2 * 0x200 + gb * 8) / 4],
++		    st_s2[(0x4004 + 3 * 0x200 + gb * 8) / 4], st_s2[(0x4004 + 4 * 0x200 + gb * 8) / 4], st_s2[(0x4004 + 5 * 0x200 + gb * 8) / 4],
++		    st_s2[(0x4004 + 6 * 0x200 + gb * 8) / 4], st_s2[(0x4004 + 7 * 0x200 + gb * 8) / 4], st_s2[(0x4000 + gb * 8) / 4]);
++	}
++}
++
++static void
++st_s2mpu_inval(void)
++{
++	st_s2[0x1000 / 4] = 1;	/* ALL_INVALIDATION */
++	__asm__ volatile("dsb sy" ::: "memory");
++	static volatile uint32_t *sync;
++	if (sync == NULL) {
++		sync = (volatile uint32_t *)ml_io_map(0x17c70000u, PAGE_SIZE);
++	}
++	if (sync != NULL) {
++		sync[0] = 1;	/* SYNC_CMD_SYNC */
++		__asm__ volatile("dsb sy" ::: "memory");
++		int i;
++		for (i = 0; i < 1000 && !(sync[1] & 1); i++) {
++			IODelay(10);
++		}
++		printf("SWEET AOC: s2mpu invalidated, sync comp %#x after %d polls\n", sync[1], i);
++	}
++}
++
++static void
++st_s2mpu_open(uint64_t pa)
++{
++	unsigned gb = (unsigned)(pa >> 30);
++	if (st_s2 == NULL || gb >= 64) {
++		return;
++	}
++	for (unsigned v = 0; v < 8; v++) {
++		uint32_t a = st_s2[(0x4004 + v * 0x200 + gb * 8) / 4];
++		if (a != 0) {
++			STP("SWEET AOC: s2mpu gb %u vid %u attr %#x is not fully closed: left alone\n", gb, v, a);
++			return;
++		}
++	}
++	for (unsigned v = 0; v < 8; v++) {
++		st_s2_saved[v] = 0;
++		st_s2[(0x4004 + v * 0x200 + gb * 8) / 4] = 0x6;	/* L1ENTRY_ATTR_1G(MPT_PROT_RW) */
++	}
++	st_s2_gb = (int)gb;
++	st_s2mpu_inval();
++	STP("SWEET AOC: s2mpu gb %u opened RW for vid 0-7 (attr now %#x)\n", gb, st_s2[(0x4004 + gb * 8) / 4]);
++}
++
++static void
++st_s2mpu_restore(void)
++{
++	if (st_s2_gb < 0) {
++		return;
++	}
++	for (unsigned v = 0; v < 8; v++) {
++		st_s2[(0x4004 + v * 0x200 + (unsigned)st_s2_gb * 8) / 4] = st_s2_saved[v];
++	}
++	st_s2mpu_inval();
++	STP("SWEET AOC: s2mpu gb %d restored (attr %#x)\n", st_s2_gb, st_s2[(0x4004 + (unsigned)st_s2_gb * 8) / 4]);
++	st_s2_gb = -1;
++}
++
+ static uint8_t *st_hdr_low;	/* run tr13 follow-up: a header page below 4 GiB, taken early (sweet_trusty_start) */
+ static volatile uint32_t *st_cv;	/* first page of the carveout (superbin header), write-combine */
+ static volatile uint32_t *st_pb;	/* page of the parameter block / control block at carveout + ipc_offset */
+@@ -663,19 +781,44 @@
+ 	 * builds (the phone's kernel) wrap every data-transfer command, 90 included, in WAKELOCK_ACQUIRE 150 / WAKELOCK_RELEASE 151:
+ 	 * "DATA XFER command requires proper SYSMMU_S2 configuration ... GSA SYSMMU_S2 is in GSACORE power domain" (gsa_mbox.c:435-559). */
+ 	int lerr = -1;
++	st_gsa_crumbs(mb, "before");
++	/* run tr23: crumbs with no arguments is refused with err 1 too. GSA_MB_TEST_CMD_ECHO (34, gsa_mbox.h:24, user OK 2026-12-16) with
++	 * 1 and 4 marker arguments, to see whether GSA reads our argc/args as we write them. */
++	{
++		uint32_t ea[4] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
++		for (uint32_t n = 1; n <= 4; n += 3) {
++			int e = st_gsa_cmd(mb, 34, ea, n, "TEST_ECHO");
++			STP("SWEET AOC: echo argc %u (rc %d): %08x %08x %08x %08x %08x %08x %08x %08x\n", n, e, mb[0x80 / 4], mb[0x84 / 4], mb[0x88 / 4],
++			    mb[0x8C / 4], mb[0x90 / 4], mb[0x94 / 4], mb[0x98 / 4], mb[0x9C / 4]);
++		}
++	}
+ 	for (int c = 0; c < 4 && lerr != 0; c++) {
+ 		hpa = hcand[c];
+ 		if (hpa == 0 || hpa >= (1ull << 36)) {
+ 			continue;
+ 		}
+ 		int wl = st_gsa_cmd(mb, 150, NULL, 0, "WAKELOCK_ACQUIRE");
++		if (wl == 0 && c == 0) {
++			st_s2mpu_dump("before 90");
++			st_s2mpu_l1_dump();
++			int s2open = 0;
++			PE_parse_boot_argn("sweetgsas2", &s2open, sizeof(s2open));
++			if (s2open) {
++				st_s2mpu_open(hpa);
++			}
++		}
+ 		uint32_t la[4] = { (uint32_t)hpa, (uint32_t)(hpa >> 32), AOC_CARVEOUT_PA, 0 };
+ 		STP("SWEET AOC: GSA LOAD_AOC_FW_IMG try %d (header pa %#llx)\n", c, hpa);
+ 		lerr = st_gsa_cmd(mb, 90, la, 4, "LOAD_AOC_FW_IMG");
++		if (wl == 0 && c == 0) {
++			st_s2mpu_dump("after 90");
++			st_s2mpu_restore();
++		}
+ 		if (wl == 0) {
+ 			st_gsa_cmd(mb, 151, NULL, 0, "WAKELOCK_RELEASE");
+ 		}
+ 	}
++	st_gsa_crumbs(mb, "after");
+ 	if (lerr != 0) {
+ 		STP("SWEET AOC: stop: GSA load failed (1 invalid args, 2 auth failed, 3 busy, 4 already running, 131 bad state)\n");
+ 		goto out;
