@@ -57,3 +57,16 @@ sweetwlantxage=50
 sweetwlanflow=32
 sweetwlancaps=1
 sweetwlanrssi=1
+
+# --- brightness over DSIM0 (xnu 0445; pixbright in the root/overlay drives the slider) and the built-in speaker over the AoC
+# (user 2026-12-16: AoC and the audio path stay on as the standard). Needs the AoC firmware at /usr/local/share/firmware/aoc.bin on
+# userdata (outside git) and PixOSAudio + the pixtone ringer keeper (pixelios-userland) in the root; xnu 0506-0514, local wip.
+# Runs tr54, aud2-aud7 (2026-12-16): iOS plays through the speaker, 0 slips in 179 s (device/google/cheetah/docs/AOC-START-REPORT-2026-12-16-timing.md)
+sweetbacklight=2
+sweettrusty=5
+sweetaocsrc=1
+sweetgsas2=1
+sweetaocipc=1
+sweetamp=1
+sweetampplay=1
+sweetaocaudio=1
