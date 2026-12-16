@@ -340,3 +340,23 @@ Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This inv
   - SMC_SC_VDEV_KICK_VQ is not the path at API version 5. Kick with SMC_SC_NOP(SMC_NC_VDEV_KICK_VQ, vdev, vring).
 - **Run tr6:** GO_ONLINE, then CONN_RSP (remote 1000, max_msg_size 4096, max_msg_cnt 1). hwmgr.aoc answered
   GET_STATE with err 0 and **state 0 (inactive)**: the ABL leaves the AoC unloaded.
+
+## AoC load attempts, 2026-12-16 (runs tr8-tr15, sweettrusty=4/5)
+- **Carveout.** Late in boot the AP can read the carveout through a device mapping, and the write-combine copy works (tr8, tr11).
+  - Mapping all 48 MiB at once panics in kmem_alloc (tr9).
+  - ml_io_map mappings are permanent, and ml_io_unmap of one panics (tr10).
+  - Fix: 1 MiB IOMemoryDescriptor windows.
+- **Chip id** (0x10000000 +0 / +0x10): 09855000 / 00100000, so product 0x9855000 (GS201), revision 0x10, type 0x1.
+- **aoc.bin** from vendor.img CP3A.261005.002.A1 (vendor build 16269273):
+  - auth header gen 1, rollback 0, length 0x1456240
+  - fw_start 0x94000000, fw_size 0x1600000
+  - superbin magic aabbccdd, ipc_offset 0x1600000
+- **GSA command 90 is refused at once:** SR0 0x8000005a, err 1 INVALID_ARGS, within the first 10 ms poll.
+  - This happened with a header page at PA 0x885xxxxxx (tr11, tr13, tr14) and with a copy at 0x96000000 below 4 GiB (tr15).
+  - A non-cached readback confirmed the header is in DRAM.
+  - A page below 4 GiB cannot be allocated, not even early (kr 3).
+- **Open.** The phone reports bootloader cloudripper-17.0-16334835 and baseband g5300q-260818-260904-B-16264617. That is newer than
+  the factory zip this aoc.bin comes from (bootloader 15902555).
+  - Suspected, unverified: GSA (part of the bootloader image) rejects this aoc.bin.
+  - Next: an aoc.bin from the build matching bootloader 16334835. Web hint, unverified: Android 17 QPR3 Beta 1 DP11.260918.006.
+    Alternatively, read the phone's own vendor partition.

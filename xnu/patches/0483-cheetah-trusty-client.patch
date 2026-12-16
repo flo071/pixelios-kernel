@@ -1,10 +1,13 @@
-Cheetah audio, AoC start: minimal Trusty client (boot-arg sweettrusty=1..3), from a kernel thread 20 s after CPU bring-up.
-T1 fast calls (version string, API version: Trusty "cloudripper 16121595" selects 5); T2 FF-A 1.0 (VERSION, FEATURES, ID_GET,
-RXTX_MAP, MEM_SHARE of single ranges) + VIRTIO_GET_DESCR; T3 trusty-ipc vdev (2 legacy vrings of 32, FF-A handles as descriptor
-addresses, status exactly ACK|DRIVER|DRIVER_OK), VIRTIO_START, NOP-carried kicks, polling with SMC_SC_NOP, CONN_REQ to
-com.android.trusty.gsa.hwmgr.aoc and one {HWMGR_CMD_STATE_CMD, GSA_AOC_GET_STATE}. Run tr6 (cycle-20261215T234242Z): GO_ONLINE,
-CONN_RSP remote 1000, reply err 0 state 0 (AoC inactive). Sources: kernel/google-modules/trusty a246a43, trusty/lk/trusty a1bb76c,
-soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
+Cheetah audio, AoC start: minimal Trusty client and AoC loader (boot-arg sweettrusty=1..5), from a kernel thread 20 s after CPU
+bring-up. T1 fast calls (version string, API version: Trusty "cloudripper 16121595" selects 5); T2 FF-A 1.0 (VERSION, FEATURES, ID_GET,
+RXTX_MAP, MEM_SHARE) + VIRTIO_GET_DESCR; T3 trusty-ipc vdev (2 legacy vrings of 32, FF-A handles as descriptor addresses, status exactly
+ACK|DRIVER|DRIVER_OK), VIRTIO_START, NOP-carried kicks, SMC_SC_NOP polling, CONN_REQ to com.android.trusty.gsa.hwmgr.aoc,
+{HWMGR_CMD_STATE_CMD, GSA_AOC_GET_STATE} (run tr6: state 0); T4 one-word carveout reads (run tr8: readable late); T5 chipid read,
+aoc.bin from /usr/local/share/firmware (local dev overlay, never in git), aoc_req := 1, body copied through releasable 1 MiB
+write-combine windows (SweetCPU.cpp helper), GSA mailbox command 90, parameter block, GSA_AOC_START. Runs tr11-tr15: GSA answers
+command 90 at once with err 1 (invalid args) for header pages at 0x885xxxxxx and at 0x96000000; open (suspected: aoc.bin from
+vendor build 16269273 vs phone bootloader 16334835). Sources: kernel/google-modules/trusty a246a43, aoc cda4de7, soc/gs 057ab18,
+trusty/lk/trusty a1bb76c. Not independently reviewed (local wip, rule 8).
 
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
@@ -18,7 +21,7 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
  bsd/dev/sweet_spmi.c			standard
 --- a/bsd/dev/sweet_trusty.c
 +++ b/bsd/dev/sweet_trusty.c
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,908 @@
 +/*
 + * patch 0483 (cheetah audio, AoC start, stage T1): a minimal Trusty client, fast calls only.
 + *
@@ -53,6 +56,9 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
 +#include <vm/vm_kern.h>
 +#include <mach/vm_param.h>
 +#include <string.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/uio.h>
 +
 +#define SMC_FASTCALL_NR(entity, fn)     ((1u << 31) | (((entity) & 0x3Fu) << 24) | ((fn) & 0xFFFFu))
 +#define SMC_ENTITY_SECURE_MONITOR       60u
@@ -103,6 +109,12 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
 +void sweet_trusty_start(void);
 +extern void IOSleep(unsigned int milliseconds);
 +extern vm_offset_t kvtophys(vm_offset_t);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern void *sweet_phys_map_wc(uint64_t pa, uint64_t len, void **handle);	/* SweetCPU.cpp (patch 0483) */
++extern void sweet_phys_unmap(void *handle);
++extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
++extern uint64_t mach_absolute_time(void);
 +extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 +
 +struct st_ret { uint64_t r[4]; };
@@ -390,6 +402,226 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
 +	return r;
 +}
 +
++/*
++ * Stage T5 (sweettrusty>=5): load aoc.bin and start the AoC, as the Linux driver does with gsa-enabled
++ * (device/google/cheetah/docs/AOC-LOAD-SPEC-2026-12-16.md; kernel/google-modules/aoc cda4de7 aoc.c:472-674, soc/gs 057ab18
++ * drivers/soc/google/gsa/gsa_mbox.c:150-332, gsa_core.c:82-131). The firmware is NOT in the kernel or in git: it is read from
++ * ST_FW_PATH, put on the phone by a local dev overlay (from the vendor partition image of the build on the phone).
++ * Writes: aoc_req 0x181D0000 := 1 (aoc.c:557); the firmware body into the carveout 0x94000000 (write-combine, aoc.c:613/2614); the
++ * GSA non-secure mailbox 0x17C90000 (command 90 LOAD_AOC_FW_IMG only); the parameter block at carveout + ipc_offset (aoc.c:384-399,
++ * 635); then GSA_AOC_START over Trusty. Reads: chipid 0x10000000 +0/+0x10 (gs-chipid.c:72-79, 381-385).
++ */
++#define ST_FW_PATH        "/usr/local/share/firmware/aoc.bin"
++#define AOC_CARVEOUT_PA   0x94000000u	/* DTS reserved-memory aoc@94000000 */
++#define AOC_CARVEOUT_SZ   0x3000000u
++#define AOC_AUTH_HDR      0x1000u	/* aoc.c AOC_AUTH_HEADER_SIZE */
++#define AOC_REQ_PA        0x181D0000u	/* DTS aoc reg "aoc_req" */
++#define GSA_MB_PA         0x17C90000u	/* DTS gsa-ns */
++#define CHIPID_PA         0x10000000u	/* DTS chipid */
++#define AOC_PARAM_MAGIC   0x0a0cda7au	/* aoc.h:322 */
++#define AOC_DRAM_TO_AOC(pa) ((pa) - AOC_CARVEOUT_PA + 0x98000000u)	/* aoc.c:187-199, aoc.h:318 */
++
++static uint8_t *st_hdr_low;	/* run tr13 follow-up: a header page below 4 GiB, taken early (sweet_trusty_start) */
++static volatile uint32_t *st_cv;	/* first page of the carveout (superbin header), write-combine */
++static volatile uint32_t *st_pb;	/* page of the parameter block / control block at carveout + ipc_offset */
++static uint32_t st_ipc_off;
++
++static int
++st_aoc_load(void)
++{
++	/* chip id */
++	volatile uint32_t *ci = (volatile uint32_t *)ml_io_map(CHIPID_PA, PAGE_SIZE);
++	if (ci == NULL) {
++		STP("SWEET AOC: GAP chipid map failed\n");
++		return -1;
++	}
++	uint32_t c0 = ci[0], c10 = ci[4];
++	uint32_t product = c0 & 0xFFFFF000u;
++	uint32_t rev = (((c10 >> 20) & 0xF) << 4) | ((c10 >> 16) & 0xF);
++	uint32_t type = (c0 | ((c10 & 0x00F00000u) >> 20)) & 0xFF;
++	STP("SWEET AOC: chipid +0 %08x +0x10 %08x: product %#x revision %#x type %#x\n", c0, c10, product, rev, type);
++	if (product != 0x09855000u) {
++		STP("SWEET AOC: stop: not GS201\n");
++		return -1;
++	}
++	/* firmware file */
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = ENOENT;
++	for (int i = 0; i < 24 && err != 0; i++) {
++		err = vnode_open(ST_FW_PATH, FREAD, 0, 0, &vp, ctx);
++		if (err != 0) {
++			IOSleep(5000);
++		}
++	}
++	if (err != 0) {
++		STP("SWEET AOC: stop: %s not readable (%d)\n", ST_FW_PATH, err);
++		return -1;
++	}
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	uint64_t fsz = 0;
++	if (vnode_getattr(vp, &va, ctx) == 0) {
++		fsz = va.va_data_size;
++	}
++	uint8_t *buf = (uint8_t *)IOMalloc(1u << 20);
++	/* run tr11: GSA answered command 90 at once with err 1 (invalid args), header page at PA 0x885ee0000; run tr12: a page below 4 GiB
++	 * is not available this late. Keep the ordinary page; clean it explicitly and read it back uncached before ringing. */
++	uint8_t *hdrpg = st_hdr_low != NULL ? st_hdr_low : st_page();
++	int rc = -1;
++	if (buf == NULL || hdrpg == NULL || fsz <= AOC_AUTH_HDR + 0x100 || fsz - AOC_AUTH_HDR > AOC_CARVEOUT_SZ) {
++		STP("SWEET AOC: stop: size %llu or no buffer\n", fsz);
++		goto out;
++	}
++	int resid = 0;
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)hdrpg, AOC_AUTH_HDR, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err || resid) {
++		STP("SWEET AOC: stop: header read %d resid %d\n", err, resid);
++		goto out;
++	}
++	/* auth header (aoc_firmware.c:13-51, 163-197): magic @0x400, image_config v1 @0x560 {version, fw_start, fw_size, ...} */
++	uint32_t magic = *(uint32_t *)(hdrpg + 0x400), length = *(uint32_t *)(hdrpg + 0x40C);
++	uint32_t fw_start = *(uint32_t *)(hdrpg + 0x564), fw_size = *(uint32_t *)(hdrpg + 0x568);
++	STP("SWEET AOC: %s %llu bytes: auth magic %#x gen %u rollback %#x length %#x fw_start %#x fw_size %#x\n", ST_FW_PATH, fsz, magic,
++	    *(uint32_t *)(hdrpg + 0x404), *(uint32_t *)(hdrpg + 0x408), length, fw_start, fw_size);
++	if (magic != 0x00434F41u || length != fsz - AOC_AUTH_HDR || fw_start != AOC_CARVEOUT_PA || fw_size >= AOC_CARVEOUT_SZ - 0x414000u) {
++		STP("SWEET AOC: stop: header does not match the cheetah layout\n");
++		goto out;
++	}
++	/* aoc_req := 1 (request_aoc_on) */
++	volatile uint32_t *req = (volatile uint32_t *)ml_io_map(AOC_REQ_PA, PAGE_SIZE);
++	if (req == NULL) {
++		goto out;
++	}
++	st_step = 100;
++	req[0] = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++	STP("SWEET AOC: aoc_req := 1\n");
++	/* body -> carveout offset 0 */
++	/* run tr9: one 48 MiB mapping panicked in kmem_alloc (no kernel VA); run tr10: ml_io_unmap of an ml_io_map window panicked (those
++	 * mappings are permanent). Copy through 1 MiB write-combine IOMemoryDescriptor windows that are really released. */
++	st_step = 101;
++	uint64_t done = 0, body = fsz - AOC_AUTH_HDR;
++	while (done < body) {
++		uint32_t n = (uint32_t)((body - done) > (1u << 20) ? (1u << 20) : (body - done));
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, n, (off_t)(AOC_AUTH_HDR + done), UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		if (err || resid) {
++			STP("SWEET AOC: stop: body read at %llu: %d resid %d\n", done, err, resid);
++			goto out;
++		}
++		void *wh = NULL;
++		void *win = sweet_phys_map_wc(AOC_CARVEOUT_PA + done, 1u << 20, &wh);
++		if (win == NULL) {
++			STP("SWEET AOC: stop: window map at %llu failed\n", done);
++			goto out;
++		}
++		memcpy(win, buf, n);
++		__asm__ volatile("dsb sy" ::: "memory");
++		sweet_phys_unmap(wh);
++		done += n;
++	}
++	st_cv = (volatile uint32_t *)ml_io_map_wcomb(AOC_CARVEOUT_PA, PAGE_SIZE);
++	if (st_cv == NULL) {
++		goto out;
++	}
++	st_ipc_off = st_cv[3];	/* superbin header image_size = ipc_offset (aoc_firmware.c:268-272) */
++	STP("SWEET AOC: body %llu bytes copied; superbin magic %#x ipc_offset %#x\n", body, st_cv[0], st_ipc_off);
++	if (st_cv[0] != 0xaabbccddu || st_ipc_off != fw_size || st_ipc_off + 276 > AOC_CARVEOUT_SZ - 0x414000u) {
++		STP("SWEET AOC: stop: superbin header unexpected\n");
++		goto out;
++	}
++	/* GSA mailbox command 90 */
++	for (uintptr_t a = (uintptr_t)hdrpg; a < (uintptr_t)hdrpg + AOC_AUTH_HDR; a += 64) {
++		__asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint64_t hpa = kvtophys((vm_offset_t)hdrpg);
++	/* runs tr11-tr14: GSA refuses (err 1) a header page at PA 0x885xxxxxx and no page below 4 GiB can be allocated. Try (guess) a header
++	 * copy below 4 GiB inside our own carveout, after the firmware lock range [0x94000000, +fw_size) and the parameter block, below
++	 * the heaps (0x96BEC000): PA 0x96000000. */
++	{
++		void *hh = NULL;
++		void *hw = sweet_phys_map_wc(0x96000000u, PAGE_SIZE, &hh);
++		if (hw != NULL) {
++			memcpy(hw, hdrpg, AOC_AUTH_HDR);
++			__asm__ volatile("dsb sy" ::: "memory");
++			sweet_phys_unmap(hh);
++			hpa = 0x96000000u;
++		}
++	}
++	{
++		void *uh = NULL;
++		volatile uint32_t *u = (volatile uint32_t *)sweet_phys_map_wc(hpa, PAGE_SIZE, &uh);
++		if (u != NULL) {
++			STP("SWEET AOC: header page in DRAM (uncached read): +0x400 %08x +0x40c %08x +0x564 %08x\n", u[0x100], u[0x103], u[0x159]);
++			sweet_phys_unmap(uh);
++		}
++	}
++	volatile uint32_t *mb = (volatile uint32_t *)ml_io_map(GSA_MB_PA, PAGE_SIZE);
++	if (mb == NULL || hpa == 0 || hpa >= (1ull << 36)) {
++		STP("SWEET AOC: stop: mailbox map / header pa %#llx\n", hpa);
++		goto out;
++	}
++	st_step = 102;
++	mb[0x28 / 4] = 0xFFFF;	/* INTMR0: mask all (gsa_mbox.c:234-236) */
++	mb[0x80 / 4] = 90;	/* SR0 cmd */
++	mb[0x84 / 4] = 4;	/* SR1 argc */
++	mb[0x88 / 4] = (uint32_t)hpa;
++	mb[0x8C / 4] = (uint32_t)(hpa >> 32);
++	mb[0x90 / 4] = AOC_CARVEOUT_PA;
++	mb[0x94 / 4] = 0;
++	mb[0x24 / 4] = 1;	/* INTCR0: clear the response bit */
++	mb[0x28 / 4] = 0xFFFE;	/* INTMR0: unmask bit 0 */
++	__asm__ volatile("dsb sy" ::: "memory");
++	mb[0x40 / 4] = 1;	/* INTGR1: raise the request */
++	STP("SWEET AOC: GSA LOAD_AOC_FW_IMG sent (header pa %#llx)\n", hpa);
++	int t;
++	for (t = 0; t < 1500 && !(mb[0x2C / 4] & 1); t++) {
++		IOSleep(10);
++	}
++	uint32_t s0 = mb[0x80 / 4], s1 = mb[0x84 / 4], s2 = mb[0x88 / 4];
++	mb[0x24 / 4] = 1;
++	mb[0x28 / 4] = 0xFFFF;
++	STP("SWEET AOC: GSA reply after %d ms: INTSR0 bit %s, SR0 %#x err %u argc %u\n", t * 10, t < 1500 ? "set" : "TIMEOUT", s0, s1, s2);
++	if (t >= 1500 || s0 != (90u | 0x80000000u) || s1 != 0) {
++		STP("SWEET AOC: stop: GSA load failed (1 invalid args, 2 auth failed, 3 busy, 4 already running, 131 bad state)\n");
++		goto out;
++	}
++	st_step = 103;
++	/* parameter block (aoc.c:384-399, 503-526) */
++	uint32_t prm[22][2] = {
++		{ 0x1001, 0x30301 }, { 0x1002, 0x10000 }, { 0x1003, 0 }, { 0x1005, AOC_CARVEOUT_PA }, { 0x1006, AOC_CARVEOUT_SZ },
++		{ 0x1007, AOC_DRAM_TO_AOC(0x96C00000u) }, { 0x1008, 0x400000 }, { 0x100C, AOC_DRAM_TO_AOC(0x96BFC000u) }, { 0x100D, 0x4000 },
++		{ 0x100E, AOC_DRAM_TO_AOC(0x96BEC000u) }, { 0x100F, 0x10000 }, { 0x1009, 0 }, { 0x100A, 0 }, { 0x100B, 0 }, { 0x1010, 0 },
++		{ 0x1011, (uint32_t)mach_absolute_time() }, { 0x1012, rev }, { 0x1013, type }, { 0x1014, 0 }, { 0x1015, 0 },
++		{ 0x1016, product }, { 0x1017, 0 },
++	};
++	st_pb = (volatile uint32_t *)ml_io_map_wcomb(AOC_CARVEOUT_PA + st_ipc_off, PAGE_SIZE);
++	if (st_pb == NULL) {
++		goto out;
++	}
++	volatile uint32_t *pb = st_pb;
++	pb[0] = AOC_PARAM_MAGIC;
++	pb[1] = 22;
++	pb[2] = 12 + 22 * 12;
++	for (int i = 0; i < 22; i++) {
++		pb[3 + 3 * i] = prm[i][0];
++		pb[4 + 3 * i] = 4;
++		pb[5 + 3 * i] = prm[i][1];
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	STP("SWEET AOC: parameter block written at carveout + %#x\n", st_ipc_off);
++	rc = 0;
++out:
++	if (buf != NULL) {
++		IOFree(buf, 1u << 20);
++	}
++	vnode_close(vp, FREAD, ctx);
++	return rc;
++}
++
 +static void
 +st_t23(uint32_t stage)
 +{
@@ -559,9 +791,63 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
 +	} else {
 +		STP("SWEET TRUSTY: hwmgr.aoc: no reply (%d)\n", n);
 +	}
++	if (stage >= 5 && n >= 16 + 12 && ((uint32_t *)(m + 16))[1] == 0 && ((uint32_t *)(m + 16))[2] == 0 && st_aoc_load() == 0) {
++		st_step = 110;
++		uint32_t sreq[2] = { 1u /* HWMGR_CMD_STATE_CMD */, 1u /* GSA_AOC_START */ };
++		st_send(remote, sreq, sizeof(sreq));
++		n = st_recv(m, sizeof(m), 10000);
++		if (n >= 16 + 12) {
++			uint32_t *b = (uint32_t *)(m + 16);
++			STP("SWEET AOC: GSA_AOC_START reply: cmd %#x err %d state %u\n", b[0], (int)b[1], b[2]);
++		} else {
++			STP("SWEET AOC: GSA_AOC_START: no reply (%d)\n", n);
++		}
++		/* AoC up? Linux waits for aoc_control->magic (5 s); we watch the parameter magic being overwritten (spec section 6) */
++		st_step = 111;
++		volatile uint32_t *cb = st_pb;
++		uint32_t w = cb[0];
++		int t;
++		for (t = 0; t < 1000 && (w == AOC_PARAM_MAGIC || w == 0); t++) {
++			IOSleep(10);
++			w = cb[0];
++		}
++		STP("SWEET AOC: control block word after %d ms: %#x (%s)\n", t * 10, w, (w == AOC_PARAM_MAGIC || w == 0) ? "unchanged: AoC not up" : "AoC up");
++		if (w != AOC_PARAM_MAGIC && w != 0) {
++			STP("SWEET AOC: control block +0..+28: %08x %08x %08x %08x %08x %08x %08x %08x\n", cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7]);
++			volatile uint32_t *req = (volatile uint32_t *)ml_io_map(AOC_REQ_PA, PAGE_SIZE);
++			if (req != NULL) {
++				req[0] = 0;	/* aoc.c:1335: release the request once online */
++			}
++		}
++		uint32_t gs[2] = { 1u, 0u };
++		st_send(remote, gs, sizeof(gs));
++		n = st_recv(m, sizeof(m), 5000);
++		if (n >= 16 + 12) {
++			STP("SWEET AOC: GET_STATE after start: err %d state %u\n", (int)((uint32_t *)(m + 16))[1], ((uint32_t *)(m + 16))[2]);
++		}
++	}
 +	uint32_t disc[3] = { TIPC_DISC_REQ, 4, remote };
 +	st_send(TIPC_CTRL_ADDR, disc, sizeof(disc));
 +	st_pump();
++	if (stage >= 4) {
++		/* stage T4: is the AoC DRAM carveout readable from the AP late in boot? (run aoc2 hung when the first 3 MiB were read very
++		 * early; Linux maps it write-combine and writes freely, aoc.c _aoc_fw_commit). One word of the first and of the last page,
++		 * device mapping; the watcher shows a hang (step 90 / 91). Reads only. */
++		st_step = 90;
++		volatile uint32_t *cv = (volatile uint32_t *)ml_io_map(0x94000000, PAGE_SIZE);
++		STP("SWEET TRUSTY: T4 carveout 0x94000000 mapped at %p\n", cv);
++		if (cv != NULL) {
++			uint32_t w0 = cv[0], w1 = cv[1];
++			STP("SWEET TRUSTY: T4 carveout +0: %08x %08x\n", w0, w1);
++		}
++		st_step = 91;
++		volatile uint32_t *ce = (volatile uint32_t *)ml_io_map(0x94000000 + 0x3000000 - PAGE_SIZE, PAGE_SIZE);
++		if (ce != NULL) {
++			uint32_t w = ce[0];
++			STP("SWEET TRUSTY: T4 carveout last page +0: %08x\n", w);
++		}
++		st_step = 92;
++	}
 +}
 +
 +static void
@@ -626,6 +912,15 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
 +	if (!PE_parse_boot_argn("sweettrusty", &v, sizeof(v)) || v == 0) {
 +		return;
 +	}
++	if (v >= 5) {
++		vm_offset_t hva = 0;
++		kern_return_t kr = kmem_alloc_contig(kernel_map, &hva, PAGE_SIZE, PAGE_MASK, (ppnum_t)(0x100000000ull >> PAGE_SHIFT), 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		if (kr == KERN_SUCCESS) {
++			st_hdr_low = (uint8_t *)hva;
++		}
++		printf("SWEET AOC: early low header page: kr %d pa %#lx\n", kr, kr == KERN_SUCCESS ? (unsigned long)kvtophys(hva) : 0ul);
++	}
 +	if (kernel_thread_start(st_thread, (void *)(uintptr_t)v, &t) == KERN_SUCCESS) {
 +		thread_deallocate(t);
 +		if (kernel_thread_start(st_watch, NULL, &t) == KERN_SUCCESS) {
@@ -637,15 +932,49 @@ soc/gs 057ab18. Not independently reviewed (local wip, rule 8).
 +}
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -21,6 +21,7 @@
+@@ -9,6 +9,7 @@
+ #include <IOKit/IOCPU.h>
+ #include <arm64/sweet_early.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>   /* patch 0483 */
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <arm64/proc_reg.h>
+@@ -21,6 +22,33 @@
  
  extern "C" void sweet_secondary_entry(void);
  extern "C" void sweet_probe_tokens(void);   /* patch 0363: bsd/dev/sweet_probe.c */
 +extern "C" void sweet_trusty_start(void);    /* patch 0483: bsd/dev/sweet_trusty.c */
++/* patch 0483: a releasable write-combine kernel mapping of physical memory for bsd/dev/sweet_trusty.c (the AoC carveout copy):
++ * ml_io_map mappings are permanent and the 48 MiB carveout does not fit in one (runs tr9/tr10) */
++extern "C" void *sweet_phys_map_wc(uint64_t pa, uint64_t len, void **handle);
++extern "C" void sweet_phys_unmap(void *handle);
++void *
++sweet_phys_map_wc(uint64_t pa, uint64_t len, void **handle)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)len, kIODirectionInOut);
++	if (md == NULL) {
++		return NULL;
++	}
++	IOMemoryMap *mm = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++	md->release();
++	if (mm == NULL) {
++		return NULL;
++	}
++	*handle = mm;
++	return (void *)mm->getVirtualAddress();
++}
++void
++sweet_phys_unmap(void *handle)
++{
++	if (handle != NULL) {
++		((IOMemoryMap *)handle)->release();
++	}
++}
  extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
  
  class SweetCPU;
-@@ -356,6 +357,7 @@
+@@ -356,6 +384,7 @@
  			}
  		}
  	}
