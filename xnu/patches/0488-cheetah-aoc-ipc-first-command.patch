@@ -1,0 +1,183 @@
+Cheetah audio, AoC: minimal polled AoC IPC queue client (layout and ring rules from kernel/google-modules/aoc-ipc 13f1816
+aoc_ipc_core.c / aoc_ipc_core_internal.h, doorbell from kernel/google-modules/aoc mailbox-wc.c and the DTS aoc node "mboxes").
+Prints the audio_output_control and audio_playback0 service headers; with boot-arg sweetaocipc=1 it sends one read command,
+CMD_AUDIO_OUTPUT_GET_DSP_STATE (id 233), and logs the reply. Writes: one message slot in the AoC carveout and one mailbox
+INTGR0 doorbell bit. Not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -591,6 +591,143 @@
+ static volatile uint32_t *st_pb;	/* page of the parameter block / control block at carveout + ipc_offset */
+ static uint32_t st_ipc_off;
+ 
++/*
++ * Patch 0488: minimal AoC IPC queue client, polled (no interrupts). Layout and rules from kernel/google-modules/aoc-ipc 13f1816:
++ * service header {name[32], flags, regions[2]} with region {offset, size, slots, tx, rx, wp, rp} (aoc_ipc_core_internal.h), region
++ * 0 = AOC_UP (AoC -> AP), 1 = AOC_DOWN (AP -> AoC) (aoc_ipc_core.h:39-43); a queue message is {u16 length, u16 r1..r3} + payload in
++ * slot (tx % slots) of size "size" at ipc_base + offset (aoc_ipc_core.c:102-113, 447-468); after a write tx += 1, wp = (wp + 1) %
++ * size (aoc_ipc_core.c:53-65, 497-530); the reader takes slot (rx % slots) and advances rx/rp the same way (aoc_ipc_core.c:613-652).
++ * Doorbell: service irq index = (flags & 0x00f80000) >> 19 (aoc_ipc_core.c:242-246); the AoC node's mboxes list channels 0-15 of
++ * mbox 0x18300000, 16-31 of 0x18320000, 32-47 of 0x18340000 (DTS aoc node "mboxes", phandles 0x5f/0x60/0x61); signal_aoc sends
++ * NULL, which only writes 1 << channel to MB_INTGR0 (+0x20) (aoc/mailbox-wc.c:91-98, 195-214; aoc_service_core.c:560-563).
++ */
++#define AOC_SVC_TYPE_MASK 0x00070000u
++#define AOC_SVC_IRQ(f)    (((f) & 0x00f80000u) >> 19)
++static const uint32_t st_aoc_mbox_pa[3] = { 0x18300000u, 0x18320000u, 0x18340000u };
++static volatile uint32_t *st_aoc_mbox[3];
++
++static int
++st_svc_find(volatile char *sw, uint32_t soff, uint32_t ssz, uint32_t nsv, const char *name)
++{
++	for (uint32_t i = 0; i < nsv; i++) {
++		volatile char *n = sw + soff + i * ssz;
++		int c;
++		for (c = 0; c < 32; c++) {
++			if (n[c] != name[c]) {
++				break;
++			}
++			if (name[c] == 0) {
++				return (int)i;
++			}
++		}
++	}
++	return -1;
++}
++
++static void
++st_svc_print(volatile char *sw, uint32_t soff, uint32_t ssz, int svc, const char *what)
++{
++	volatile uint32_t *h = (volatile uint32_t *)(sw + soff + (uint32_t)svc * ssz);
++	STP("SWEET AOC IPC: %s svc %d flags %#x irq %u | up off %#x size %u slots %u tx %u rx %u | down off %#x size %u slots %u tx %u rx %u\n",
++	    what, svc, h[8], AOC_SVC_IRQ(h[8]), h[9], h[10], h[11], h[12], h[13], h[16], h[17], h[18], h[19], h[20]);
++}
++
++static void
++st_aoc_doorbell(uint32_t irq)
++{
++	uint32_t m = irq / 16;
++	if (m >= 3) {
++		return;
++	}
++	if (st_aoc_mbox[m] == NULL) {
++		st_aoc_mbox[m] = (volatile uint32_t *)ml_io_map(st_aoc_mbox_pa[m], PAGE_SIZE);
++	}
++	if (st_aoc_mbox[m] != NULL) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		st_aoc_mbox[m][0x20 / 4] = 1u << (irq % 16);
++	}
++}
++
++/* Send one command on queue service svc and poll for its reply. Returns the reply length, or < 0. */
++static int
++st_aoc_cmd(volatile char *sw, uint32_t soff, uint32_t ssz, int svc, const uint8_t *cmd, uint32_t len, uint8_t *rep, uint32_t replen,
++    int tmo_ms)
++{
++	volatile uint32_t *h = (volatile uint32_t *)(sw + soff + (uint32_t)svc * ssz);
++	uint32_t flags = h[8];
++	volatile uint32_t *up = h + 9, *dn = h + 16;
++	int ret = -1;
++	if ((flags & AOC_SVC_TYPE_MASK) != 0) {
++		return -2;	/* not a queue */
++	}
++	uint32_t usz = up[1], usl = up[2], dsz = dn[1], dsl = dn[2];
++	if (dsl == 0 || usl == 0 || dsz <= 8 || len > dsz - 8 || usz <= 8 || usl * usz > (8u << 20) || dsl * dsz > (8u << 20)) {
++		return -3;
++	}
++	void *uh = NULL, *dh = NULL;
++	volatile uint8_t *ud = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + up[0], usl * usz, &uh);
++	volatile uint8_t *dd = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + dn[0], dsl * dsz, &dh);
++	if (ud == NULL || dd == NULL) {
++		ret = -4;
++		goto out;
++	}
++	/* drain stale replies (aoc_alsa_hw.c:236-244) */
++	int drained = 0;
++	while (up[3] != up[4] && drained < 64) {
++		up[4] = up[4] + 1;
++		up[6] = (up[6] + 1) % usz;
++		drained++;
++	}
++	if (dn[3] - dn[4] >= dsl) {
++		ret = -5;	/* down queue full */
++		goto out;
++	}
++	volatile uint8_t *p = dd + dsz * (dn[3] % dsl);
++	p[0] = (uint8_t)len;
++	p[1] = (uint8_t)(len >> 8);
++	for (int i = 2; i < 8; i++) {
++		p[i] = 0;
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		p[8 + i] = cmd[i];
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	dn[3] = dn[3] + 1;
++	dn[5] = (dn[5] + 1) % dsz;
++	st_aoc_doorbell(AOC_SVC_IRQ(flags));
++	int t;
++	for (t = 0; t < tmo_ms && up[3] == up[4]; t++) {
++		IODelay(1000);
++	}
++	if (up[3] == up[4]) {
++		STP("SWEET AOC IPC: no reply after %d ms (drained %d; down tx %u rx %u)\n", t, drained, dn[3], dn[4]);
++		ret = -6;
++		goto out;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	volatile uint8_t *q = ud + usz * (up[4] % usl);
++	uint32_t n = (uint32_t)q[0] | ((uint32_t)q[1] << 8);
++	if (n > usz - 8) {
++		n = usz - 8;
++	}
++	for (uint32_t i = 0; i < n && i < replen; i++) {
++		rep[i] = q[8 + i];
++	}
++	up[4] = up[4] + 1;
++	up[6] = (up[6] + 1) % usz;
++	STP("SWEET AOC IPC: reply after %d ms, %u bytes (drained %d)\n", t, n, drained);
++	ret = (int)n;
++out:
++	if (uh != NULL) {
++		sweet_phys_unmap(uh);
++	}
++	if (dh != NULL) {
++		sweet_phys_unmap(dh);
++	}
++	return ret;
++}
++
++
+ static int
+ st_aoc_load(void)
+ {
+@@ -1081,6 +1218,30 @@
+ 						}
+ 						STP("SWEET AOC: svc %u-%u: %s | %s | %s | %s\n", i, i + 3, nm[0], nm[1], nm[2], nm[3]);
+ 					}
++					/* Patch 0488: first AoC IPC exchange: CMD_AUDIO_OUTPUT_GET_DSP_STATE (id 233, a read, aoc-interface-gs201.h:158,
++					 * 1262-1265; aoc_alsa_hw.c:996-1010) on audio_output_control (aoc_alsa.h:42). Boot-arg sweetaocipc=1. */
++					uint32_t ipc = 0;
++					PE_parse_boot_argn("sweetaocipc", &ipc, sizeof(ipc));
++					int oc = st_svc_find(sw, soff, ssz, nsv, "audio_output_control");
++					int pb0 = st_svc_find(sw, soff, ssz, nsv, "audio_playback0");
++					if (oc >= 0) {
++						st_svc_print(sw, soff, ssz, oc, "audio_output_control");
++					}
++					if (pb0 >= 0) {
++						st_svc_print(sw, soff, ssz, pb0, "audio_playback0");
++					}
++					if (ipc != 0 && oc >= 0) {
++						/* CMD_HDR {CONTAINER_HDR {u8 type = DATA_TYPE_CMD 0, u8 cntr, u16 len}, u16 id, i16 reply} + u8 mode
++						 * (aoc-interface-gs201.h:338, 345-349, 436-440, 2676-2688) */
++						uint8_t c[9] = { 0, 0, 9, 0, 233, 0, 0, 0, 0 };
++						uint8_t r[64] = { 0 };
++						int n = st_aoc_cmd(sw, soff, ssz, oc, c, sizeof(c), r, sizeof(r), 500);
++						STP("SWEET AOC IPC: GET_DSP_STATE -> %d: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", n,
++						    r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
++						if (oc >= 0) {
++							st_svc_print(sw, soff, ssz, oc, "after");
++						}
++					}
+ 					sweet_phys_unmap(swh);
+ 				}
+ 			}

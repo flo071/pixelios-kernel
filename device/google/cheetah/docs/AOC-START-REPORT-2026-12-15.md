@@ -420,3 +420,11 @@ Bring up the Trusty client only, as far as **`GSA_AOC_GET_STATE` (0)**. This inv
 The AoC reports firmware `AOC sha: 003f22c5...`, status 0, 82 services of 92 bytes at control block + 0xc0. Index 9 is
 `audio_output_control`, 11 `audio_input_control`, 24-30 `audio_playback0`-`6`, 57-60 `audio_capture0`-`3` (full list in the run
 log). These are the services the Linux ALSA driver (kernel/google-modules/aoc alsa/) uses for speaker playback and mic capture.
+
+## Patch 0488: first AoC IPC exchange (run tr28, cycle-20261216T084423Z)
+
+`audio_output_control` (svc 9) is a queue: flags 0x800000 (irq 16 = mbox 0x18320000 bit 0), up and down 64 slots of 64 bytes
+at ipc + 0xbb000 / 0xba000. CMD_AUDIO_OUTPUT_GET_DSP_STATE (id 233) sent with a doorbell got its reply after 1 ms: 9 bytes
+`00 00 09 00 e9 00 00 00 00` (id echoed, reply 0, mode 0 = AUDIO_OUTPUT_MODE_IDLE). Indices afterwards tx 1 rx 1 in both
+directions. `audio_playback0` (svc 24) is a pull ring (flags 0xa10000: ring, not push, irq 20), down region 15360 bytes at
+ipc + 0xe8000, so PCM written there needs no doorbell (aoc_service_core.c:194-195).
