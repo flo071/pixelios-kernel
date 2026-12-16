@@ -428,3 +428,11 @@ at ipc + 0xbb000 / 0xba000. CMD_AUDIO_OUTPUT_GET_DSP_STATE (id 233) sent with a 
 `00 00 09 00 e9 00 00 00 00` (id echoed, reply 0, mode 0 = AUDIO_OUTPUT_MODE_IDLE). Indices afterwards tx 1 rx 1 in both
 directions. `audio_playback0` (svc 24) is a pull ring (flags 0xa10000: ring, not push, irq 20), down region 15360 bytes at
 ipc + 0xe8000, so PCM written there needs no doorbell (aoc_service_core.c:194-195).
+
+## Patch 0489: speaker path on the AoC (run tr29, cycle-20261216T090959Z)
+
+EP_SETUP (ep0, s16 stereo 48 kHz), EP_SETUP2 (buffer 15360, period 3840), BIND2 ep0 -> SINK_SPEAKER, SOURCE on, SOURCE off and
+unbind were all answered within 1 ms with reply 0 (the AoC echoes the command). With the source on, the AoC pulled PCM from the
+audio_playback0 ring at a steady rate: about 107 000 bytes per 500 ms log step, 657 216 bytes during the feed loop (the loop's
+IODelay timing runs long, so this is consistent with 192 000 B/s = 48 kHz s16 stereo). The ring ended drained (tx = rx = 672 576).
+The amplifiers were not set up, so there was no sound; the AoC side of playback works.

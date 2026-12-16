@@ -1,0 +1,196 @@
+Cheetah audio, AoC: speaker path test (boot-arg sweetaocplay=1, needs sweetaocipc=1). Following the Linux ALSA driver
+(kernel/google-modules/aoc alsa/), send EP_SETUP and EP_SETUP2 for entry point 0 (s16 stereo 48 kHz), BIND2 entry point 0 to
+SINK_SPEAKER, prefill the audio_playback0 ring with a 1 kHz tone at about -24 dBFS, SOURCE on, keep the ring full for 3 s while
+logging how many bytes the AoC reads, then SOURCE off and unbind. The CS35L41 amplifiers are not touched, so no sound is expected
+yet; the test shows whether the AoC accepts the path and consumes PCM. Not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -727,6 +727,173 @@
+ 	return ret;
+ }
+ 
++/*
++ * Patch 0489: speaker path test on the AoC, the order the Linux ALSA driver uses (kernel/google-modules/aoc alsa/aoc_alsa_pcm.c:
++ * 540-640 prepare/trigger; aoc_alsa_hw.c:1289-1345 source/bind, 1688-1790 EP_SETUP/EP_SETUP2): EP_SETUP (206) and EP_SETUP2 (298)
++ * for entry point 0, BIND2 (271) source 0 -> SINK_SPEAKER 0 (aoc_audio_sink[PORT_TDM_0_RX], aoc_alsa_hw.c:31-46), PCM into the
++ * audio_playback0 ring, SOURCE (201) on, feed for 3 s, SOURCE off, unbind. Struct layouts: aoc-interface-gs201.h:345-349, 436-440,
++ * 775-817, 922-939, 991-1009, 2628-2634; enum values SR_48KHZ 5, FRMT_FIXED_POINT 1, WIDTH_16_BIT 1, CH_STEREO 2,
++ * ENTRYPOINT_MODE_PLAYBACK 0. Ring writes follow aoc_ipc_core.c:185-210 (copy at wp, wrap), 53-65 (tx += n, wp = (wp + n) % size)
++ * and 578-600 (reset the write pointer to the ring start); the ring is not push, so no doorbell (aoc_service_core.c:194-195).
++ */
++static const int16_t st_sine1k[48] = {
++	0, 267, 530, 784, 1024, 1247, 1448, 1625, 1774, 1892, 1978, 2030, 2048, 2030, 1978, 1892, 1774, 1625, 1448, 1247, 1024, 784, 530,
++	267, 0, -267, -530, -784, -1024, -1247, -1448, -1625, -1774, -1892, -1978, -2030, -2048, -2030, -1978, -1892, -1774, -1625,
++	-1448, -1247, -1024, -784, -530, -267,
++};	/* 1 kHz at 48 kHz, peak 2048 (about -24 dBFS) */
++static uint8_t st_cmdcntr = 1;
++
++static void
++st_hdr(uint8_t *c, uint16_t id, uint16_t len)
++{
++	c[0] = 0;	/* DATA_TYPE_CMD */
++	c[1] = st_cmdcntr++;
++	c[2] = (uint8_t)len;
++	c[3] = (uint8_t)(len >> 8);
++	c[4] = (uint8_t)id;
++	c[5] = (uint8_t)(id >> 8);
++	c[6] = 0;
++	c[7] = 0;
++}
++
++static int
++st_aoc_ctl(volatile char *sw, uint32_t soff, uint32_t ssz, int oc, const char *what, const uint8_t *c, uint32_t len)
++{
++	uint8_t r[64] = { 0 };
++	int n = st_aoc_cmd(sw, soff, ssz, oc, c, len, r, sizeof(r), 500);
++	int16_t rep = (int16_t)(r[6] | (r[7] << 8));
++	STP("SWEET AOC PLAY: %s -> len %d reply %d (%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x)\n", what, n,
++	    n >= 8 ? rep : -9999, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11]);
++	if (n == 4) {
++		return -100;	/* a 4-byte reply is an error code (aoc_alsa_hw.c:289-293) */
++	}
++	return n < 8 ? -1 : 0;
++}
++
++/* write up to len bytes of the tone into the ring; returns bytes written */
++static uint32_t
++st_ring_feed(volatile uint32_t *dn, volatile uint8_t *ring, uint32_t *phase, uint32_t want)
++{
++	uint32_t sz = dn[1];
++	uint32_t used = dn[3] - dn[4];
++	uint32_t room = used >= sz ? 0 : sz - used;
++	uint32_t n = want < room ? want : room;
++	n &= ~3u;	/* whole stereo frames */
++	uint32_t wp = dn[5];
++	for (uint32_t i = 0; i < n; i += 4) {
++		int16_t v = st_sine1k[*phase];
++		*phase = (*phase + 1) % 48;
++		uint32_t o = (wp + i) % sz;
++		ring[o] = (uint8_t)v;
++		ring[(o + 1) % sz] = (uint8_t)((uint16_t)v >> 8);
++		ring[(o + 2) % sz] = (uint8_t)v;
++		ring[(o + 3) % sz] = (uint8_t)((uint16_t)v >> 8);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	dn[3] = dn[3] + n;
++	dn[5] = (wp + n) % sz;
++	return n;
++}
++
++static void
++st_aoc_play_test(volatile char *sw, uint32_t soff, uint32_t ssz, int oc, int pb)
++{
++	volatile uint32_t *ph = (volatile uint32_t *)(sw + soff + (uint32_t)pb * ssz);
++	volatile uint32_t *dn = ph + 16;
++	uint32_t pflags = ph[8], rsz = dn[1];
++	if ((pflags & AOC_SVC_TYPE_MASK) != 0x10000u || rsz == 0 || rsz > (1u << 20) || dn[2] != 1) {
++		STP("SWEET AOC PLAY: playback0 is not a 1-slot ring (flags %#x size %u slots %u)\n", pflags, rsz, dn[2]);
++		return;
++	}
++	void *rh = NULL;
++	volatile uint8_t *ring = (volatile uint8_t *)sweet_phys_map_wc(AOC_CARVEOUT_PA + st_ipc_off + dn[0], rsz, &rh);
++	if (ring == NULL) {
++		return;
++	}
++	uint8_t c[32];
++	/* EP_SETUP: hdr, {address 0, watermark 48000, length 0, {chan 2, bits 1, sr 5, format 1, offset 0}, channel 0, wraparound 1},
++	 * mode 0 */
++	for (int i = 0; i < 32; i++) {
++		c[i] = 0;
++	}
++	st_hdr(c, 206, 28);
++	c[12] = (uint8_t)48000;
++	c[13] = (uint8_t)(48000 >> 8);
++	c[20] = 2;
++	c[21] = 1;
++	c[22] = 5;
++	c[23] = 1;
++	c[24] = 0;
++	c[25] = 0;
++	c[26] = 1;
++	c[27] = 0;
++	if (st_aoc_ctl(sw, soff, ssz, oc, "EP_SETUP ep0 s16 stereo 48k", c, 28) != 0) {
++		goto out;
++	}
++	/* EP_SETUP2: hdr, channel 0, buffer_size, period_size, mode 0 */
++	for (int i = 0; i < 32; i++) {
++		c[i] = 0;
++	}
++	st_hdr(c, 298, 18);
++	uint32_t bs = rsz, ps = rsz / 4;
++	for (int i = 0; i < 4; i++) {
++		c[9 + i] = (uint8_t)(bs >> (8 * i));
++		c[13 + i] = (uint8_t)(ps >> (8 * i));
++	}
++	if (st_aoc_ctl(sw, soff, ssz, oc, "EP_SETUP2", c, 18) != 0) {
++		goto out;
++	}
++	/* BIND2: src 0, dst SINK_SPEAKER 0, bind 1 */
++	for (int i = 0; i < 32; i++) {
++		c[i] = 0;
++	}
++	st_hdr(c, 271, 11);
++	c[8] = 0;
++	c[9] = 0;
++	c[10] = 1;
++	if (st_aoc_ctl(sw, soff, ssz, oc, "BIND2 ep0 -> speaker", c, 11) != 0) {
++		goto out;
++	}
++	/* reset the write pointer to the ring start (aoc_ipc_core.c:578-600) */
++	if (dn[5] != 0) {
++		uint32_t rem = rsz - dn[5];
++		dn[3] = dn[3] + rem;
++		dn[5] = 0;
++	}
++	uint32_t phase = 0;
++	uint32_t rx0 = dn[4];
++	uint32_t fed = st_ring_feed(dn, ring, &phase, rsz);
++	STP("SWEET AOC PLAY: ring %u bytes at +%#x, prefilled %u (tx %u rx %u)\n", rsz, dn[0], fed, dn[3], dn[4]);
++	for (int i = 0; i < 32; i++) {
++		c[i] = 0;
++	}
++	st_hdr(c, 201, 10);
++	c[8] = 0;
++	c[9] = 1;
++	if (st_aoc_ctl(sw, soff, ssz, oc, "SOURCE ep0 on", c, 10) == 0) {
++		uint64_t total = fed;
++		for (int ms = 0; ms < 3000; ms += 5) {
++			IODelay(5000);
++			total += st_ring_feed(dn, ring, &phase, rsz);
++			if (ms % 500 == 0) {
++				printf("SWEET AOC PLAY: t %d ms rx %u (+%u) tx %u\n", ms, dn[4], dn[4] - rx0, dn[3]);
++			}
++		}
++		STP("SWEET AOC PLAY: fed %llu bytes, AoC read %u bytes in 3 s (%u expected at 192000 B/s)\n", total, dn[4] - rx0, 576000u);
++		c[1] = st_cmdcntr++;
++		c[9] = 0;
++		st_aoc_ctl(sw, soff, ssz, oc, "SOURCE ep0 off", c, 10);
++	}
++	for (int i = 0; i < 32; i++) {
++		c[i] = 0;
++	}
++	st_hdr(c, 271, 11);
++	st_aoc_ctl(sw, soff, ssz, oc, "BIND2 unbind", c, 11);
++out:
++	sweet_phys_unmap(rh);
++}
++
++
+ 
+ static int
+ st_aoc_load(void)
+@@ -1241,6 +1408,13 @@
+ 						if (oc >= 0) {
+ 							st_svc_print(sw, soff, ssz, oc, "after");
+ 						}
++						/* Patch 0489: speaker path test, boot-arg sweetaocplay=1 */
++						uint32_t play = 0;
++						PE_parse_boot_argn("sweetaocplay", &play, sizeof(play));
++						if (play != 0 && n == 9 && pb0 >= 0) {
++							st_aoc_play_test(sw, soff, ssz, oc, pb0);
++							st_svc_print(sw, soff, ssz, pb0, "playback0 after");
++						}
+ 					}
+ 					sweet_phys_unmap(swh);
+ 				}
