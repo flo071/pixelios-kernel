@@ -459,3 +459,9 @@ The AoC pulled 2 320 128 bytes in 11 996 ms (193 400 B/s, 48 kHz s16 stereo). He
 both amps showed IRQ1_STATUS1 0x01400200 and IRQ1_STATUS3 0x2000803f: bit 9 of STATUS1 and bit 15 of STATUS3 are new against
 the start of playback; the Linux driver does not name either bit. The data path is right (the tone is audible at 0 dB); the
 playback stops on its own at higher level. Patch 0493 tests the VMON/IMON feedback path Android enables.
+
+## Patch 0493: feedback test (run tr33, cycle-20261216T095305Z)
+
+Both 3 s passes (amp 0 dB, VMON/IMON feedback off, then on) played the full 3 s, heard as noise, not as a tone. IRQ1_STATUS1 bit 9
+is already set at the start of playback, so it is not a shutdown marker. Together with tr32 (silence silent, square louder) the
+output follows the signal but is garbled: a frame format mismatch is the next suspect (patch 0494).
