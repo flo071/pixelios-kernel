@@ -513,3 +513,10 @@ After enabling VID 0 with the firmware table: CTRL 0x25, CFG 0xf80, CTRL_VM 0x9,
 during or after playback. The recording is unchanged: 6 s of the 80.000 ms loop for silence, sine and square alike. After the
 feeding loop ended the speaker went on for 3.7 s with a waveform of exact 1 ms period (harmonics 1-6 kHz). Patch 0501 tests a
 static full ring.
+
+## Patch 0501: static full sine ring (run tr41, recorded)
+
+All 15360 bytes prefilled with 80 periods of the 1 kHz sine and never rewritten (only tx/wp advanced; AoC read 1 160 064 bytes).
+The recording is again the 80.000 ms loop, no 1 kHz line, with other lines than in tr40 (4838-5888 Hz, 1862, 1950 Hz). After
+the feeding stops a 1 ms periodic tail follows for about 4 s, its harmonics differ from tr40's. Patch 0502 dumps the untranslated
+alias of the ring address.

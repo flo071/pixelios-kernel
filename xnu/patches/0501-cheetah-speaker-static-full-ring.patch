@@ -1,0 +1,49 @@
+Cheetah audio: static full sine ring with the AoC IOMMU on. Run tr40 (patch 0500): the AoC sysmmu is enabled with the firmware
+table (CTRL 0x25, CTRL_VM 0x9, FLPT 0x8824be, no fault recorded), yet the recording during playback is again the 80.000 ms loop,
+the same for silence, sine and square. After the feeding stopped, the speaker played for 3.7 s more a waveform with an exact
+1 ms period (lines at 1, 2, 3 ... 6 kHz). Test whether the AoC plays only what was in the ring when it first read it: prefill all
+15360 bytes with 80 whole periods of the 1 kHz sine and never rewrite them, only tx/wp advance. Writes IOMMU and amp registers;
+not independently reviewed (local wip, rule 8).
+
+--- a/bsd/dev/sweet_trusty.c
++++ b/bsd/dev/sweet_trusty.c
+@@ -755,6 +755,7 @@
+ extern void sweet_amp_format(int v);	/* sweet_amp.c (patch 0494) */
+ extern void sweet_amp_rxslot(int left, int right);	/* sweet_amp.c (patch 0497) */
+ static int st_zero;	/* patch 0497: feed silence */
++static int st_full;	/* patch 0501: prefill the whole ring */
+ 
+ /*
+  * patch 0498: the AoC IOMMU. A microphone recording of runs tr36/tr37 showed the speaker plays an exact 80.000 ms loop (the ring
+@@ -895,7 +896,7 @@
+ 	uint32_t used = dn[3] - dn[4];
+ 	/* patch 0496: keep the ring at most half full. Filled to the last byte, wp == rp and the AoC reader stutters (runs tr31-tr35:
+ 	 * noise while the ring was kept full, a clean tone in the last ~80 ms after the feeding stopped). */
+-	uint32_t lim = sz / 2;
++	uint32_t lim = st_full ? sz : sz / 2;
+ 	uint32_t room = used >= lim ? 0 : lim - used;
+ 	uint32_t n = want < room ? want : room;
+ 	n &= ~3u;	/* whole stereo frames */
+@@ -1000,7 +1001,10 @@
+ 	uint32_t rx0 = dn[4];
+ 	st_seg_on = 0;	/* patch 0493: plain sine at 0 dB amp volume, two passes (without / with feedback) */
+ 	st_seg_frames = 0;
++	/* patch 0501: prefill all 15360 bytes (80 whole periods of the sine), then never rewrite the data */
++	st_full = st_amp_play;
+ 	uint32_t fed = st_ring_feed(dn, ring, &phase, rsz);
++	st_full = 0;
+ 	STP("SWEET AOC PLAY: ring %u bytes at +%#x, prefilled %u (tx %u rx %u)\n", rsz, dn[0], fed, dn[3], dn[4]);
+ 	for (int i = 0; i < 32; i++) {
+ 		c[i] = 0;
+@@ -1030,9 +1034,9 @@
+ 		 * mixer_paths.xml), 3-8 sine with both amps on ASPRX1 slot 2..7 */
+ 		int dur = st_amp_play ? 7000 : 3000;	/* patch 0498: silence, sine, square */
+ 		int var = 0;
+-		st_ring_static = 0;
++		st_ring_static = st_amp_play;	/* patch 0501: static sine ring for the whole test */
+ 		st_sq = 0;
+-		st_zero = st_amp_play;
++		st_zero = 0;
+ 		if (st_amp_play) {
+ 			printf("SWEET AOC PLAY: segment 0: silence\n");
+ 		}
