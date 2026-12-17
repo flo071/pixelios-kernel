@@ -1033,6 +1033,75 @@ out:
 #define CA_TEX_BINDINGS 32
 static VkPipelineLayout ca_layout;
 static VkDescriptorSetLayout ca_set1;
+/*
+ * M6: the layout for modules from the crates.io metal2vulkan 0.1.0 CLI (app libraries such as ActivityRingsUI):
+ * Metal buffer arguments are storage buffers in set 0 at binding = buffer index, texture 0 at binding 32 and
+ * sampler 0 at binding 33 [obs: spirv-dis of the translated ARUI modules]. A vertex and a fragment buffer can
+ * share an index, so the generator (gen-app-spv.py) moves fragment buffer bindings up by APP_FRAG_BUF_BASE.
+ */
+#define APP_VERT_BUFS 8
+#define APP_FRAG_BUF_BASE 16
+#define APP_TEX_BINDING 32
+#define APP_SAMPLER_BINDING 33
+static VkPipelineLayout app_layout;
+static VkDescriptorSetLayout app_set0;
+
+static int
+app_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
+{
+	VkDescriptorSetLayoutBinding binds[APP_VERT_BUFS * 2 + 2];
+	VkDescriptorSetLayoutCreateInfo slci = { 0 };
+	VkPipelineLayoutCreateInfo plci = { 0 };
+	unsigned n = 0;
+
+	if (app_layout != VK_NULL_HANDLE) {
+		*out = app_layout;
+		return 0;
+	}
+	memset(binds, 0, sizeof(binds));
+	for (unsigned i = 0; i < APP_VERT_BUFS; i++) {
+		binds[n].binding = i;
+		binds[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		binds[n].descriptorCount = 1;
+		binds[n].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+		n++;
+		binds[n].binding = APP_FRAG_BUF_BASE + i;
+		binds[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		binds[n].descriptorCount = 1;
+		binds[n].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		n++;
+	}
+	binds[n].binding = APP_TEX_BINDING;
+	binds[n].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	binds[n].descriptorCount = 1;
+	binds[n].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	n++;
+	binds[n].binding = APP_SAMPLER_BINDING;
+	binds[n].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	binds[n].descriptorCount = 1;
+	binds[n].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	n++;
+	slci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	slci.bindingCount = n;
+	slci.pBindings = binds;
+	if (vk->CreateDescriptorSetLayout == NULL || vk->CreateDescriptorSetLayout(vk->dev, &slci, NULL, &app_set0) != VK_SUCCESS) {
+		app_set0 = VK_NULL_HANDLE;
+		return -1;
+	}
+	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	plci.setLayoutCount = 1;
+	plci.pSetLayouts = &app_set0;
+	if (vk->CreatePipelineLayout(vk->dev, &plci, NULL, &app_layout) != VK_SUCCESS) {
+		PFN_vkDestroyDescriptorSetLayout d = (PFN_vkDestroyDescriptorSetLayout)vk_get(vk->gipa, vk->instance, "vkDestroyDescriptorSetLayout");
+
+		if (d != NULL) d(vk->dev, app_set0, NULL);
+		app_set0 = VK_NULL_HANDLE;
+		app_layout = VK_NULL_HANDLE;
+		return -1;
+	}
+	*out = app_layout;
+	return 0;
+}
 
 static int
 ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
@@ -1260,7 +1329,7 @@ sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelin
 	/* the CA pipeline layout is shared by every CA pipeline and lives for the device's lifetime: destroying
 	 * it here left the next vkCreateGraphicsPipelines with a stale handle (object-type assertion, run
 	 * cycle-20261207T030107Z) */
-	if (layout != VK_NULL_HANDLE && layout != ca_layout && dl != NULL) dl(vk->dev, layout, NULL);
+	if (layout != VK_NULL_HANDLE && layout != ca_layout && layout != app_layout && dl != NULL) dl(vk->dev, layout, NULL);
 	if (pass != VK_NULL_HANDLE && dr != NULL) dr(vk->dev, pass, NULL);
 }
 
@@ -1507,6 +1576,18 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
     unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout,
     VkRenderPass *pass)
 {
+	return sweet_vk_ca_pipeline3(vk, vk_format, blend_enable, src_factor, dst_factor, src_factor, dst_factor, 0,
+	    vert, vert_bytes, frag, frag_bytes, attrs, attr_count, bufs, buf_count, topology, pipeline, layout, pass);
+}
+
+/* app: 1 = the buffer-argument layout of app modules (app_pipeline_layout), 0 = CA's push-constant layout */
+int
+sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
+    int dst_factor, int src_alpha_factor, int dst_alpha_factor, int app, const uint32_t *vert, size_t vert_bytes,
+    const uint32_t *frag, size_t frag_bytes, const struct ca_vertex_attr *attrs, unsigned attr_count,
+    const struct ca_vertex_buf *bufs, unsigned buf_count, int topology, VkPipeline *pipeline,
+    VkPipelineLayout *layout, VkRenderPass *pass)
+{
 	VkAttachmentDescription att = { 0 };
 	VkAttachmentReference att_ref = { 0 };
 	VkSubpassDescription sub = { 0 };
@@ -1611,14 +1692,14 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
 	cba.srcColorBlendFactor = (VkBlendFactor)src_factor;
 	cba.dstColorBlendFactor = (VkBlendFactor)dst_factor;
 	cba.colorBlendOp = VK_BLEND_OP_ADD;
-	cba.srcAlphaBlendFactor = (VkBlendFactor)src_factor;
-	cba.dstAlphaBlendFactor = (VkBlendFactor)dst_factor;
+	cba.srcAlphaBlendFactor = (VkBlendFactor)src_alpha_factor;
+	cba.dstAlphaBlendFactor = (VkBlendFactor)dst_alpha_factor;
 	cba.alphaBlendOp = VK_BLEND_OP_ADD;
 	cba.colorWriteMask = 0xf;
 	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
 	cb.attachmentCount = 1;
 	cb.pAttachments = &cba;
-	if (ca_pipeline_layout(vk, layout) != 0) {
+	if ((app ? app_pipeline_layout(vk, layout) : ca_pipeline_layout(vk, layout)) != 0) {
 		goto out;
 	}
 	smtl_log("%s: ca_pipeline2 layout %p renderpass %p", SWEET_VK_TAG, *layout, *pass);
@@ -1740,16 +1821,18 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	}
 	fb = d->target->fb;
 	if (ca_desc_pool == VK_NULL_HANDLE) {
-		VkDescriptorPoolSize sizes[2];
+		VkDescriptorPoolSize sizes[3];
 		VkDescriptorPoolCreateInfo pci = { 0 };
 
 		sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 		sizes[0].descriptorCount = CA_TEX_SLOTS * 64;
 		sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
 		sizes[1].descriptorCount = CA_TEX_SLOTS * 64;
+		sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;	/* M6: app buffer arguments */
+		sizes[2].descriptorCount = APP_VERT_BUFS * 2 * 64;
 		pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		pci.maxSets = 64;
-		pci.poolSizeCount = 2;
+		pci.poolSizeCount = 3;
 		pci.pPoolSizes = sizes;
 		if (vk->CreateDescriptorPool(vk->dev, &pci, NULL, &ca_desc_pool) != VK_SUCCESS) {
 			goto out;
@@ -1758,7 +1841,7 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 	ai.descriptorPool = ca_desc_pool;
 	ai.descriptorSetCount = 1;
-	ai.pSetLayouts = &ca_set1;
+	ai.pSetLayouts = d->app ? &app_set0 : &ca_set1;
 	if (vk->AllocateDescriptorSets(vk->dev, &ai, &set) != VK_SUCCESS) {
 		PFN_vkResetDescriptorPool rp = (PFN_vkResetDescriptorPool)vk_get(vk->gipa, vk->instance,
 		    "vkResetDescriptorPool");
@@ -1784,6 +1867,48 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 			samplers[i].sampler = smp;
 		}
 	}
+	if (d->app) {
+		/* M6: one write per bound buffer argument, plus texture/sampler 0 (always written: a module that
+		 * samples reads them, and the filler keeps the set complete) */
+		VkWriteDescriptorSet aw[APP_VERT_BUFS * 2 + 2];
+		VkDescriptorBufferInfo bi[APP_VERT_BUFS * 2];
+		unsigned nw = 0, nb = 0;
+
+		memset(aw, 0, sizeof(aw));
+		for (unsigned b = 0; b < APP_FRAG_BUF_BASE + APP_VERT_BUFS && b < 32; b++) {
+			if (!(d->sbuf_mask & (1u << b)) || d->sbuf[b].buf == VK_NULL_HANDLE) {
+				continue;
+			}
+			bi[nb].buffer = d->sbuf[b].buf;
+			bi[nb].offset = d->sbuf[b].offset;
+			bi[nb].range = d->sbuf[b].range ? d->sbuf[b].range : VK_WHOLE_SIZE;
+			aw[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			aw[nw].dstSet = set;
+			aw[nw].dstBinding = b;
+			aw[nw].descriptorCount = 1;
+			aw[nw].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			aw[nw].pBufferInfo = &bi[nb];
+			nw++;
+			nb++;
+		}
+		aw[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		aw[nw].dstSet = set;
+		aw[nw].dstBinding = APP_TEX_BINDING;
+		aw[nw].descriptorCount = 1;
+		aw[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		aw[nw].pImageInfo = &images[0];
+		nw++;
+		aw[nw].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		aw[nw].dstSet = set;
+		aw[nw].dstBinding = APP_SAMPLER_BINDING;
+		aw[nw].descriptorCount = 1;
+		aw[nw].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+		aw[nw].pImageInfo = &samplers[0];
+		nw++;
+		vk->UpdateDescriptorSets(vk->dev, nw, aw, 0, NULL);
+		smtl_log("%s: app draw descriptor set %p (%u buffers, mask %#x, %u textures)", SWEET_VK_TAG, set, nb,
+		    d->sbuf_mask, d->tex_count);
+	} else {
 	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 	writes[0].dstSet = set;
 	writes[0].dstBinding = 0;
@@ -1798,6 +1923,7 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	writes[1].pImageInfo = samplers;
 	vk->UpdateDescriptorSets(vk->dev, 2, writes, 0, NULL);
 	smtl_log("%s: ca_draw descriptor set %p (%u textures)", SWEET_VK_TAG, set, d->tex_count);
+	}
 
 	cb = sweet_vk_cmd_begin(vk);
 	if (cb == VK_NULL_HANDLE) {
@@ -1808,7 +1934,9 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	clear_value.color.float32[2] = d->clear_color[2];
 	clear_value.color.float32[3] = d->clear_color[3];
 	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	rpbi.renderPass = fci.renderPass;
+	/* d->pass, not fci.renderPass: fci is only filled when the framebuffer is (re)created, so the second draw into a
+	 * cached framebuffer began a NULL render pass (FitnessWidget SIGSEGV far 0x48, run cycle-20261216T223845Z) */
+	rpbi.renderPass = d->pass;
 	rpbi.framebuffer = fb;
 	rpbi.renderArea.offset.x = (int32_t)d->scissor_x;
 	rpbi.renderArea.offset.y = (int32_t)d->scissor_y;
@@ -1848,16 +1976,20 @@ sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipeline);
 	vk->CmdSetViewport(cb, 0, 1, &vp);
 	vk->CmdSetScissor(cb, 0, 1, &sc);
+	if (d->app) {	/* M6: no push constants, set 0, buffers through descriptors (no vertex input) */
+		vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 0, 1, &set, 0, NULL);
+	} else {
 	if (d->push != NULL && d->push_len > 0) {
 		vk->CmdPushConstants(cb, d->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
 		    0, d->push_len, d->push);
 	}
 	vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 1, 1, &set, 0, NULL);
-	for (unsigned i = 0; i < d->vbo_count; i++) {
+	}
+	for (unsigned i = 0; !d->app && i < d->vbo_count; i++) {
 		vb[i] = d->vbo[i].buf;
 		vboff[i] = d->vbo[i].offset;
 	}
-	if (d->vbo_count) {
+	if (d->vbo_count && !d->app) {
 		vk->CmdBindVertexBuffers(cb, 0, d->vbo_count, vb, vboff);
 	}
 	if (d->index_count) {

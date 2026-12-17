@@ -693,6 +693,49 @@ The missing app-drawer/folder blur was **not** a Metal problem at all: it was th
   band is inside CA's GLES composite, and the panel-twin refusals ("surface created by pid 26, not by
   the caller", patch 0443) are the next candidate.
 
+### 4n. M6: Apple's binary pipeline archives, and the first Metal pixels from a system client (2026-12-17 night)
+
+FitnessWidget's rings come from `ActivityRingsUI.framework/ARUIPrecompiledPipeline.pipelinelib`, and
+`newPipelineLibraryWithFilePath:` returned nil, so every pipeline was nil (4k). Five hardware runs
+(`cycle-20261216T223845Z` .. `cycle-20261216T235210Z`, all `--no-flash`) took it to drawn pixels:
+
+* **The archive format is readable** [obs: ARUI and PencilKit archives, 20H392]. A `.pipelinelib` is a
+  directory: `pipelines.desc` plus per-GPU binaries (`pipelines.g13p`, ...) we cannot use. `pipelines.desc`
+  is `u32 n` + `n` section offsets; a section is `u32 count` + relative offsets. Section 0 names the source
+  library (`default.metallib` next to the archive), section 3 the render pipeline names, section 7 the render
+  pipeline records (sections 1/5: specialized functions, 6: compute pipelines; not read). A record is a
+  property list (`u8 count`, then `{u8 key, u8 size, value}`): key 0 name, 1 vertex function, 2 fragment
+  function, 8 color attachments; an attachment's keys 1-4/6/7 are pixel format, blending, RGB and alpha blend
+  factors as Metal enum values (meanings inferred from the ARUI states [guess]). PencilKit's archive uses
+  specialized functions (function constants) and is not served yet.
+* **Translation per function** (`tools/sweetmetal/gen-app-spv.py`): the AIR of each function is cut out of
+  the MTLB container (bitcode section offset at header 0x48, function tags NAME/TYPE/OFFT/MDSZ) and translated
+  alone by the crates.io metal2vulkan 0.1.0 CLI with `METAL2VULKAN_LLVM_DIS=llvm-dis-21`: all 10 ARUI
+  functions pass `spirv-val` (Vulkan 1.3). That CLI's convention differs from the master build used for CA
+  (push constants, set 1): buffer arguments are storage buffers in set 0 at binding = index, texture/sampler 0
+  at 32/33; fragment buffer bindings are moved up by 16 so vertex and fragment buffer 0 can coexist. The
+  plugin's second pipeline layout (`app_pipeline_layout` in `vk/sweet_vk.c`) matches it; `setVertexBytes`/
+  `setFragmentBytes` of such pipelines become small buffers bound at their index.
+* **`SweetMTLPipelineLibrary`** serves `newRenderPipelineStateWithName:options:reflection:error:` from the
+  archive and the generated SPIR-V. Archives without generated SPIR-V (QuartzCore's own) still get nil, so CA
+  keeps compiling from descriptors as before. Run `223845Z`: 7 pipelines read, the 5 used ones become
+  VkPipelines, every draw binds vertex buffers 0/1 and fragment buffer 0 (mask `0x10003`).
+* **Three plugin bugs found on the way** (all in code that predates M6):
+  1. `MTLPrimitiveType` -> `VkPrimitiveTopology` was off by one (triangle list -> 4 = TRIANGLE_STRIP), so lists
+     were drawn as strips; the 3-vertex self-test could not tell. Variants are now cached per topology.
+  2. `sweet_vk_ca_draw` began its render pass with `fci.renderPass`, which is only set when the framebuffer is
+     created: the second draw into a cached framebuffer began a NULL pass (FitnessWidget SIGSEGV, far 0x48).
+  3. A pass that clears instead of loading never set `gpu_clean`, so `syncFromGpu` skipped the read-back and
+     the app saw an empty texture (an opaque red test clear read back as 0 non-zero pixels, run `233758Z`).
+* **Result, run `cycle-20261216T235210Z`:** FitnessWidget commits 3 ring draws per pass into its 386x386
+  target; 77181 of 148996 pixels (52 %) are covered, centre row `0x26262626` (the translucent grey track of
+  empty activity rings). 0 CS fatal. The widget processes end with SIGKILL after their snapshot (as before);
+  AegirPoster's SIGABRT loop is unchanged from 2026-12-07 and not related.
+
+Not verified: that the widget's pixels reach the screen (a person looking at the lock-screen/Today widget),
+the attachment keys 5/8/9 (blend operations, write mask; logged, not applied), and the final bundle without
+the red test clear (only the diagnostic was removed after the last run).
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

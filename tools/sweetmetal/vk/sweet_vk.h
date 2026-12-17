@@ -189,6 +189,11 @@ struct ca_draw {
 	int topology;			/* VkPrimitiveTopology */
 	struct sweet_vk_tex *tex[8];
 	unsigned tex_count;
+	/* M6: app modules (buffer arguments as storage buffers in set 0): binding b = vertex buffer b (0..7) or
+	 * fragment buffer b-16 (16..23); sbuf_mask has bit b set when sbuf[b] is bound */
+	int app;
+	struct { VkBuffer buf; uint64_t offset, range; } sbuf[24];
+	uint32_t sbuf_mask;
 };
 
 int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
@@ -196,6 +201,11 @@ int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, 
     const struct ca_vertex_attr *attrs, unsigned attr_count, const struct ca_vertex_buf *bufs,
     unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout,
     VkRenderPass *pass);
+int sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
+    int dst_factor, int src_alpha_factor, int dst_alpha_factor, int app, const uint32_t *vert, size_t vert_bytes,
+    const uint32_t *frag, size_t frag_bytes, const struct ca_vertex_attr *attrs, unsigned attr_count,
+    const struct ca_vertex_buf *bufs, unsigned buf_count, int topology, VkPipeline *pipeline,
+    VkPipelineLayout *layout, VkRenderPass *pass);
 int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d);
 
 /* M5: a sampler from Metal's descriptor fields (filter/address modes/max LOD). 0 on success. */
