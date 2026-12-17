@@ -801,6 +801,24 @@ chronod and `com.apple.MapKit.SnapshotService` (each must be named on its own li
   `setFragmentBuffers:offsets:withRange:`, reflection pipelines). AegirPoster aborts 17-50 times per boot,
   activityawardsd crashes 1-4 times; neither looked at yet.
 
+### 4q. The home indicator: a CA filter the GLES renderer does not draw (2026-12-17 evening)
+
+The pill at the bottom was invisible in apps (shown on the lock screen). Not a Metal client problem:
+
+* `homeAffordanceBase` is a CAFilter type in QuartzCore (it sits in the filter-name table next to `luminanceToAlpha`,
+  `gaussianBlur`, `colorMatrix` [obs: 20H392 shared cache strings, QuartzCore + 0x2f939d]); CA's Metal library has the
+  matching `home_affordance_base_lph`.
+* A SpringBoard probe dylib (`CALayer setFilters:` hook) shows the pill is `MTLumaDodgePillView`: a `CABackdropLayer`
+  with no background colour, no contents and no sublayers, filter `homeAffordanceBase`, 134x5 pt (run
+  `cycle-20261217T154043Z`). Its whole look is that filter; CA's GLES renderer skips it, and with the filter removed the
+  layer shows the unchanged backdrop (still invisible, user).
+* Fix (stand-in): userland `tools/pixhome` (SpringBoard dylib via `sweetenv`) disables the backdrop and gives the layer a
+  mid-grey rounded background. Checked without a person with kernel patch 0518 (read-only pill probe) and a
+  `sweetscript` that unlocks and opens Safari: pill band 180 vs 224 around it, 217/310 mid-grey samples
+  (`cycle-20261217T170203Z`, `173501Z`); without pixhome the band equals its surroundings (`172029Z`). The lock-screen
+  pill keeps its own look. The real luma dodge (dark pill on light content, light on dark) would need the filter in CA's
+  GLES path or CA's Metal compositor.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
