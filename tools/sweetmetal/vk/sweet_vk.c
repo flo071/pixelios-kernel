@@ -129,6 +129,9 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 
 		if (get_props != NULL) {
 			get_props(vk->phys, &props);
+			for (unsigned i = 0; i < 3; i++) {
+				vk->max_wg[i] = props.limits.maxComputeWorkGroupSize[i];
+			}
 			smtl_log("%s: %s api %u.%u.%u driver %#x vulkan12 %d", SWEET_VK_TAG, props.deviceName,
 			    VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
 			    VK_VERSION_PATCH(props.apiVersion), props.driverVersion,

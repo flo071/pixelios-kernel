@@ -154,8 +154,14 @@ smtl_memmark(const char *where)
 static unsigned
 smtl_format_bpp(NSUInteger fmt)
 {
-	if (fmt >= 10 && fmt <= 14) {
-		return 1;			/* R8 */
+	if ((fmt >= 10 && fmt <= 14) || fmt == 253) {
+		return 1;			/* R8, Stencil8 */
+	}
+	if (fmt == 250) {
+		return 2;			/* Depth16Unorm */
+	}
+	if (fmt >= 260 && fmt <= 262) {
+		return 8;			/* Depth32Float_Stencil8, X32/X24_Stencil8 (MTLPixelFormat.h; chronod asks for 260) */
 	}
 	if ((fmt >= 20 && fmt <= 25) || (fmt >= 30 && fmt <= 34) || (fmt >= 40 && fmt <= 43)) {
 		return 2;			/* R16, RG8, B5G6R5/A1BGR5/ABGR4/BGR5A1 */
@@ -346,6 +352,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int gpu_ready;
 	int gpu_attempted;
 	int gpu_clean;		/* the image holds the current `pixels` */
+	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
@@ -631,6 +638,13 @@ struct smtl_draw {
 {
 	return [[[SweetMTLCommandBuffer alloc] initWithDevice:dev vk:vk] autorelease];
 }
+/* the descriptor's options (retained references, error options, log state) change nothing on this synchronous path */
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(id)descriptor
+{
+	(void)descriptor;
+	return [self commandBuffer];
+}
+
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences
 {
 	return [self commandBuffer];
@@ -1044,6 +1058,23 @@ struct smtl_draw {
 	smtl_memmark("commit handlers done");
 }
 
+/* no GPU timestamps: 0 means "not available" (CFTimeInterval, seconds) */
+- (CFTimeInterval)GPUStartTime { return 0; }
+- (CFTimeInterval)GPUEndTime { return 0; }
+- (CFTimeInterval)kernelStartTime { return 0; }
+- (CFTimeInterval)kernelEndTime { return 0; }
+
+/* commit runs the whole pass synchronously, so scheduled/submitted are reached when commit returns */
+- (void)waitUntilScheduled
+{
+	[self waitUntilCompleted];
+}
+
+- (void)commitAndWaitUntilSubmitted
+{
+	[self commit];
+}
+
 - (void)waitUntilCompleted
 {
 	if (!committed) {
@@ -1319,6 +1350,14 @@ struct smtl_draw {
 	return [self newFunctionWithName:n];
 }
 
+/* private variant MapKit's snapshot service uses (1991 calls, run cycle-20261217T144651Z); the archive is not consulted */
+- (id<MTLFunction>)newFunctionWithName:(NSString *)n constantValues:(id)values pipelineLibrary:(id)library
+    error:(NSError **)err
+{
+	(void)library;
+	return [self newFunctionWithName:n constantValues:values error:err];
+}
+
 @end
 
 @implementation SweetMTLComputePipeline
@@ -1343,6 +1382,12 @@ struct smtl_draw {
 @end
 
 @implementation SweetMTLComputeEncoder
+
+- (void)setLabel:(NSString *)s { (void)s; }	/* debug markers: nothing to record */
+- (NSString *)label { return nil; }
+- (void)pushDebugGroup:(NSString *)s { (void)s; }
+- (void)popDebugGroup { }
+- (void)insertDebugSignpost:(NSString *)s { (void)s; }
 
 - (id)initWithCommandBuffer:(SweetMTLCommandBuffer *)cmd
 {
@@ -1595,6 +1640,11 @@ struct smtl_draw {
 - (NSUInteger)mipmapLevelCount { return 1; }
 - (NSUInteger)sampleCount { return 1; }
 - (NSUInteger)pixelFormat { return pixel_format; }
+- (NSUInteger)storageMode { return storage_mode; }
+/* nothing is purgeable here: report the state as non-volatile and keep the contents (MTLPurgeableStateNonVolatile = 2) */
+- (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
+- (NSUInteger)cpuCacheMode { return 0; }	/* MTLCPUCacheModeDefaultCache */
+- (NSUInteger)hazardTrackingMode { return 2; }	/* MTLHazardTrackingModeTracked: we finish every pass before returning */
 - (unsigned)bytesPerPixel { return bpp; }
 - (NSUInteger)usage { return usage; }
 - (id<MTLDevice>)device { return dev; }
@@ -1846,6 +1896,21 @@ struct smtl_draw {
 	}
 	memcpy(fragment_bytes, bytes, length);
 	fragment_bytes_len = length;
+}
+
+/* only the offset of an already bound buffer changes (CA in chronod: 282 + 190 calls, run cycle-20261217T144651Z) */
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index < 8) {
+		vertex_offsets[index] = offset;
+	}
+}
+
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+	if (index < 8) {
+		fragment_offsets[index] = offset;
+	}
 }
 
 - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -2628,6 +2693,17 @@ sweet_client_allowed(const char *name)
 			allowed = 1;
 			break;
 		}
+		/*
+		 * "*": every process except those whose CoreAnimation then renders with Metal, which must be named on their own
+		 * line: backboardd/SpringBoard prefer a Metal composite CA never encodes and the display stalls (docs/research/46
+		 * 4j/4k); chronod (widget host) renders the widgets through CA's Metal pipelines, which have no SPIR-V yet, and
+		 * every widget turns black (run cycle-20261217T144651Z); MapKit's snapshot service renders map images with its own
+		 * untranslated shaders and the Maps widget turns black (user, run census3). Metal census runs.
+		 */
+		if (strcmp(first, "*") == 0 && strcmp(name, "backboardd") != 0 && strcmp(name, "SpringBoard") != 0 &&
+		    strcmp(name, "chronod") != 0 && strcmp(name, "com.apple.MapKit.SnapshotService") != 0) {
+			allowed = 1;
+		}
 	}
 	fclose(file);
 	return allowed;
@@ -2790,6 +2866,29 @@ sweet_client_allowed(const char *name)
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { (void)count; return NO; }
 - (BOOL)supportsExtendedXRNFormats { return NO; }
+- (BOOL)supportsExtendedXR10Formats { return NO; }	/* AegirPoster asks; we have no XR10 formats */
+/*
+ * Row alignment of IOSurface-backed textures. 64 bytes: the pitch xnu 0159/0467 gives large surfaces so Mali can import
+ * them linearly (docs/research/46 4m); CollectionsPoster asks.
+ */
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 64; }
+
+/* PanVK's VkPhysicalDeviceLimits maxComputeWorkGroupSize (from the kernel's max_threads_per_wg) */
+- (MTLSize)maxThreadsPerThreadgroup
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	if (vk == NULL) {
+		return MTLSizeMake(0, 0, 0);
+	}
+	return MTLSizeMake(vk->max_wg[0], vk->max_wg[1], vk->max_wg[2]);
+}
+
+/* fences order work between encoders; every pass here finishes before commit returns, so a fence has nothing to do */
+- (id)newFence
+{
+	return [SweetForward new];	/* +1 */
+}
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
 {
@@ -3097,8 +3196,14 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 		    (unsigned long)format);
 		return nil;
 	}
-	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
-	    format:format];
+	{
+		SweetMTLTexture *t = [[SweetMTLTexture alloc] initWithDevice:self width:width height:height format:format];
+
+		if (t != nil) {
+			t->storage_mode = [descriptor storageMode];
+		}
+		return t;
+	}
 }
 
 extern uint32_t sweet_drm_csf_panel_id(void);	/* the shim (tools/mesa-csf), patch 0460 */

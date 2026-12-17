@@ -774,6 +774,33 @@ again. About fifteen `--no-flash` runs took it to rings a person saw on the Toda
 Open: the home indicator (likely a CA layer CA renders only with Metal), PencilKit's specialized functions, a
 heap growth path in the shim, and `activityawardsd` crashing three times in `140434Z` (not looked at).
 
+### 4p. Metal census: who uses Metal once everyone may (2026-12-17 afternoon)
+
+Census images: kernel patch 0517 (`sweetcsfany=1`, local, off by default) lets every process open the CSF user client,
+and a `*` line in `/usr/local/etc/sweetmetal-clients` gives every process a device except backboardd, SpringBoard,
+chronod and `com.apple.MapKit.SnapshotService` (each must be named on its own line). Runs `cycle-20261217T142921Z`,
+`144651Z`, `152100Z` (no flash, 0 CS fatal):
+
+* Without interaction only widget/poster processes ask: chronod, PosterBoard, CollectionsPoster, PridePosterExtension,
+  AegirPoster, FitnessWidget; opening Maps adds Maps and the MapKit snapshot service.
+* **A process with its own untranslated shaders turns black with a device.** chronod (widget host) renders the widgets
+  through CA's Metal pipelines (`mask__vertex`, `plane__vertex`, ... with no SPIR-V: draws stay stubs), every widget
+  went black (user, `144651Z`); in `142921Z` chronod failed at depth format 260 and fell back, widgets looked normal
+  (the user found the weather gradient smoother there; not explained). MapKit's snapshot service and Maps draw with
+  VectorKit's shaders: the Maps widget went black (user, census3). Hence the exclusions above; the standard list stays
+  `sweetmetaltest`, `AegirPoster`, `FitnessWidget`.
+* Filled from the census: depth/stencil formats 250/253/260-262 (MTLPixelFormat.h), texture `storageMode`/
+  `cpuCacheMode`/`hazardTrackingMode`/`setPurgeableState:`, command buffer `waitUntilScheduled`,
+  `commitAndWaitUntilSubmitted`, `GPUStartTime`/`GPUEndTime` (0), `commandBufferWithDescriptor:`, render encoder
+  `setVertexBufferOffset:`/`setFragmentBufferOffset:`, compute encoder debug markers, device
+  `iosurfaceTextureAlignmentBytes` (64, the pitch of xnu 0159/0467), `supportsExtendedXR10Formats` (NO),
+  `maxThreadsPerThreadgroup` (PanVK's maxComputeWorkGroupSize), `newFence`, and the private
+  `newFunctionWithName:constantValues:pipelineLibrary:error:`.
+* Still missing: PosterBoard's private `newTextureLayoutWithDescriptor:isHeapOrBufferBacked:` (hundreds of calls per
+  boot, no crash), compute for PridePoster, and much of the render encoder for Maps (depth bias, fill mode,
+  `setFragmentBuffers:offsets:withRange:`, reflection pipelines). AegirPoster aborts 17-50 times per boot,
+  activityawardsd crashes 1-4 times; neither looked at yet.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

@@ -28,6 +28,7 @@ struct sweet_vk {
 	int bda;			/* M5: bufferDeviceAddress supported (the CA shaders read buffers by address) */
 	int runtime_arrays;		/* M5: runtimeDescriptorArray supported (CA's set 1 image/sampler arrays) */
 	int f12_checked;
+	uint32_t max_wg[3];		/* VkPhysicalDeviceLimits maxComputeWorkGroupSize (Metal maxThreadsPerThreadgroup) */
 #define SWEET_VK_CMDS 4
 	VkCommandBuffer cmds[SWEET_VK_CMDS];	/* reused: allocating per frame grew the shim mapping arena (M4 panel runs) */
 	unsigned cmd_next;
