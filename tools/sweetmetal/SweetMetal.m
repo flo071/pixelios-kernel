@@ -43,8 +43,6 @@
 #include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
 #include "app_spv.h"		/* M6: app/framework libraries (gen-app-spv.py), empty unless APP_METALLIBS was set */
 
-extern int sweet_drm_csf_heap_small;	/* sweet_drm_csf.c (Mesa CSF shim, linked into this bundle) */
-
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 
 /*
@@ -2555,12 +2553,12 @@ sweet_client_allowed(const char *name)
 		/*
 		 * Device memory a Metal client does not need, counted against small jetsam limits (FitnessWidget: 30 MiB,
 		 * killed at 21776 KB iokit_mapped, log rings-20261217T054943Z): PanVK's u_trace copy buffer is 10 MiB by
-		 * default (panvk_vX_utrace.c get_utrace_clone_mem_size, used only when tracing is on), and the tiler heap's
-		 * 5 x 2 MiB initial chunks stay CPU-mapped, so sweet_drm_csf_heap_small caps them at 2. Set before the device
-		 * opens; an explicit environment value wins.
+		 * default (panvk_vX_utrace.c get_utrace_clone_mem_size, used only when tracing is on). Set before the device
+		 * opens; an explicit environment value wins. The tiler heap keeps PanVK's 5 x 2 MiB: capped at 2
+		 * (sweet_drm_csf_heap_small) a later pass hung the GPU for good (group 1 cs 2 seq 10 stalled, logs
+		 * rings3-20261217T061229Z and rings4-20261217T074335Z; the shim has no heap growth path).
 		 */
 		setenv("PANVK_UTRACE_CLONE_MEM_SIZE", "65536", 0);
-		sweet_drm_csf_heap_small = 1;
 		if (owner == NULL ||
 		    sweet_vk_open(&owner->vk, "/usr/local/lib/libvulkan_panfrost.dylib") != 0) {
 			smtl_log("Vulkan device open failed; refusing the Metal device");
