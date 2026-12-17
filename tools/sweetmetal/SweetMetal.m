@@ -3259,12 +3259,26 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 
 - (NSUInteger)maxTextureWidth2D
 {
-	return 0;
+	/*
+	 * PanVK's maxImageDimension2D. Was 0 (an M0 placeholder): CoreAnimation's MetalContext::get_surface compares the
+	 * display surface with this limit and dropped every one ("Ignoring [1125 x 2436] invalid surface dimensions", 29x in
+	 * cycle-20261217T203924Z), so its Metal compositor never had a target and presented black frames.
+	 */
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	return vk != NULL ? vk->max_dim2d : 0;
 }
 
 - (NSUInteger)maxTextureHeight2D
 {
-	return 0;
+	/*
+	 * PanVK's maxImageDimension2D. Was 0 (an M0 placeholder): CoreAnimation's MetalContext::get_surface compares the
+	 * display surface with this limit and dropped every one ("Ignoring [1125 x 2436] invalid surface dimensions", 29x in
+	 * cycle-20261217T203924Z), so its Metal compositor never had a target and presented black frames.
+	 */
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	return vk != NULL ? vk->max_dim2d : 0;
 }
 
 - (NSUInteger)maxColorAttachments

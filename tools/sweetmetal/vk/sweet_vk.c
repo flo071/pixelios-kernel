@@ -132,10 +132,11 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 			for (unsigned i = 0; i < 3; i++) {
 				vk->max_wg[i] = props.limits.maxComputeWorkGroupSize[i];
 			}
-			smtl_log("%s: %s api %u.%u.%u driver %#x vulkan12 %d", SWEET_VK_TAG, props.deviceName,
+			vk->max_dim2d = props.limits.maxImageDimension2D;
+			smtl_log("%s: %s api %u.%u.%u driver %#x vulkan12 %d maxImageDimension2D %u", SWEET_VK_TAG, props.deviceName,
 			    VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
 			    VK_VERSION_PATCH(props.apiVersion), props.driverVersion,
-			    props.apiVersion >= VK_API_VERSION_1_2);
+			    props.apiVersion >= VK_API_VERSION_1_2, vk->max_dim2d);
 		}
 		if (get_features2 != NULL) {
 			memset(&f12, 0, sizeof(f12));

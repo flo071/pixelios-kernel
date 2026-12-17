@@ -29,6 +29,7 @@ struct sweet_vk {
 	int runtime_arrays;		/* M5: runtimeDescriptorArray supported (CA's set 1 image/sampler arrays) */
 	int f12_checked;
 	uint32_t max_wg[3];		/* VkPhysicalDeviceLimits maxComputeWorkGroupSize (Metal maxThreadsPerThreadgroup) */
+	uint32_t max_dim2d;		/* VkPhysicalDeviceLimits maxImageDimension2D (Metal maxTextureWidth2D/Height2D) */
 #define SWEET_VK_CMDS 4
 	VkCommandBuffer cmds[SWEET_VK_CMDS];	/* reused: allocating per frame grew the shim mapping arena (M4 panel runs) */
 	unsigned cmd_next;

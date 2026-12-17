@@ -845,6 +845,26 @@ black: 0518 pill probe reads luminance 0).
   surfaces). Next: symbolicate CA's render-server thread in the Metal run against the GLES run, and see which
   object CA asks for the display surfaces.
 
+**Found (same night, with CA's symbols).** The shared cache's `.symbols` file is LZBITMAP-compressed (7-Zip could not
+extract it); decoded with apfs-fuse's `DecompressLZBITMAP` (user-approved local build, scratch only) it gives 8.7 M
+local symbols. With them: in the GLES run CA's frames come from `CA::WindowServer::IOMFBServer::vsync_callback ->
+Server::render_for_time -> IOMFBDisplay::finish_update -> kern_SwapEnd`, and in the Metal run the same loop swaps
+surfaces 2/3 - so the frame clock was never the problem. `CA::OGL::MetalContext::get_surface` rejects a display
+surface whose width or height exceeds the device's 2D texture limit (`MetalContext+0xa20`) and logs "Ignoring [%d x
+%d] invalid surface dimensions"; `sweetoslog`'s backboardd filter (brightness bring-up) had hidden that line. With the
+filter widened, run `cycle-20261217T203924Z` logs it 29 times: **our `maxTextureWidth2D`/`maxTextureHeight2D` returned
+0** (an M0 placeholder). They now return PanVK's `maxImageDimension2D` (65536 on the G710, logged at device open).
+
+Run `cycle-20261217T205559Z`: CA's Metal compositor runs - `newTextureWithDescriptor:iosurface:plane:` for the display
+surfaces, render encoders with viewport 1125x2436, ~1900 draws, `commit`/`waitUntilCompleted` - and the display is still
+black, because **every draw is a stub**: CA composites with one uber-shader pair, `fixed_vert_lph_spc` +
+`fixed_frag_lph_cph`, specialised by Metal function constants, and we have SPIR-V only for the 11 blur/clear/home pairs
+of `gen-ca-spv.py`. Three surfaces (client IOSurfaces) also fail "Failed to allocate MTLTexture from IOSurface".
+Next: capture the function-constant values CA passes for `fixed_*` and translate those specialisations (or the
+generic module with specialisation constants), then the client-surface textures.
+Build note: `tools/sweetmetal/build.sh` needs `CA_SPV_H`, `CA_NAMES_H` and `APP_METALLIBS` (see 4n/4o); without them it
+builds empty SPIR-V tables (no rings, no CA shaders) - the evening's test bundles were built that way.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
