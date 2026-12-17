@@ -1,0 +1,79 @@
+Cheetah (2026-12-17): log whether a presented frame shows a home indicator.
+
+Diagnostic only (read-only sampling of the region the present path copies, like 0468; no hardware access, no
+boot-arg). The home indicator is invisible in apps: it is MTLumaDodgePillView, a CABackdropLayer whose whole look is
+CoreAnimation's homeAffordanceBase filter, which CA's GLES renderer does not draw. To check a stand-in without a person
+looking, every full-width present compares the mean luminance of the pill band (bottom centre) with the same rows beside
+it, with the band just above, and counts mid-grey samples ("SWEET FB: pill ..."), at most every 2 s, capped at 150.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -2731,6 +2731,66 @@
+ 					}
+ 				}
+ 			}
++			/*
++			 * Patch 0518 (diagnostic, read-only): is there a home indicator in the presented frame? In the bottom-centre
++			 * columns (w/2 +-150) compare the band where the pill sits (rows h-40..h-20) with the band just above it
++			 * (rows h-90..h-70, same columns) and with the pill rows beside it (w/2 +-300..450); count mid-grey samples
++			 * (150..170, the stand-in pill of the pixhome probe) in the pill band and the band above. At most one line
++			 * per 2 s, capped at 150. Only for full-width regions (the display surface).
++			 */
++			if (w >= 900 && h >= 1500) {
++				static unsigned pill_logged;
++				static uint64_t pill_last_t;
++				uint64_t now_t, c_sum = 0, a_sum = 0, s_sum = 0;
++				unsigned c_n = 0, a_n = 0, s_n = 0, c_grey = 0, a_grey = 0;
++
++				clock_get_uptime(&now_t);
++				for (int32_t ry = h - 90; ry < h - 20; ry += 2) {
++					const uint8_t *row;
++					int band = ry >= h - 40, above = ry < h - 70;
++
++					if (!band && !above) {
++						continue;
++					}
++					row = (const uint8_t *)(src + s->offset + (uint64_t)(sy + ry) * s->bytesPerRow + (uint64_t)sx * 4);
++					for (int32_t dx = -450; dx <= 450; dx += 10) {
++						int32_t ax = dx < 0 ? -dx : dx;
++						uint32_t px;
++						unsigned lum, g;
++
++						if ((ax > 150 && ax < 300) || (above && ax > 150)) {
++							continue;
++						}
++						memcpy(&px, row + (uint64_t)(w / 2 + dx) * 4, 4);
++						lum = ((px & 0xff) + ((px >> 8) & 0xff) + ((px >> 16) & 0xff)) / 3;
++						g = lum >= 150 && lum <= 170;
++						if (ax <= 150 && band) {
++							c_sum += lum;
++							c_n++;
++							c_grey += g;
++						} else if (ax <= 150) {
++							a_sum += lum;
++							a_n++;
++							a_grey += g;
++						} else {
++							s_sum += lum;
++							s_n++;
++						}
++					}
++				}
++				if (c_n && a_n && s_n && pill_logged < 150) {
++					uint64_t ns;
++
++					absolutetime_to_nanoseconds(now_t - pill_last_t, &ns);
++					if (pill_last_t == 0 || ns >= 2000000000ull) {
++						pill_last_t = now_t;
++						pill_logged++;
++						IOLog("SWEET FB: pill layer %u surface %u band %u above %u side %u grey band %u/%u above %u/%u (%dx%d)\n",
++						    layer, id, (unsigned)(c_sum / c_n), (unsigned)(a_sum / a_n), (unsigned)(s_sum / s_n), c_grey, c_n,
++						    a_grey, a_n, w, h);
++					}
++				}
++			}
+ 		}
+ 		s->release();
+ 	}

@@ -8,6 +8,7 @@
 #                human: the watchdog stays petted and the phone stays in iOS.
 #   --extra      more tokens appended last (a knob for one run; a token that is already in the file wins, XNU takes the first).
 #   --sweetenv-add "A=1,B=2"   extra assignments for backboardd's sweetenv entry (e.g. SWEETGL_STALL=1 for the stutter witness).
+#   --sweetenv-entry "proc:A=1,B=2"   one more sweetenv entry for another executable (xnu 0110: 512 bytes for the whole value).
 #   Wi-Fi default (user 2026-12-14: idle Wi-Fi is the standard; xnu 0454/0455, local wip): the Wi-Fi firmware but NO credentials (no .env
 #                needed), and the tokens of device/google/cheetah/standard/wifi-idle-args.txt (sweetwlanidle=1) appended: no boot scan/join,
 #                iOS joins from Settings and auto-joins known networks. --wifi-idle is still accepted and changes nothing.
@@ -32,7 +33,7 @@ GPUFW=${GPUFW:-$A/cheetah-fw/gpu/mali_csffw-legacy-r56p0.bin}
 WLANFW=${WLANFW:-$A/cheetah-fw/wlanfw-cheetah-s.bin}
 ARGS_FILE=$REPO/device/google/cheetah/standard/boot-args.txt
 DVFS="MIF:3172000,G3DL2:470000,G3D:400000,CPUCL1:1836000,CPUCL2:2048000"   # the DVFS201_REQ every run of 2026-11-27/28 used
-out="" wdt="" extra="" wifi=1 overlay="" kernel="" envadd="" panel_log=0 idle=1
+out="" wdt="" extra="" wifi=1 overlay="" kernel="" envadd="" enventry="" panel_log=0 idle=1
 IDLE_ARGS=$REPO/device/google/cheetah/standard/wifi-idle-args.txt
 fail() { echo "RESULT: FAIL cheetah-standard-image: $*"; exit 1; }
 while [ $# -gt 0 ]; do case "$1" in
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do case "$1" in
 	--overlay) overlay=${2:-}; shift ;;
 	--kernel) kernel=${2:-}; shift ;;
 	--sweetenv-add) envadd=${2:-}; shift ;;
+	--sweetenv-entry) enventry=${2:-}; shift ;;
 	--panel-log) panel_log=1 ;;
 	-h|--help) sed -n '2,/^set -uo/{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
 	*) fail "unknown argument $1" ;;
@@ -60,6 +62,9 @@ for f in "$ARGS_FILE" "$GPUFW"; do [ -f "$f" ] || fail "missing $f"; done
 cmd=$(grep -v '^[[:space:]]*#' "$ARGS_FILE" | tr -s ' \n' '\n' | grep -v '^$')
 [ "$wifi" = 1 ] || cmd=$(printf '%s\n' "$cmd" | grep -v '^sweetwlan')
 [ -z "$envadd" ] || { [[ $envadd =~ ^[A-Za-z0-9_]+=[^\ \;]*(,[A-Za-z0-9_]+=[^\ \;]*)*$ ]] || fail "--sweetenv-add wants VAR=value[,VAR=value]"; cmd=$(printf '%s\n' "$cmd" | sed "s#^\(sweetenv=backboardd:[^;]*\)#\1,$envadd#"); }
+[ -z "$enventry" ] || { [[ $enventry =~ ^[A-Za-z0-9_.-]+:[A-Za-z0-9_]+=[^\ \;]*(,[A-Za-z0-9_]+=[^\ \;]*)*$ ]] || fail "--sweetenv-entry wants proc:VAR=value[,VAR=value]"; cmd=$(printf '%s\n' "$cmd" | sed "s#^\(sweetenv=.*\)#\1;$enventry#"); }
+sv=$(printf '%s\n' "$cmd" | sed -n 's/^sweetenv=//p' | head -1)
+[ ${#sv} -lt 512 ] || fail "sweetenv value ${#sv} chars >= 512 (xnu 0110 SWEETENV_MAX)"
 [ -z "$wdt" ] || cmd=$(printf '%s\nsweetwdt_stop=%s\n' "$cmd" "$wdt")
 [ "$idle" = 0 ] || cmd=$(printf '%s\n%s\n' "$cmd" "$(grep -v '^[[:space:]]*#' "$IDLE_ARGS" | tr -s ' \n' '\n' | grep -v '^$')")
 [ -z "$extra" ] || cmd=$(printf '%s\n%s\n' "$cmd" "$(printf '%s' "$extra" | tr -s ' ' '\n')")
