@@ -176,6 +176,14 @@ smtl_format_bpp(NSUInteger fmt)
 	if (fmt >= 123 && fmt <= 125) {
 		return 16;			/* RGBA32 */
 	}
+	if (fmt >= 552 && fmt <= 555) {
+		/*
+		 * BGRA10_XR / BGR10_XR (+ _sRGB), MTLPixelFormat.h. We have no extended-range formats: stored as BGRA8 (4 bytes,
+		 * smtl_pixel_vk_format maps them to B8G8R8A8), losing only the range beyond 0..1. AegirPoster renders its
+		 * offscreen passes in 555 (cycle-20261217T181604Z); its layers get BGRA8 through the userland pixxr dylib.
+		 */
+		return 4;
+	}
 	return 0;
 }
 /* M5: function names of an MTLB container (defined next to the CA pipeline helpers, used by SweetMTLLibrary). */
@@ -2311,6 +2319,7 @@ smtl_pixel_vk_format(NSUInteger f)
 	case 70: return 37;	case 71: return 43;	case 72: return 38;	/* RGBA8 */
 	case 73: return 41;	case 74: return 42;
 	case 80: return 44;	case 81: return 50;			/* BGRA8 */
+	case 552: case 554: return 44;	case 553: case 555: return 50;	/* XR -> BGRA8 (see smtl_format_bpp) */
 	case 90: return 58;	case 94: return 64;			/* RGB10A2 / BGR10A2 */
 	case 103: return 101;	case 104: return 102;	case 105: return 103;	/* RG32 */
 	case 110: return 91;	case 112: return 92;	case 113: return 95;	/* RGBA16 */
