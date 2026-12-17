@@ -41,8 +41,8 @@ vk_memory_type(struct sweet_vk *vk, uint32_t type_bits, VkMemoryPropertyFlags wa
 	return -1;
 }
 
-int
-sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
+static int
+sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 {
 	PFN_vkCreateInstance create_instance;
 	PFN_vkEnumeratePhysicalDevices enumerate_devices;
@@ -299,8 +299,8 @@ sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
 	return 0;
 }
 
-int
-sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,
+static int
+sweet_vk_buffer_create_unlocked(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,
     VkDeviceMemory *mem, void **out_map)
 {
 	VkBufferCreateInfo bci = { 0 };
@@ -359,8 +359,8 @@ sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,
 	return 0;
 }
 
-void
-sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem)
+static void
+sweet_vk_buffer_destroy_unlocked(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem)
 {
 	if (buf != VK_NULL_HANDLE) {
 		vk->DestroyBuffer(vk->dev, buf, NULL);
@@ -370,8 +370,8 @@ sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem)
 	}
 }
 
-int
-sweet_vk_cmd_submit(struct sweet_vk *vk, VkCommandBuffer cb)
+static int
+sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
 	VkSubmitInfo submit = { 0 };
 
@@ -384,8 +384,8 @@ sweet_vk_cmd_submit(struct sweet_vk *vk, VkCommandBuffer cb)
 	return vk->QueueWaitIdle(vk->queue) == VK_SUCCESS ? 0 : -1;
 }
 
-VkCommandBuffer
-sweet_vk_cmd_begin(struct sweet_vk *vk)
+static VkCommandBuffer
+sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk)
 {
 	VkCommandBufferBeginInfo bi = { 0 };
 	VkCommandBuffer cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
@@ -417,16 +417,16 @@ sweet_vk_cmd_begin(struct sweet_vk *vk)
 }
 
 
-void
-sweet_vk_cmd_free(struct sweet_vk *vk, VkCommandBuffer cb)
+static void
+sweet_vk_cmd_free_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
 	/* the buffers are pre-allocated and reused by sweet_vk_cmd_begin; nothing to free per call */
 	(void)vk;
 	(void)cb;
 }
 
-int
-sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size,
+static int
+sweet_vk_fill_unlocked(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size,
     uint32_t value)
 {
 	VkCommandBuffer cb = sweet_vk_cmd_begin(vk);
@@ -445,8 +445,8 @@ sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize 
 	}
 }
 
-int
-sweet_vk_copy(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuffer dst,
+static int
+sweet_vk_copy_unlocked(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuffer dst,
     VkDeviceSize dst_off, VkDeviceSize size)
 {
 	VkCommandBuffer cb = sweet_vk_cmd_begin(vk);
@@ -469,8 +469,8 @@ sweet_vk_copy(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuffer 
 	}
 }
 
-int
-sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t bytes,
+static int
+sweet_vk_compute_create_unlocked(struct sweet_vk *vk, const uint32_t *spv, size_t bytes,
     struct sweet_vk_compute *c)
 {
 	VkShaderModuleCreateInfo smci = { 0 };
@@ -545,8 +545,8 @@ sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t bytes,
 	return 0;
 }
 
-int
-sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf)
+static int
+sweet_vk_compute_bind_unlocked(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf)
 {
 	VkDescriptorBufferInfo info = { 0 };
 	VkWriteDescriptorSet write = { 0 };
@@ -564,8 +564,8 @@ sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer 
 	return 0;
 }
 
-int
-sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
+static int
+sweet_vk_compute_run_unlocked(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx,
     uint32_t gy, uint32_t gz)
 {
 	VkCommandBuffer cb = sweet_vk_cmd_begin(vk);
@@ -821,8 +821,8 @@ fail:
 	return NULL;
 }
 
-int
-sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
+static int
+sweet_vk_triangle_unlocked(struct sweet_vk *vk, uint32_t width, uint32_t height,
     const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes,
     const float clear[4], int draw, void **pixels)
 {
@@ -915,8 +915,8 @@ sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height,
 	return 0;
 }
 
-int
-sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels)
+static int
+sweet_vk_clear_image_unlocked(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels)
 {
 	VkImageCreateInfo ici = { 0 };
 	VkMemoryRequirements req;
@@ -1164,8 +1164,8 @@ ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
 	return 0;
 }
 
-int
-sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor,
+static int
+sweet_vk_ca_pipeline_unlocked(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor,
     const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
     VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass)
 {
@@ -1318,8 +1318,8 @@ out:
 	return ret;
 }
 
-void
-sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelineLayout layout, VkRenderPass pass)
+static void
+sweet_vk_ca_pipeline_destroy_unlocked(struct sweet_vk *vk, VkPipeline pipeline, VkPipelineLayout layout, VkRenderPass pass)
 {
 	PFN_vkDestroyPipeline dp = (PFN_vkDestroyPipeline)vk_get(vk->gipa, vk->instance, "vkDestroyPipeline");
 	PFN_vkDestroyPipelineLayout dl = (PFN_vkDestroyPipelineLayout)vk_get(vk->gipa, vk->instance, "vkDestroyPipelineLayout");
@@ -1334,8 +1334,8 @@ sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelin
 }
 
 /* M5: the device address of a buffer (0 when the backend has no bufferDeviceAddress). */
-uint64_t
-sweet_vk_buffer_address(struct sweet_vk *vk, VkBuffer buf)
+static uint64_t
+sweet_vk_buffer_address_unlocked(struct sweet_vk *vk, VkBuffer buf)
 {
 	VkBufferDeviceAddressInfo info = { 0 };
 	PFN_vkGetBufferDeviceAddress get;
@@ -1396,8 +1396,8 @@ sweet_vk_image_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_
 	t->layout = new_layout;
 }
 
-int
-sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
+static int
+sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
     struct sweet_vk_tex *t)
 {
 	VkImageCreateInfo ici = { 0 };
@@ -1470,8 +1470,8 @@ sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w
 	return 0;
 }
 
-void
-sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
+static void
+sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 {
 	PFN_vkDestroyImage di = (PFN_vkDestroyImage)vk_get(vk->gipa, vk->instance, "vkDestroyImage");
 	PFN_vkDestroyImageView dv = (PFN_vkDestroyImageView)vk_get(vk->gipa, vk->instance, "vkDestroyImageView");
@@ -1489,8 +1489,8 @@ sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	memset(t, 0, sizeof(*t));
 }
 
-int
-sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr)
+static int
+sweet_vk_tex_upload_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr)
 {
 	VkBufferImageCopy region = { 0 };
 	VkCommandBuffer cb;
@@ -1531,8 +1531,8 @@ sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pix
 	return 0;
 }
 
-int
-sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr)
+static int
+sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr)
 {
 	VkBufferImageCopy region = { 0 };
 	VkCommandBuffer cb;
@@ -1569,8 +1569,8 @@ sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels,
 
 /* ---- M5: CA's draws --------------------------------------------------------------------------- */
 
-int
-sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
+static int
+sweet_vk_ca_pipeline2_unlocked(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
     int dst_factor, const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
     const struct ca_vertex_attr *attrs, unsigned attr_count, const struct ca_vertex_buf *bufs,
     unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout,
@@ -1581,8 +1581,8 @@ sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int 
 }
 
 /* app: 1 = the buffer-argument layout of app modules (app_pipeline_layout), 0 = CA's push-constant layout */
-int
-sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
+static int
+sweet_vk_ca_pipeline3_unlocked(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
     int dst_factor, int src_alpha_factor, int dst_alpha_factor, int app, const uint32_t *vert, size_t vert_bytes,
     const uint32_t *frag, size_t frag_bytes, const struct ca_vertex_attr *attrs, unsigned attr_count,
     const struct ca_vertex_buf *bufs, unsigned buf_count, int topology, VkPipeline *pipeline,
@@ -1768,8 +1768,8 @@ ca_sampler(struct sweet_vk *vk)
 	return ca_default_sampler;
 }
 
-int
-sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
+static int
+sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 {
 	VkFramebufferCreateInfo fci = { 0 };
 	VkRenderPassBeginInfo rpbi = { 0 };
@@ -2010,8 +2010,8 @@ out:
 	return ret;
 }
 
-int
-sweet_vk_sampler_create(struct sweet_vk *vk, const struct sweet_vk_sampler_params *p, VkSampler *out)
+static int
+sweet_vk_sampler_create_unlocked(struct sweet_vk *vk, const struct sweet_vk_sampler_params *p, VkSampler *out)
 {
 	VkSamplerCreateInfo sci = { 0 };
 
@@ -2038,12 +2038,294 @@ sweet_vk_sampler_create(struct sweet_vk *vk, const struct sweet_vk_sampler_param
 	return 0;
 }
 
-void
-sweet_vk_sampler_destroy(struct sweet_vk *vk, VkSampler s)
+static void
+sweet_vk_sampler_destroy_unlocked(struct sweet_vk *vk, VkSampler s)
 {
 	PFN_vkDestroySampler ds = (PFN_vkDestroySampler)vk_get(vk->gipa, vk->instance, "vkDestroySampler");
 
 	if (s != VK_NULL_HANDLE && ds != NULL) {
 		ds(vk->dev, s, NULL);
 	}
+}
+
+/*
+ * One lock around every exported entry point. Metal clients call from several threads at once (FitnessWidget: two
+ * MTLCommandQueues, renderers on parallel threads), but all of them land on this device's single VkQueue and command
+ * pool, which Vulkan requires to be externally synchronized (VkQueue, VkCommandPool: "Host Synchronization" in the
+ * Vulkan spec). Added while chasing the FitnessWidget GPU hang; the hang itself stayed with the lock (log
+ * cycle-20261217T102156Z) and was the CSF shim's syncobj handling. Recursive: entry points call each other.
+ */
+#include <pthread.h>
+static pthread_mutex_t svk_mtx;
+static pthread_once_t svk_once = PTHREAD_ONCE_INIT;
+
+static void
+svk_lock_init(void)
+{
+	pthread_mutexattr_t a;
+
+	pthread_mutexattr_init(&a);
+	pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&svk_mtx, &a);
+	pthread_mutexattr_destroy(&a);
+}
+
+static void
+svk_lock(void)
+{
+	pthread_once(&svk_once, svk_lock_init);
+	pthread_mutex_lock(&svk_mtx);
+}
+
+static void
+svk_unlock(void)
+{
+	pthread_mutex_unlock(&svk_mtx);
+}
+
+/* ---- locked entry points (the _unlocked bodies above) ---- */
+
+int sweet_vk_open(struct sweet_vk *vk, const char *icd_path)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_open_unlocked(vk, icd_path);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf, VkDeviceMemory *mem, void **out_map)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_buffer_create_unlocked(vk, size, buf, mem, out_map);
+	svk_unlock();
+	return r;
+}
+
+void sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem)
+{
+	svk_lock();
+	sweet_vk_buffer_destroy_unlocked(vk, buf, mem);
+	svk_unlock();
+}
+
+uint64_t sweet_vk_buffer_address(struct sweet_vk *vk, VkBuffer buf)
+{
+	uint64_t r;
+
+	svk_lock();
+	r = sweet_vk_buffer_address_unlocked(vk, buf);
+	svk_unlock();
+	return r;
+}
+
+VkCommandBuffer sweet_vk_cmd_begin(struct sweet_vk *vk)
+{
+	VkCommandBuffer r;
+
+	svk_lock();
+	r = sweet_vk_cmd_begin_unlocked(vk);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_cmd_submit(struct sweet_vk *vk, VkCommandBuffer cb)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_cmd_submit_unlocked(vk, cb);
+	svk_unlock();
+	return r;
+}
+
+void sweet_vk_cmd_free(struct sweet_vk *vk, VkCommandBuffer cb)
+{
+	svk_lock();
+	sweet_vk_cmd_free_unlocked(vk, cb);
+	svk_unlock();
+}
+
+int sweet_vk_compute_create(struct sweet_vk *vk, const uint32_t *spv, size_t bytes, struct sweet_vk_compute *c)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_compute_create_unlocked(vk, spv, bytes, c);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_compute_bind(struct sweet_vk *vk, struct sweet_vk_compute *c, VkBuffer buf)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_compute_bind_unlocked(vk, c, buf);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_compute_run(struct sweet_vk *vk, struct sweet_vk_compute *c, uint32_t gx, uint32_t gy, uint32_t gz)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_compute_run_unlocked(vk, c, gx, gy, gz);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor, const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes, VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_ca_pipeline_unlocked(vk, vk_format, blend_enable, src_factor, dst_factor, vert, vert_bytes, frag, frag_bytes, pipeline, layout, pass);
+	svk_unlock();
+	return r;
+}
+
+void sweet_vk_ca_pipeline_destroy(struct sweet_vk *vk, VkPipeline pipeline, VkPipelineLayout layout, VkRenderPass pass)
+{
+	svk_lock();
+	sweet_vk_ca_pipeline_destroy_unlocked(vk, pipeline, layout, pass);
+	svk_unlock();
+}
+
+void sweet_vk_sampler_destroy(struct sweet_vk *vk, VkSampler s)
+{
+	svk_lock();
+	sweet_vk_sampler_destroy_unlocked(vk, s);
+	svk_unlock();
+}
+
+int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, const float clear[4], void **pixels)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_clear_image_unlocked(vk, width, height, clear, pixels);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h, struct sweet_vk_tex *t)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_tex_create_unlocked(vk, vk_format, bpp, w, h, t);
+	svk_unlock();
+	return r;
+}
+
+void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
+{
+	svk_lock();
+	sweet_vk_tex_destroy_unlocked(vk, t);
+	svk_unlock();
+}
+
+int sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_tex_upload_unlocked(vk, t, pixels, bpr);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_tex_download_unlocked(vk, t, pixels, bpr);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor, const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes, const struct ca_vertex_attr *attrs, unsigned attr_count, const struct ca_vertex_buf *bufs, unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_ca_pipeline2_unlocked(vk, vk_format, blend_enable, src_factor, dst_factor, vert, vert_bytes, frag, frag_bytes, attrs, attr_count, bufs, buf_count, topology, pipeline, layout, pass);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor, int src_alpha_factor, int dst_alpha_factor, int app, const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes, const struct ca_vertex_attr *attrs, unsigned attr_count, const struct ca_vertex_buf *bufs, unsigned buf_count, int topology, VkPipeline *pipeline, VkPipelineLayout *layout, VkRenderPass *pass)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_ca_pipeline3_unlocked(vk, vk_format, blend_enable, src_factor, dst_factor, src_alpha_factor, dst_alpha_factor, app, vert, vert_bytes, frag, frag_bytes, attrs, attr_count, bufs, buf_count, topology, pipeline, layout, pass);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_ca_draw_unlocked(vk, d);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_sampler_create(struct sweet_vk *vk, const struct sweet_vk_sampler_params *p, VkSampler *out)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_sampler_create_unlocked(vk, p, out);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_triangle(struct sweet_vk *vk, uint32_t width, uint32_t height, const uint32_t *vert_spv, size_t vert_bytes, const uint32_t *frag_spv, size_t frag_bytes, const float clear[4], int draw, void **pixels)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_triangle_unlocked(vk, width, height, vert_spv, vert_bytes, frag_spv, frag_bytes, clear, draw, pixels);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_fill(struct sweet_vk *vk, VkBuffer dst, VkDeviceSize off, VkDeviceSize size, uint32_t value)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_fill_unlocked(vk, dst, off, size, value);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_copy(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuffer dst, VkDeviceSize dst_off, VkDeviceSize size)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_copy_unlocked(vk, src, src_off, dst, dst_off, size);
+	svk_unlock();
+	return r;
+}
+
+/* take (on = 1) or drop (on = 0) the entry-point lock around a sequence of calls that shares state above them */
+void
+sweet_vk_serialize(int on)
+{
+	if (on)
+		svk_lock();
+	else
+		svk_unlock();
 }

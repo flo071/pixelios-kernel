@@ -736,6 +736,44 @@ Not verified: that the widget's pixels reach the screen (a person looking at the
 the attachment keys 5/8/9 (blend operations, write mask; logged, not applied), and the final bundle without
 the red test clear (only the diagnostic was removed after the last run).
 
+### 4o. M6: the rings on screen - one GPU hang and four memory bugs (2026-12-17 day)
+
+After 4n the widget stayed white: it died at its 30 MB jetsam limit, then hung the GPU, then died at the limit
+again. About fifteen `--no-flash` runs took it to rings a person saw on the Today view (run
+`cycle-20261217T135126Z`; user: "ringe sehen gut aus" after `cycle-20261217T140434Z`).
+
+* **GPU hang (CSF shim, `tools/mesa-csf/sweet_drm_csf.c`).** The 10th group submit stalled for good, all three
+  PanVK subqueues blocked in `SYNC_WAIT64` on each other (with `CSG_STATUS_UPDATE`, local patch 0516: fragment
+  waited for compute > 8 with compute at 7). Cause: the shim kept one pending (group, queue, seqno) per syncobj.
+  PanVK signals the queue syncobj from all three subqueues per submit and waits for its last point, so
+  `vkQueueWaitIdle` returned when the last-signalled subqueue was done while another still ran; `sweet_vk` reset
+  its command pool and PanVK rewrote a stream the GPU was executing. The shim now keeps the earlier pending
+  signals of other queues and reports the point only when all have landed (a DRM timeline point waits for its
+  fence chain). Neither the 2-chunk tiler heap cap nor a lock around the Vulkan entry points was the cause
+  (both tried, runs `rings5-20261217T075353Z`, `cycle-20261217T102156Z`); the earlier commit e5ebb14 blamed the
+  cap wrongly.
+* **Jetsam (30 MB, FitnessWidget):**
+  1. The tiler heap's 5 x 2 MiB initial chunks stay CPU-mapped (iokit_mapped 12192 KB): capped at 2 again
+     (`sweet_drm_csf_heap_small`; the shim still has no heap growth path).
+  2. `SweetMTLCommandBuffer` never released its render target and pipelines: every 386x386 target stayed alive
+     with its CPU mirror, VkImage and staging buffer. Released after the commit and in `dealloc`.
+  3. Every `newLibraryWithFile:`/`newLibraryWithURL:`/`newDefaultLibraryWithBundle:` read the whole file into an
+     autoreleased NSData; the widget's render thread never drains its pool, so each pass kept another 3104 KB
+     copy of ActivityRingsUI's `default.metallib` (`MTLB` magic in the in-use malloc blocks). Files are mapped
+     now and released at once.
+  4. Result: ~0.8 MB growth per pass instead of ~5 MB; footprint 12-20 MB in `140434Z`.
+* **SIGSEGV in `objc_release` under an autorelease pool pop** (libobjc + 0x3aa4, called from CoreFoundation /
+  Foundation / libxpc; symbolized with `tools/symbolicate-cache.py` and the 20H392 cache): `newSamplerState`,
+  `newHeap` and `newDepthStencilState` returned autoreleased objects, and ARC callers released them once more.
+  The sprite pass (one sampled texture) crashed every time. `new*` now returns +1; 0 widget crashes in `140434Z`.
+* **Diagnostics left in, off by default:** `SWEETMTL_MEMDIAG=1` (footprint, malloc zones, large in-use blocks at
+  commit points), `SWEET_MQ_TRACE=1` in the shim (per-submit streams and syncobj values; it slows submission
+  enough to hide timing bugs). The shim's stall dump of all subqueue syncobjs stays on: it costs nothing until
+  a job is pending for 3 s.
+
+Open: the home indicator (likely a CA layer CA renders only with Metal), PencilKit's specialized functions, a
+heap growth path in the shim, and `activityawardsd` crashing three times in `140434Z` (not looked at).
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.

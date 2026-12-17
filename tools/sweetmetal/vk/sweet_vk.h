@@ -86,6 +86,7 @@ struct sweet_vk {
 /* Open the ICD at `icd_path` and create instance/device/queue/pool. 0 on success, -1 on failure
  * (each step logs through `log`). */
 int sweet_vk_open(struct sweet_vk *vk, const char *icd_path);
+void sweet_vk_serialize(int on);	/* recursive lock shared with every sweet_vk_* entry point */
 
 /* A host-visible, coherent buffer with a permanent CPU mapping; out_map is the base. */
 int sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,

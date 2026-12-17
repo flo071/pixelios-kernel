@@ -34,6 +34,8 @@
 
 #include <ctype.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
+#include <malloc/malloc.h>
 
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
@@ -43,7 +45,106 @@
 #include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
 #include "app_spv.h"		/* M6: app/framework libraries (gen-app-spv.py), empty unless APP_METALLIBS was set */
 
+extern int sweet_drm_csf_heap_small;	/* sweet_drm_csf.c (Mesa CSF shim, linked into this bundle) */
+
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
+
+/*
+ * A library file's bytes, mapped (clean file pages, outside the jetsam footprint) and owned by the caller. Before,
+ * every newLibraryWithFile/URL and newDefaultLibraryWithBundle read the whole file into malloc through an autoreleased NSData; FitnessWidget's
+ * render thread never drained its pool, so each pass kept another 3104 KB copy of ActivityRingsUI's default.metallib
+ * (MTLB magic in the in-use blocks, log cycle-20261217T132805Z) until jetsam's 30 MB limit.
+ */
+static NSData *
+smtl_map_file(NSString *p)
+{
+	if (p == nil) {
+		return nil;
+	}
+	return [[NSData alloc] initWithContentsOfFile:p options:NSDataReadingMappedAlways error:NULL];
+}
+
+/* large in-use blocks of the default zone (>= 64 KiB): size and first 16 bytes, to name what accumulates */
+static unsigned smtl_big_n;
+static void
+smtl_big_rec(task_t task, void *ctx, unsigned type, vm_range_t *r, unsigned n)
+{
+	(void)task;
+	(void)ctx;
+	(void)type;
+	for (unsigned i = 0; i < n; i++) {
+		if (r[i].size >= 65536 && smtl_big_n++ < 40) {
+			const uint8_t *b = (const uint8_t *)r[i].address;
+
+			smtl_log("M6 mem:     block %#lx %lu KB: %02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x",
+			    (unsigned long)r[i].address, (unsigned long)(r[i].size >> 10), b[0], b[1], b[2], b[3], b[4], b[5], b[6],
+			    b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+		}
+	}
+}
+
+static kern_return_t
+smtl_local_reader(task_t task, vm_address_t addr, vm_size_t size, void **out)
+{
+	(void)task;
+	(void)size;
+	*out = (void *)addr;
+	return KERN_SUCCESS;
+}
+
+/* SWEETMTL_MEMDIAG=1: the M6 memory witnesses below (off by default; they found the leaks behind FitnessWidget's kills) */
+static int
+smtl_memdiag_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SWEETMTL_MEMDIAG");
+
+		on = e != NULL && e[0] == '1';
+	}
+	return on;
+}
+
+/* M6 memory witness (FitnessWidget's 30 MB jetsam limit): footprint and malloc use at a named point, first 80 calls */
+static void
+smtl_memmark(const char *where)
+{
+	static int n;
+	task_vm_info_data_t vi = { 0 };
+	mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+	malloc_statistics_t ms = { 0 };
+
+	if (!smtl_memdiag_on() || n++ >= 80) {
+		return;
+	}
+	(void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn);
+	malloc_zone_statistics(NULL, &ms);
+	smtl_log("M6 mem: %s: KB footprint %llu internal %llu malloc in use %lu", where,
+	    (unsigned long long)(vi.phys_footprint >> 10), (unsigned long long)(vi.internal >> 10),
+	    (unsigned long)(ms.size_in_use >> 10));
+	if (strcmp(where, "commit enter") == 0) {	/* which malloc zone grows */
+		vm_address_t *zones = NULL;
+		unsigned nz = 0;
+
+		if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &nz) == KERN_SUCCESS) {
+			for (unsigned i = 0; i < nz && i < 8; i++) {
+				malloc_zone_t *z = (malloc_zone_t *)zones[i];
+				malloc_statistics_t zs = { 0 };
+
+				malloc_zone_statistics(z, &zs);
+				smtl_log("M6 mem:   zone %u %s: KB in use %lu, %u blocks, peak KB %lu", i,
+				    z->zone_name ? z->zone_name : "?", (unsigned long)(zs.size_in_use >> 10), zs.blocks_in_use,
+				    (unsigned long)(zs.max_size_in_use >> 10));
+				if (i == 0 && z->introspect != NULL && z->introspect->enumerator != NULL) {
+					smtl_big_n = 0;
+					z->introspect->enumerator(mach_task_self(), NULL, MALLOC_PTR_IN_USE_RANGE_TYPE, (vm_address_t)z,
+					    smtl_local_reader, smtl_big_rec);
+				}
+			}
+		}
+	}
+}
 
 /*
  * M5: bytes per pixel of the MTLPixelFormats CoreAnimation allocates on our device (run
@@ -577,6 +678,15 @@ struct smtl_draw {
 - (void)dealloc
 {
 	[self releaseDraws];
+	/*
+	 * The encoders' retained state: never released before, so every render target stayed alive with its CPU mirror,
+	 * VkImage and staging buffer (FitnessWidget grew by one 386x386 target per pass up to its 30 MB jetsam limit; no
+	 * texture was ever freed, log cycle-20261217T125619Z).
+	 */
+	[render_texture release];
+	[render_pipeline release];
+	[pipeline release];
+	[buffer release];
 	[handlers release];
 	[error release];
 	[label release];
@@ -646,6 +756,8 @@ struct smtl_draw {
 		return;
 	}
 	committed = 1;
+	smtl_memmark("commit enter");
+	sweet_vk_serialize(1);	/* the whole GPU part of a commit, against other threads' commits (see sweet_vk.c svk_lock) */
 	{
 		unsigned gpu_draws = 0;
 
@@ -832,10 +944,19 @@ struct smtl_draw {
 					}
 				}
 			}
-			if (logged++ < 6) {
-				smtl_log("M6: app pass %u draw(s) -> %lux%lu target (load %d): %lu covered, %lu non-zero of %lu pixels, centre-row first 0x%08x",
+			if (logged++ < 12) {
+				/* memory witness per pass: the widget dies at its 30 MB jetsam limit (log cycle-20261217T121757Z) */
+				task_vm_info_data_t vi = { 0 };
+				mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+				malloc_statistics_t ms = { 0 };
+
+				(void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn);
+				malloc_zone_statistics(NULL, &ms);
+				smtl_log("M6: app pass %u draw(s) -> %lux%lu target (load %d): %lu covered, %lu non-zero of %lu pixels, centre-row first 0x%08x; "
+				    "KB footprint %llu internal %llu malloc in use %lu allocated %lu",
 				    gpu_draws, (unsigned long)target->w, (unsigned long)target->h, render_load, covered, any,
-				    (unsigned long)(target->w * target->h), first);
+				    (unsigned long)(target->w * target->h), first, (unsigned long long)(vi.phys_footprint >> 10),
+				    (unsigned long long)(vi.internal >> 10), (unsigned long)(ms.size_in_use >> 10), (unsigned long)(ms.size_allocated >> 10));
 			}
 		}
 		if (gpu_draws > 0) {
@@ -905,6 +1026,8 @@ struct smtl_draw {
 	}
 	(void)gpu_draws;
 	}
+	sweet_vk_serialize(0);
+	smtl_memmark("commit GPU part done");
 	[self releaseDraws];
 	completed = 1;
 	smtl_log("MTLCommandBuffer: commit %s", error == nil ? "Completed" : "Failed");
@@ -913,6 +1036,12 @@ struct smtl_draw {
 		block(self);
 	}
 	[handlers removeAllObjects];
+	/* the pass is done: drop its target and pipelines now, not only when the app drops this command buffer */
+	[render_texture release];
+	render_texture = nil;
+	[render_pipeline release];
+	render_pipeline = nil;
+	smtl_memmark("commit handlers done");
 }
 
 - (void)waitUntilCompleted
@@ -1396,6 +1525,9 @@ struct smtl_draw {
 	if (owns_pixels) {
 		free(pixels);
 	}
+	if (w * h >= 65536) {
+		smtl_memmark("large texture freed");
+	}
 	[label release];
 	[dev release];
 	[super dealloc];
@@ -1473,6 +1605,16 @@ struct smtl_draw {
     fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
 {
 	(void)level;
+	smtl_memmark("texture getBytes");
+	{
+		static int n;
+
+		if (smtl_memdiag_on() && n++ < 8) {
+			smtl_log("M6 mem: getBytes %p %lux%lu retainCount %lu into %p row %lu region %lux%lu", (void *)self, (unsigned long)w,
+			    (unsigned long)h, (unsigned long)[self retainCount], bytes, (unsigned long)bytes_per_row,
+			    (unsigned long)region.size.width, (unsigned long)region.size.height);
+		}
+	}
 	if (bytes == NULL || region.origin.x + region.size.width > w ||
 	    region.origin.y + region.size.height > h) {
 		return;
@@ -2348,7 +2490,7 @@ plib_str(NSData *d, NSUInteger o)
 	 * Pipeline states are immutable in Metal, so handing out the same object is what a cache is allowed to do.
 	 */
 	static NSMutableDictionary *plib_cache;
-	NSString *ckey = [NSString stringWithFormat:@"%@/%@", libtag, name];
+	NSString *ckey = [NSString stringWithFormat:@"%p/%@/%@", (void *)vk, libtag, name];	/* VkPipelines belong to one VkDevice */
 
 	@synchronized([SweetMTLPipelineLibrary class]) {
 		SweetMTLRenderPipeline *hit;
@@ -2416,7 +2558,14 @@ plib_str(NSData *d, NSUInteger o)
 	    ret->dst_alpha, 1, ret->app_v, ret->app_vsz, ret->app_f, ret->app_fsz, NULL, 0, NULL, 0, 3, &pl, &lay,
 	    &rp) == 0) {
 		[ret setVk:pl layout:lay pass:rp];
-		smtl_log("M6: %s -> VkPipeline %p", [name UTF8String], pl);
+		task_vm_info_data_t vi = { 0 };
+		mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+		malloc_statistics_t ms = { 0 };
+
+		(void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn);
+		malloc_zone_statistics(NULL, &ms);
+		smtl_log("M6: %s -> VkPipeline %p (KB footprint %llu malloc in use %lu)", [name UTF8String], pl,
+		    (unsigned long long)(vi.phys_footprint >> 10), (unsigned long)(ms.size_in_use >> 10));
 	} else {
 		smtl_log("M6: %s: VkPipeline failed", [name UTF8String]);
 		return ret;	/* not cached: a later request may succeed */
@@ -2554,11 +2703,13 @@ sweet_client_allowed(const char *name)
 		 * Device memory a Metal client does not need, counted against small jetsam limits (FitnessWidget: 30 MiB,
 		 * killed at 21776 KB iokit_mapped, log rings-20261217T054943Z): PanVK's u_trace copy buffer is 10 MiB by
 		 * default (panvk_vX_utrace.c get_utrace_clone_mem_size, used only when tracing is on). Set before the device
-		 * opens; an explicit environment value wins. The tiler heap keeps PanVK's 5 x 2 MiB: capped at 2
-		 * (sweet_drm_csf_heap_small) a later pass hung the GPU for good (group 1 cs 2 seq 10 stalled, logs
-		 * rings3-20261217T061229Z and rings4-20261217T074335Z; the shim has no heap growth path).
+		 * opens; an explicit environment value wins. The tiler heap's 5 x 2 MiB initial chunks stay CPU-mapped
+		 * (12192 KB iokit_mapped at the 30 MB kill, log cycle-20261217T112405Z), so sweet_drm_csf_heap_small caps
+		 * them at 2. The group 1 cs 2 seq 10 hang once blamed on the cap was the shim's syncobj bug (one pending
+		 * signal per syncobj); the shim still has no heap growth path.
 		 */
 		setenv("PANVK_UTRACE_CLONE_MEM_SIZE", "65536", 0);
+		sweet_drm_csf_heap_small = 1;
 		if (owner == NULL ||
 		    sweet_vk_open(&owner->vk, "/usr/local/lib/libvulkan_panfrost.dylib") != 0) {
 			smtl_log("Vulkan device open failed; refusing the Metal device");
@@ -2633,7 +2784,8 @@ sweet_client_allowed(const char *name)
 		    (unsigned long)[descriptor minFilter], (unsigned long)[descriptor magFilter]);
 		return nil;
 	}
-	return [[[SweetMTLSamplerState alloc] initWithDevice:self sampler:s] autorelease];
+	/* new* returns +1 (Cocoa ownership rule): autoreleased, ARC callers over-released it (FitnessWidget SIGSEGV in objc_release under an autorelease pool pop, log cycle-20261217T135126Z) */
+	return [[SweetMTLSamplerState alloc] initWithDevice:self sampler:s];
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { (void)count; return NO; }
@@ -2644,7 +2796,7 @@ sweet_client_allowed(const char *name)
 	NSUInteger size = descriptor != nil ? [descriptor size] : 0;
 
 	smtl_log("M5: newHeapWithDescriptor %lu bytes (virtual heap over the device)", (unsigned long)size);
-	return [[[SweetMTLHeap alloc] initWithDevice:self size:size] autorelease];
+	return [[SweetMTLHeap alloc] initWithDevice:self size:size];	/* +1, see newSamplerStateWithDescriptor */
 }
 
 - (uint64_t)dedicatedMemorySize
@@ -3172,7 +3324,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 		    (int)[descriptor isDepthWriteEnabled], (unsigned long)[descriptor depthCompareFunction],
 		    (unsigned long)[descriptor depthCompareFunction], (int)(descriptor.frontFaceStencil != nil));
 	}
-	return [[SweetForward new] autorelease];
+	return [SweetForward new];	/* +1, see newSamplerStateWithDescriptor */
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:
@@ -3259,6 +3411,16 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	    fragment:[fragment name]];
 }
 
+static id
+smtl_library_from_file(id dev, struct sweet_vk *vk, NSString *p)
+{
+	NSData *data = smtl_map_file(p);
+	id lib = [[SweetMTLLibrary alloc] initWithDevice:dev vk:vk path:p data:data];
+
+	[data release];
+	return lib;
+}
+
 - (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)err
 {
 	struct sweet_vk *vk = sweet_device_vk(self);
@@ -3269,8 +3431,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	}
 	smtl_log("newLibraryWithFile: %s (M5: functions from the file's own MTLB table)",
 	    path != nil ? [path UTF8String] : "(nil)");
-	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk path:path
-	    data:(path != nil ? [NSData dataWithContentsOfFile:path] : nil)];
+	return smtl_library_from_file(self, vk, path);
 }
 
 /* M5: an app's own library ([NSBundle mainBundle] default.metallib). SpringBoard calls this for its
@@ -3293,8 +3454,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 		return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk];
 	}
 	smtl_log("newDefaultLibraryWithBundle: %s", [p UTF8String]);
-	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk path:p
-	    data:[NSData dataWithContentsOfFile:p]];
+	return smtl_library_from_file(self, vk, p);
 }
 
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err
@@ -3308,8 +3468,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	}
 	smtl_log("newLibraryWithURL: %s (M5 probe: functions are logged, no SPIR-V yet)",
 	    p != nil ? [p UTF8String] : "(nil)");
-	return [[SweetMTLLibrary alloc] initWithDevice:self vk:vk path:p
-	    data:(p != nil ? [NSData dataWithContentsOfFile:p] : nil)];
+	return smtl_library_from_file(self, vk, p);
 }
 
 - (id<MTLLibrary>)newLibraryWithData:(NSData *)data error:(NSError **)err
