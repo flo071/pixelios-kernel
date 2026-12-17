@@ -26,6 +26,7 @@
  * window server, which is why stage M0 must not reach it.
  */
 #import <Foundation/Foundation.h>
+#include <os/lock.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <IOKit/IOReturn.h>
 #import <Metal/Metal.h>
@@ -234,6 +235,103 @@ sweet_device_vk(id self)
  * exact type encoding, so a forwarded call returns zeroes of the documented shape instead of
  * running an inherited implementation against an uninitialised private base object.
  */
+/*
+ * Call tracer (diagnostic, 2026-12-17): for the processes named in /usr/local/etc/sweetmetal-trace every method of
+ * our Metal classes is routed through forwardInvocation: (original kept as smtlT_<name>), and the first 3 calls of
+ * each selector are logged ("trace N sel on Class"), 3000 lines at most. Used to see where CoreAnimation stops
+ * before encoding its first frame. Off unless the file names the process.
+ */
+static int smtl_trace_on;
+
+static void
+smtl_trace_note(SEL sel, id obj)
+{
+	static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;
+	static CFMutableDictionaryRef counts;
+	static unsigned total;
+	uintptr_t n;
+
+	os_unfair_lock_lock(&lk);
+	if (counts == NULL) {
+		counts = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+	}
+	n = (uintptr_t)CFDictionaryGetValue(counts, sel) + 1;
+	CFDictionarySetValue(counts, sel, (const void *)n);
+	if (n <= 3 && total < 3000) {
+		total++;
+		os_unfair_lock_unlock(&lk);
+		smtl_log("trace %lu %s on %s", (unsigned long)n, sel_getName(sel), object_getClassName(obj));
+		return;
+	}
+	os_unfair_lock_unlock(&lk);
+}
+
+static void
+smtl_trace_class(Class cls)
+{
+	static const char *skip[] = { "forwardInvocation:", "methodSignatureForSelector:", "respondsToSelector:", "retain",
+		"release", "autorelease", "dealloc", "retainCount", "class", "isKindOfClass:", "isMemberOfClass:",
+		"conformsToProtocol:", "hash", "isEqual:", "self", "zone", "_tryRetain", "_isDeallocating",
+		"allowsWeakReference", "retainWeakReference", "description", "debugDescription", "superclass", "isProxy",
+		"init", "allocWithZone:", "copyWithZone:", "copy", "performSelector:", NULL };
+	unsigned count = 0;
+	Method *methods;
+
+	if (cls == Nil) {
+		return;
+	}
+	methods = class_copyMethodList(cls, &count);
+	for (unsigned i = 0; i < count; i++) {
+		SEL sel = method_getName(methods[i]);
+		const char *name = sel_getName(sel);
+		IMP imp = method_getImplementation(methods[i]);
+		char tn[256];
+		int skipped = strncmp(name, ".cxx_", 5) == 0 || strncmp(name, "smtlT_", 6) == 0 ||
+		    imp == (IMP)_objc_msgForward;
+
+		/* NSObject's own methods stay untouched: forwarding itself uses some of them (forwardingTargetForSelector:) */
+		skipped = skipped || class_getInstanceMethod([NSObject class], sel) != NULL;
+		for (unsigned k = 0; !skipped && skip[k] != NULL; k++) {
+			skipped = strcmp(name, skip[k]) == 0;
+		}
+		if (skipped) {
+			continue;
+		}
+		snprintf(tn, sizeof(tn), "smtlT_%s", name);
+		if (class_addMethod(cls, sel_registerName(tn), imp, method_getTypeEncoding(methods[i]))) {
+			method_setImplementation(methods[i], (IMP)_objc_msgForward);
+		}
+	}
+	free(methods);
+}
+
+static int
+smtl_trace_wanted(void)
+{
+	char buf[512];
+	const char *me = getprogname();
+	int fd = open("/usr/local/etc/sweetmetal-trace", O_RDONLY), n;
+
+	if (fd < 0 || me == NULL) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		return 0;
+	}
+	n = (int)read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0) {
+		return 0;
+	}
+	buf[n] = 0;
+	for (char *save = NULL, *t = strtok_r(buf, "\n", &save); t != NULL; t = strtok_r(NULL, "\n", &save)) {
+		if (strcmp(t, me) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 @interface SweetForward : NSObject
 @end
 
@@ -266,9 +364,40 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	return [NSMethodSignature signatureWithObjCTypes:"@@:"];
 }
 
+/*
+ * Diagnostic (2026-12-17): CoreAnimation sets up its whole Metal renderer on our device and then never encodes a
+ * frame, without calling anything we forward. Log the respondsToSelector: questions we answer NO (60 per process),
+ * the likely place where it decides against Metal. Copied onto the device class too (sweet_copy_methods).
+ */
+- (BOOL)respondsToSelector:(SEL)sel
+{
+	static unsigned logged;
+	BOOL r = class_respondsToSelector(object_getClass(self), sel);
+
+	if (!r && logged < 60) {
+		logged++;
+		smtl_log("respondsToSelector %s on %s -> NO", sel_getName(sel), object_getClassName(self));
+	}
+	return r;
+}
+
 - (void)forwardInvocation:(NSInvocation *)invocation
 {
 	NSUInteger size = invocation.methodSignature.methodReturnLength;
+
+	if (smtl_trace_on) {	/* traced method: log, then run the original under its smtlT_ name */
+		char tn[256];
+		SEL tsel;
+
+		snprintf(tn, sizeof(tn), "smtlT_%s", sel_getName(invocation.selector));
+		tsel = sel_registerName(tn);
+		if (class_respondsToSelector(object_getClass(self), tsel)) {
+			smtl_trace_note(invocation.selector, self);
+			invocation.selector = tsel;
+			[invocation invoke];
+			return;
+		}
+	}
 
 	smtl_log("unsupported %s on %s", sel_getName(invocation.selector), object_getClassName(self));
 	if (size != 0) {
@@ -3803,5 +3932,19 @@ sweet_make_device_class(void)
 __attribute__((constructor)) static void
 sweet_metal_register(void)
 {
-	(void)sweet_make_device_class();
+	Class dev = sweet_make_device_class();
+
+	if (smtl_trace_wanted()) {
+		static const char *names[] = { "SweetMTLBuffer", "SweetMTLQueue", "SweetMTLCommandBuffer", "SweetMTLBlitEncoder",
+			"SweetMTLFunction", "SweetMTLLibrary", "SweetMTLComputePipeline", "SweetMTLComputeEncoder",
+			"SweetMTLSamplerState", "SweetMTLHeap", "SweetMTLTexture", "SweetMTLRenderPipeline",
+			"SweetMTLRenderEncoder", "SweetMTLPipelineLibrary", NULL };
+
+		smtl_trace_class(dev);
+		for (unsigned i = 0; names[i] != NULL; i++) {
+			smtl_trace_class(objc_getClass(names[i]));
+		}
+		smtl_trace_on = 1;
+		smtl_log("call trace on (sweetmetal-trace)");
+	}
 }

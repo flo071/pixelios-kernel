@@ -819,6 +819,32 @@ The pill at the bottom was invisible in apps (shown on the lock screen). Not a M
   pill keeps its own look. The real luma dodge (dark pill on light content, light on dark) would need the filter in CA's
   GLES path or CA's Metal compositor.
 
+### 4r. CA's own Metal compositor: where it stops (2026-12-17 night)
+
+Goal (user decision): draw CoreAnimation's materials (home indicator `home_affordance_base`, backdrop blurs, the
+App Library platters/search field, the black band behind the status bar in folders) with CA's own Metal
+compositor instead of the GLES path. Runs with `backboardd` + `SpringBoard` in `sweetmetal-clients`
+(`cycle-20261217T191133Z`, `192149Z`, `195124Z`); the display stays on the boot logo (CA presents surface 3, all
+black: 0518 pill probe reads luminance 0).
+
+* **The IOMFB selectors are not the blocker** (corrects 4l): backboardd calls 5 (SwapEnd, 1132 bytes), 17/27
+  (gamma table, 3084 bytes), 79 (GetBlock 77, 1580 bytes) and 84 identically on the GLES path
+  (`cycle-20261217T183844Z`).
+* CA builds its full Metal pipeline set, including `home_affordance_base_lph`, `luma_boost_lph`, `harmony_lph`,
+  `p3_clamp_lph`, `display_overdrive_*` and all blur stages, for formats 80, 550 (private, not in the SDK header),
+  552 and 554 (BGRA10_XR / BGR10_XR: the display formats).
+* **A call trace of every method of our Metal classes** (SweetMetal, `/usr/local/etc/sweetmetal-trace` names the
+  process; first 3 calls per selector) shows the whole conversation: device setup, 2 queues, **one** command
+  buffer with three render passes that end without a draw (CA's start-up clears), blit uploads, ~40 pipelines,
+  LUT textures - and then nothing. **`commit` is never called and `newTextureWithDescriptor:iosurface:plane:` is
+  never called**: CA never wraps a display surface as a Metal texture, so it never reaches a frame. No forwarded
+  (unsupported) call and no `respondsToSelector:` NO in backboardd (run `192149Z`); its threads sit idle in
+  mach_msg/run loops (sampler, `191133Z`).
+* So CA's Metal display path waits for something outside our Metal objects before its first frame - most likely
+  the display/frame trigger (IOMFB notification port, selector 72, or the IOSurface/IOGPU side of the display
+  surfaces). Next: symbolicate CA's render-server thread in the Metal run against the GLES run, and see which
+  object CA asks for the display surfaces.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
