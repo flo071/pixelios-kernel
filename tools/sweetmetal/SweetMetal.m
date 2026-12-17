@@ -43,6 +43,8 @@
 #include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
 #include "app_spv.h"		/* M6: app/framework libraries (gen-app-spv.py), empty unless APP_METALLIBS was set */
 
+extern int sweet_drm_csf_heap_small;	/* sweet_drm_csf.c (Mesa CSF shim, linked into this bundle) */
+
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 
 /*
@@ -2341,6 +2343,26 @@ plib_str(NSData *d, NSUInteger o)
 		smtl_log("M6: %s: no pipeline \"%s\"", [libtag UTF8String], name != nil ? [name UTF8String] : "(nil)");
 		return nil;
 	}
+	/*
+	 * One pipeline state per archive entry and process: ActivityRingsUI builds a renderer per ring view, and each
+	 * asked for the same 5 pipelines again; every PanVK compile kept compiler memory, so FitnessWidget's malloc
+	 * footprint grew to 28 MiB and jetsam (30 MiB) killed it after its third view (log rings3-20261217T061229Z).
+	 * Pipeline states are immutable in Metal, so handing out the same object is what a cache is allowed to do.
+	 */
+	static NSMutableDictionary *plib_cache;
+	NSString *ckey = [NSString stringWithFormat:@"%@/%@", libtag, name];
+
+	@synchronized([SweetMTLPipelineLibrary class]) {
+		SweetMTLRenderPipeline *hit;
+
+		if (plib_cache == nil) {
+			plib_cache = [[NSMutableDictionary alloc] init];
+		}
+		hit = plib_cache[ckey];
+		if (hit != nil) {
+			return [hit retain];
+		}
+	}
 	r = [rec unsignedIntegerValue];
 	vo = plib_prop(desc, r, 1);
 	fo = plib_prop(desc, r, 2);
@@ -2399,6 +2421,12 @@ plib_str(NSData *d, NSUInteger o)
 		smtl_log("M6: %s -> VkPipeline %p", [name UTF8String], pl);
 	} else {
 		smtl_log("M6: %s: VkPipeline failed", [name UTF8String]);
+		return ret;	/* not cached: a later request may succeed */
+	}
+	@synchronized([SweetMTLPipelineLibrary class]) {
+		if (plib_cache[ckey] == nil) {
+			plib_cache[ckey] = ret;
+		}
 	}
 	return ret;
 }
@@ -2524,6 +2552,15 @@ sweet_client_allowed(const char *name)
 	{
 		SweetOwner *owner = (SweetOwner *)objc_getAssociatedObject(self, &smtl_owner_key);
 
+		/*
+		 * Device memory a Metal client does not need, counted against small jetsam limits (FitnessWidget: 30 MiB,
+		 * killed at 21776 KB iokit_mapped, log rings-20261217T054943Z): PanVK's u_trace copy buffer is 10 MiB by
+		 * default (panvk_vX_utrace.c get_utrace_clone_mem_size, used only when tracing is on), and the tiler heap's
+		 * 5 x 2 MiB initial chunks stay CPU-mapped, so sweet_drm_csf_heap_small caps them at 2. Set before the device
+		 * opens; an explicit environment value wins.
+		 */
+		setenv("PANVK_UTRACE_CLONE_MEM_SIZE", "65536", 0);
+		sweet_drm_csf_heap_small = 1;
 		if (owner == NULL ||
 		    sweet_vk_open(&owner->vk, "/usr/local/lib/libvulkan_panfrost.dylib") != 0) {
 			smtl_log("Vulkan device open failed; refusing the Metal device");
