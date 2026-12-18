@@ -2205,6 +2205,14 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			h = h > th - y ? th - y : h;
 		}
 		if (w == 0 || h == 0) {
+			static unsigned empty_logs;
+
+			if (empty_logs++ < 40) {
+				smtl_log("%s: empty draw: scissor %u,%u %ux%u viewport %d,%d %ux%u target %ux%u", SWEET_VK_TAG,
+				    (unsigned)d->scissor_x, (unsigned)d->scissor_y, (unsigned)d->scissor_w,
+				    (unsigned)d->scissor_h, (int)d->viewport_x, (int)d->viewport_y, (unsigned)d->viewport_w,
+				    (unsigned)d->viewport_h, tw, th);
+			}
 			/* nothing of the target is drawn: the draw succeeds without a submit (returning an error here
 			 * made the encoder drop every later draw of the pass: frames flickered, run cycle-20261218T092049Z) */
 			vk->EndCommandBuffer(cb);

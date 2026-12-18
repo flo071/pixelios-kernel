@@ -886,7 +886,287 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	return self;
 }
 
-- (void)releaseDraws
+/* M5: execute the recorded CA draws into this pass's target. Called when a render encoder of this buffer
+ * ends its pass by a new encoder starting, and at commit: CA encodes several passes (offscreen surfaces, then
+ * the screen) into one command buffer, and running them all at commit into the last encoder's target drew the
+ * screen's draws into a 512x32 blur surface (run cycle-20261218T105438Z: empty draws with a 1125x2436 viewport
+ * on a 512x32 target). */
+- (void)runCaPass
+{
+	unsigned gpu_draws = 0;
+
+	/* M5: CA's own render pass, executed draw by draw. */
+	SweetMTLTexture *target = (SweetMTLTexture *)render_texture;
+	struct sweet_vk_tex *target_tex;
+
+	if (render_load) {
+		[target syncToGpu];	/* keep what is already there */
+	}
+	target_tex = [target gpuTexture];
+	{
+		/* M7: buffers over client memory (newBufferWithBytesNoCopy) get their current contents, once per commit */
+		static unsigned gen;
+
+		gen++;
+		for (unsigned i = 0; i < draw_count; i++) {
+			struct smtl_draw *dr = &draws[i];
+
+			for (unsigned k = 0; k < dr->vb_count && k < 8; k++) {
+				if ([dr->vb[k] isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->vb[k] syncClient:gen];
+			}
+			for (unsigned k = 0; k < 24; k++) {
+				if ([dr->sb[k] isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->sb[k] syncClient:gen];
+			}
+			if ([dr->ibo isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->ibo syncClient:gen];
+		}
+	}
+	for (unsigned i = 0; target_tex != NULL && i < draw_count; i++) {
+		struct smtl_draw *dr = &draws[i];
+		SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)dr->pipeline;
+		struct ca_draw cd;
+		int topo;
+
+		if (![p isKindOfClass:[SweetMTLRenderPipeline class]]) {
+			continue;
+		}
+		/*
+		 * MTLPrimitiveType -> VkPrimitiveTopology. Until 2026-12-16 this table was off by one (strip -> 6,
+		 * triangle list -> 4 = VK TRIANGLE_STRIP), so lists were drawn as strips; the 3-vertex self-test
+		 * cannot tell them apart. Metal has no fan.
+		 */
+		switch (dr->type) {
+		case MTLPrimitiveTypePoint: topo = 0; break;		/* POINT_LIST */
+		case MTLPrimitiveTypeLine: topo = 1; break;		/* LINE_LIST */
+		case MTLPrimitiveTypeLineStrip: topo = 2; break;	/* LINE_STRIP */
+		case MTLPrimitiveTypeTriangleStrip: topo = 4; break;	/* TRIANGLE_STRIP */
+		default: topo = 3; break;				/* TRIANGLE_LIST */
+		}
+		memset(&cd, 0, sizeof(cd));
+		cd.pipeline = [p vkPipelineForTopology:topo push:&dr->push len:dr->push_len];
+		cd.layout = p->vk_layout;
+		cd.pass = p->vk_pass;
+		cd.target = target_tex;
+		cd.clear = (gpu_draws == 0 && !render_load);	/* the first draw that runs (a stub draw 0 is skipped) */
+		cd.clear_color[0] = clear_color[0];
+		cd.clear_color[1] = clear_color[1];
+		cd.clear_color[2] = clear_color[2];
+		cd.clear_color[3] = clear_color[3];
+		cd.viewport_x = (int32_t)dr->viewport[0];
+		cd.viewport_y = (int32_t)dr->viewport[1];
+		cd.viewport_w = (uint32_t)dr->viewport[2];
+		cd.viewport_h = (uint32_t)dr->viewport[3];
+		cd.scissor_x = (uint32_t)dr->scissor[0];
+		cd.scissor_y = (uint32_t)dr->scissor[1];
+		cd.scissor_w = (uint32_t)dr->scissor[2];
+		cd.scissor_h = (uint32_t)dr->scissor[3];
+		cd.push = dr->push;
+		cd.push_len = dr->push_len;
+		cd.vertex_count = (uint32_t)dr->vertex_count;
+		cd.index_count = (uint32_t)dr->index_count;
+		cd.index_type = dr->index_type == MTLIndexTypeUInt32 ? 1 /* UINT32 */ : 0 /* UINT16 */;
+		cd.ibo_offset = dr->ibo_offset;
+		cd.topology = topo;
+		if (dr->ibo != nil) {
+			SweetMTLBuffer *b = (SweetMTLBuffer *)dr->ibo;
+
+			if ([b isKindOfClass:[SweetMTLBuffer class]]) {
+				cd.ibo = b->buf;
+			}
+		}
+		for (unsigned k = 0; k < dr->vb_count && k < 8; k++) {
+			SweetMTLBuffer *b = (SweetMTLBuffer *)dr->vb[k];
+
+			if ([b isKindOfClass:[SweetMTLBuffer class]]) {
+				cd.vbo[cd.vbo_count].buf = b->buf;
+				cd.vbo[cd.vbo_count].offset = dr->vboff[k];
+				cd.vbo_count++;
+			} else if (dr->var && smtl_ring != nil) {
+				/* M7: bindings are by slot; an empty slot reads the ring's zero page instead of
+				 * shifting the following buffers down one binding */
+				cd.vbo[cd.vbo_count].buf = ((SweetMTLBuffer *)smtl_ring)->buf;
+				cd.vbo[cd.vbo_count].offset = 0;
+				cd.vbo_count++;
+			}
+		}
+		if (dr->var) {
+			/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
+			cd.var = 1;
+			cd.fetch = dr->fetch;
+			cd.cx_count = dr->cx_count;
+			memcpy(cd.cx, dr->cx, sizeof(cd.cx));
+			memcpy(cd.smp, dr->smp, sizeof(cd.smp));
+			for (unsigned k = 0; k < dr->tex_count && k < 16; k++) {
+				SweetMTLTexture *t = (SweetMTLTexture *)dr->tex[k];
+
+				if ([t isKindOfClass:[SweetMTLTexture class]] && [t syncToGpu] == 0) {
+					cd.tex[k] = [t gpuTexture];
+				}
+			}
+			cd.tex_count = dr->tex_count;
+		}
+		for (unsigned k = 0; !dr->var && k < dr->tex_count && k < 8; k++) {
+			SweetMTLTexture *t = (SweetMTLTexture *)dr->tex[k];
+
+			if (![t isKindOfClass:[SweetMTLTexture class]] || [t syncToGpu] != 0) {
+				continue;
+			}
+			cd.tex[cd.tex_count++] = [t gpuTexture];
+		}
+		if (p->app) {
+			static int dumped;
+
+			cd.app = 1;
+			if (dumped < 3 && getenv("SWEETMTL_APPDIAG") != NULL) {
+				/* M6 diagnostic: the head of each bound buffer argument as floats */
+				for (unsigned k = 0; k < 24 && dumped < 3; k++) {
+					SweetMTLBuffer *b = (SweetMTLBuffer *)dr->sb[k];
+					const float *f;
+
+					if (!(dr->sb_mask & (1u << k)) || ![b isKindOfClass:[SweetMTLBuffer class]]) {
+						continue;
+					}
+					f = (const float *)((const uint8_t *)b->map + dr->sboff[k]);
+					smtl_log("M6 diag: draw %u buffer %u (%lu bytes, offset %lu): %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
+					    i, k, (unsigned long)b->length, (unsigned long)dr->sboff[k],
+					    f[0], f[1], f[2], f[3], b->length >= 32 ? f[4] : 0, b->length >= 32 ? f[5] : 0,
+					    b->length >= 32 ? f[6] : 0, b->length >= 32 ? f[7] : 0,
+					    b->length >= 48 ? f[8] : 0, b->length >= 48 ? f[9] : 0, b->length >= 48 ? f[10] : 0,
+					    b->length >= 48 ? f[11] : 0, b->length >= 64 ? f[12] : 0, b->length >= 64 ? f[13] : 0,
+					    b->length >= 64 ? f[14] : 0, b->length >= 64 ? f[15] : 0);
+				}
+				smtl_log("M6 diag: draw %u type %d index %lu type %lu ibo off %lu, viewport %gx%g at %g,%g, scissor %lux%lu, clear %d (%g %g %g %g)",
+				    i, dr->type, (unsigned long)dr->index_count, (unsigned long)dr->index_type,
+				    (unsigned long)dr->ibo_offset, dr->viewport[2], dr->viewport[3], dr->viewport[0], dr->viewport[1],
+				    (unsigned long)dr->scissor[2], (unsigned long)dr->scissor[3], (i == 0 && !render_load),
+				    clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
+				dumped++;
+			}
+			for (unsigned k = 0; k < 24; k++) {
+				SweetMTLBuffer *b = (SweetMTLBuffer *)dr->sb[k];
+
+				if (!(dr->sb_mask & (1u << k)) || ![b isKindOfClass:[SweetMTLBuffer class]] ||
+				    dr->sboff[k] >= b->length) {
+					continue;
+				}
+				cd.sbuf[k].buf = b->buf;
+				cd.sbuf[k].offset = dr->sboff[k];
+				cd.sbuf[k].range = b->length - dr->sboff[k];
+				cd.sbuf_mask |= 1u << k;
+			}
+		}
+		if (cd.pipeline == VK_NULL_HANDLE || (cd.ibo == VK_NULL_HANDLE && cd.index_count)) {
+			continue;
+		}
+		if (sweet_vk_ca_draw(vk, &cd) != 0) {
+			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:5 userInfo:nil];
+			smtl_log("M5: CA draw %u failed (%s + %s)", i,
+			    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
+			    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
+			break;
+		}
+		smtl_probe_draw(vk, &cd, i);
+		gpu_draws++;
+	}
+	if (target_tex != NULL) {
+		/* after the pass the VkImage holds the frame: mark it current so syncFromGpu copies it back. A pass
+		 * that clears instead of loading never called syncToGpu, so gpu_clean stayed 0 and the CPU mirror
+		 * (what the app and the compositor read) was never updated (run cycle-20261216T233758Z: an opaque
+		 * red clear read back as 0 non-zero pixels) */
+		if (gpu_draws > 0) {
+			target->gpu_clean = 1;
+		}
+		[target syncFromGpu];
+	}
+	if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->app && target->pixels != NULL &&
+	    target->bpp == 4) {
+		/* M6 witness: how much of the target the app's draws covered (alpha != 0), and its centre row's
+		 * first covered pixel, read back from the CPU mirror after the GPU pass */
+		static int logged;
+		unsigned long covered = 0, any = 0;
+		uint32_t first = 0;
+
+		for (NSUInteger y = 0; y < target->h; y++) {
+			const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
+
+			for (NSUInteger x = 0; x < target->w; x++) {
+				any += row[x] != 0;
+				if ((row[x] >> 24) != 0) {
+					covered++;
+					if (first == 0 && y == target->h / 2) {
+						first = row[x];
+					}
+				}
+			}
+		}
+		if (logged++ < 12) {
+			/* memory witness per pass: the widget dies at its 30 MB jetsam limit (log cycle-20261217T121757Z) */
+			task_vm_info_data_t vi = { 0 };
+			mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
+			malloc_statistics_t ms = { 0 };
+
+			(void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn);
+			malloc_zone_statistics(NULL, &ms);
+			smtl_log("M6: app pass %u draw(s) -> %lux%lu target (load %d): %lu covered, %lu non-zero of %lu pixels, centre-row first 0x%08x; "
+			    "KB footprint %llu internal %llu malloc in use %lu allocated %lu",
+			    gpu_draws, (unsigned long)target->w, (unsigned long)target->h, render_load, covered, any,
+			    (unsigned long)(target->w * target->h), first, (unsigned long long)(vi.phys_footprint >> 10),
+			    (unsigned long long)(vi.internal >> 10), (unsigned long)(ms.size_in_use >> 10), (unsigned long)(ms.size_allocated >> 10));
+		}
+	}
+	if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->var != NULL && target->pixels != NULL &&
+	    target->bpp == 4) {
+		/* M7 witness: what CA's own compositor left in its target (every 8th pixel of every 8th row), the first
+		 * 40 passes and then every 200th */
+		static unsigned passes;
+		unsigned long any = 0, opaque = 0, n = 0;
+		uint32_t centre;
+
+		if (passes < 40 || passes % 200 == 0) {
+			for (NSUInteger y = 0; y < target->h; y += 8) {
+				const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
+
+				for (NSUInteger x = 0; x < target->w; x += 8, n++) {
+					any += (row[x] & 0xffffff) != 0;
+					opaque += (row[x] >> 24) == 0xff;
+				}
+			}
+			centre = *(const uint32_t *)(target->pixels + (target->h / 2) * target->bpr + (target->w / 2) * 4);
+			smtl_log("M7: CA pass %u: %u draw(s) -> %lux%lu target fmt %lu (load %d, %s %u): %lu/%lu sampled pixels coloured, "
+			    "%lu opaque, centre 0x%08x", passes, gpu_draws, (unsigned long)target->w, (unsigned long)target->h,
+			    (unsigned long)target->pixel_format, render_load, target->owns_pixels ? "own memory" :
+			    (target->surface_id ? "IOSurface" : "buffer"), target->surface_id,
+			    any, n, opaque, centre);
+		}
+		passes++;
+	}
+	if (gpu_draws > 0) {
+		static int logged;
+
+		if (!logged++) {
+			smtl_log("M5: CA command buffer committed: %u draw(s) on the GPU, first target %lux%lu",
+			    gpu_draws, (unsigned long)target->w, (unsigned long)target->h);
+		}
+	}
+}
+
+/* run the pass recorded so far (see runCaPass) and start an empty one, before the next encoder's target or a
+ * blit's immediate copy */
+- (void)flushRenderPass
+{
+	if (!has_render || draw_count == 0 || render_texture == nil || render_pipeline == nil ||
+	    ![render_pipeline isKindOfClass:[SweetMTLRenderPipeline class]]) {
+		return;
+	}
+	sweet_vk_serialize(1);
+	if ((has_render && render_pipeline != nil && render_texture != nil && [render_pipeline isKindOfClass:[SweetMTLRenderPipeline class]] && (((SweetMTLRenderPipeline *)render_pipeline)->vk_pipeline != VK_NULL_HANDLE || ![((SweetMTLRenderPipeline *)render_pipeline)->vertex_name isEqualToString:@"m4_vertex"]))) {
+		[self runCaPass];
+	}
+	sweet_vk_serialize(0);
+	[self releaseDrawObjects];
+	has_render = 0;
+}
+
+- (void)releaseDrawObjects
 {
 	if (draws == NULL) {
 		return;
@@ -904,9 +1184,15 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			[draws[i].sb[k] release];
 		}
 	}
+	memset(draws, 0, sizeof(*draws) * SMTL_MAX_DRAWS);
+	draw_count = 0;
+}
+
+- (void)releaseDraws
+{
+	[self releaseDrawObjects];
 	free(draws);
 	draws = NULL;
-	draw_count = 0;
 }
 
 - (void)dealloc
@@ -945,6 +1231,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	if (committed) {
 		return nil;
 	}
+	[self flushRenderPass];	/* a blit copies at once: the passes encoded before it come first */
 	/* M2 executes each blit as its own submit+wait (below): the known CSF FLUSH_CACHE2 stall makes a
 	 * barrier inside one job unreliable, and separate submits order a fill before its copy. */
 	return [[[SweetMTLBlitEncoder alloc] initWithCommandBuffer:self] autorelease];
@@ -958,6 +1245,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	if (committed || descriptor == nil) {
 		return nil;
 	}
+	[self flushRenderPass];	/* the previous encoder's draws go to its own target */
 	att = descriptor.colorAttachments[0];
 	[render_texture release];
 	render_texture = [att.texture retain];
@@ -1015,262 +1303,8 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	/* The M4 triangle below is for sweetmetaltest's own pipeline only: a command buffer whose first pipeline is a
 	 * stub (a CA pair not translated yet) still runs here, its stub draws skipped (run cycle-20261218T061058Z:
 	 * otherwise the test triangle was drawn over CA's frame and the buffer's real draws were dropped). */
-	if (has_render && render_pipeline != nil && render_texture != nil &&
-	    [render_pipeline isKindOfClass:[SweetMTLRenderPipeline class]] &&
-	    (((SweetMTLRenderPipeline *)render_pipeline)->vk_pipeline != VK_NULL_HANDLE ||
-	    ![((SweetMTLRenderPipeline *)render_pipeline)->vertex_name isEqualToString:@"m4_vertex"])) {
-		/* M5: CA's own render pass, executed draw by draw. */
-		SweetMTLTexture *target = (SweetMTLTexture *)render_texture;
-		struct sweet_vk_tex *target_tex;
-
-		if (render_load) {
-			[target syncToGpu];	/* keep what is already there */
-		}
-		target_tex = [target gpuTexture];
-		{
-			/* M7: buffers over client memory (newBufferWithBytesNoCopy) get their current contents, once per commit */
-			static unsigned gen;
-
-			gen++;
-			for (unsigned i = 0; i < draw_count; i++) {
-				struct smtl_draw *dr = &draws[i];
-
-				for (unsigned k = 0; k < dr->vb_count && k < 8; k++) {
-					if ([dr->vb[k] isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->vb[k] syncClient:gen];
-				}
-				for (unsigned k = 0; k < 24; k++) {
-					if ([dr->sb[k] isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->sb[k] syncClient:gen];
-				}
-				if ([dr->ibo isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->ibo syncClient:gen];
-			}
-		}
-		for (unsigned i = 0; target_tex != NULL && i < draw_count; i++) {
-			struct smtl_draw *dr = &draws[i];
-			SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)dr->pipeline;
-			struct ca_draw cd;
-			int topo;
-
-			if (![p isKindOfClass:[SweetMTLRenderPipeline class]]) {
-				continue;
-			}
-			/*
-			 * MTLPrimitiveType -> VkPrimitiveTopology. Until 2026-12-16 this table was off by one (strip -> 6,
-			 * triangle list -> 4 = VK TRIANGLE_STRIP), so lists were drawn as strips; the 3-vertex self-test
-			 * cannot tell them apart. Metal has no fan.
-			 */
-			switch (dr->type) {
-			case MTLPrimitiveTypePoint: topo = 0; break;		/* POINT_LIST */
-			case MTLPrimitiveTypeLine: topo = 1; break;		/* LINE_LIST */
-			case MTLPrimitiveTypeLineStrip: topo = 2; break;	/* LINE_STRIP */
-			case MTLPrimitiveTypeTriangleStrip: topo = 4; break;	/* TRIANGLE_STRIP */
-			default: topo = 3; break;				/* TRIANGLE_LIST */
-			}
-			memset(&cd, 0, sizeof(cd));
-			cd.pipeline = [p vkPipelineForTopology:topo push:&dr->push len:dr->push_len];
-			cd.layout = p->vk_layout;
-			cd.pass = p->vk_pass;
-			cd.target = target_tex;
-			cd.clear = (gpu_draws == 0 && !render_load);	/* the first draw that runs (a stub draw 0 is skipped) */
-			cd.clear_color[0] = clear_color[0];
-			cd.clear_color[1] = clear_color[1];
-			cd.clear_color[2] = clear_color[2];
-			cd.clear_color[3] = clear_color[3];
-			cd.viewport_x = (int32_t)dr->viewport[0];
-			cd.viewport_y = (int32_t)dr->viewport[1];
-			cd.viewport_w = (uint32_t)dr->viewport[2];
-			cd.viewport_h = (uint32_t)dr->viewport[3];
-			cd.scissor_x = (uint32_t)dr->scissor[0];
-			cd.scissor_y = (uint32_t)dr->scissor[1];
-			cd.scissor_w = (uint32_t)dr->scissor[2];
-			cd.scissor_h = (uint32_t)dr->scissor[3];
-			cd.push = dr->push;
-			cd.push_len = dr->push_len;
-			cd.vertex_count = (uint32_t)dr->vertex_count;
-			cd.index_count = (uint32_t)dr->index_count;
-			cd.index_type = dr->index_type == MTLIndexTypeUInt32 ? 1 /* UINT32 */ : 0 /* UINT16 */;
-			cd.ibo_offset = dr->ibo_offset;
-			cd.topology = topo;
-			if (dr->ibo != nil) {
-				SweetMTLBuffer *b = (SweetMTLBuffer *)dr->ibo;
-
-				if ([b isKindOfClass:[SweetMTLBuffer class]]) {
-					cd.ibo = b->buf;
-				}
-			}
-			for (unsigned k = 0; k < dr->vb_count && k < 8; k++) {
-				SweetMTLBuffer *b = (SweetMTLBuffer *)dr->vb[k];
-
-				if ([b isKindOfClass:[SweetMTLBuffer class]]) {
-					cd.vbo[cd.vbo_count].buf = b->buf;
-					cd.vbo[cd.vbo_count].offset = dr->vboff[k];
-					cd.vbo_count++;
-				} else if (dr->var && smtl_ring != nil) {
-					/* M7: bindings are by slot; an empty slot reads the ring's zero page instead of
-					 * shifting the following buffers down one binding */
-					cd.vbo[cd.vbo_count].buf = ((SweetMTLBuffer *)smtl_ring)->buf;
-					cd.vbo[cd.vbo_count].offset = 0;
-					cd.vbo_count++;
-				}
-			}
-			if (dr->var) {
-				/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
-				cd.var = 1;
-				cd.fetch = dr->fetch;
-				cd.cx_count = dr->cx_count;
-				memcpy(cd.cx, dr->cx, sizeof(cd.cx));
-				memcpy(cd.smp, dr->smp, sizeof(cd.smp));
-				for (unsigned k = 0; k < dr->tex_count && k < 16; k++) {
-					SweetMTLTexture *t = (SweetMTLTexture *)dr->tex[k];
-
-					if ([t isKindOfClass:[SweetMTLTexture class]] && [t syncToGpu] == 0) {
-						cd.tex[k] = [t gpuTexture];
-					}
-				}
-				cd.tex_count = dr->tex_count;
-			}
-			for (unsigned k = 0; !dr->var && k < dr->tex_count && k < 8; k++) {
-				SweetMTLTexture *t = (SweetMTLTexture *)dr->tex[k];
-
-				if (![t isKindOfClass:[SweetMTLTexture class]] || [t syncToGpu] != 0) {
-					continue;
-				}
-				cd.tex[cd.tex_count++] = [t gpuTexture];
-			}
-			if (p->app) {
-				static int dumped;
-
-				cd.app = 1;
-				if (dumped < 3 && getenv("SWEETMTL_APPDIAG") != NULL) {
-					/* M6 diagnostic: the head of each bound buffer argument as floats */
-					for (unsigned k = 0; k < 24 && dumped < 3; k++) {
-						SweetMTLBuffer *b = (SweetMTLBuffer *)dr->sb[k];
-						const float *f;
-
-						if (!(dr->sb_mask & (1u << k)) || ![b isKindOfClass:[SweetMTLBuffer class]]) {
-							continue;
-						}
-						f = (const float *)((const uint8_t *)b->map + dr->sboff[k]);
-						smtl_log("M6 diag: draw %u buffer %u (%lu bytes, offset %lu): %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
-						    i, k, (unsigned long)b->length, (unsigned long)dr->sboff[k],
-						    f[0], f[1], f[2], f[3], b->length >= 32 ? f[4] : 0, b->length >= 32 ? f[5] : 0,
-						    b->length >= 32 ? f[6] : 0, b->length >= 32 ? f[7] : 0,
-						    b->length >= 48 ? f[8] : 0, b->length >= 48 ? f[9] : 0, b->length >= 48 ? f[10] : 0,
-						    b->length >= 48 ? f[11] : 0, b->length >= 64 ? f[12] : 0, b->length >= 64 ? f[13] : 0,
-						    b->length >= 64 ? f[14] : 0, b->length >= 64 ? f[15] : 0);
-					}
-					smtl_log("M6 diag: draw %u type %d index %lu type %lu ibo off %lu, viewport %gx%g at %g,%g, scissor %lux%lu, clear %d (%g %g %g %g)",
-					    i, dr->type, (unsigned long)dr->index_count, (unsigned long)dr->index_type,
-					    (unsigned long)dr->ibo_offset, dr->viewport[2], dr->viewport[3], dr->viewport[0], dr->viewport[1],
-					    (unsigned long)dr->scissor[2], (unsigned long)dr->scissor[3], (i == 0 && !render_load),
-					    clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
-					dumped++;
-				}
-				for (unsigned k = 0; k < 24; k++) {
-					SweetMTLBuffer *b = (SweetMTLBuffer *)dr->sb[k];
-
-					if (!(dr->sb_mask & (1u << k)) || ![b isKindOfClass:[SweetMTLBuffer class]] ||
-					    dr->sboff[k] >= b->length) {
-						continue;
-					}
-					cd.sbuf[k].buf = b->buf;
-					cd.sbuf[k].offset = dr->sboff[k];
-					cd.sbuf[k].range = b->length - dr->sboff[k];
-					cd.sbuf_mask |= 1u << k;
-				}
-			}
-			if (cd.pipeline == VK_NULL_HANDLE || (cd.ibo == VK_NULL_HANDLE && cd.index_count)) {
-				continue;
-			}
-			if (sweet_vk_ca_draw(vk, &cd) != 0) {
-				error = [[NSError alloc] initWithDomain:@"SweetMetal" code:5 userInfo:nil];
-				smtl_log("M5: CA draw %u failed (%s + %s)", i,
-				    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
-				    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
-				break;
-			}
-			smtl_probe_draw(vk, &cd, i);
-			gpu_draws++;
-		}
-		if (target_tex != NULL) {
-			/* after the pass the VkImage holds the frame: mark it current so syncFromGpu copies it back. A pass
-			 * that clears instead of loading never called syncToGpu, so gpu_clean stayed 0 and the CPU mirror
-			 * (what the app and the compositor read) was never updated (run cycle-20261216T233758Z: an opaque
-			 * red clear read back as 0 non-zero pixels) */
-			if (gpu_draws > 0) {
-				target->gpu_clean = 1;
-			}
-			[target syncFromGpu];
-		}
-		if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->app && target->pixels != NULL &&
-		    target->bpp == 4) {
-			/* M6 witness: how much of the target the app's draws covered (alpha != 0), and its centre row's
-			 * first covered pixel, read back from the CPU mirror after the GPU pass */
-			static int logged;
-			unsigned long covered = 0, any = 0;
-			uint32_t first = 0;
-
-			for (NSUInteger y = 0; y < target->h; y++) {
-				const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
-
-				for (NSUInteger x = 0; x < target->w; x++) {
-					any += row[x] != 0;
-					if ((row[x] >> 24) != 0) {
-						covered++;
-						if (first == 0 && y == target->h / 2) {
-							first = row[x];
-						}
-					}
-				}
-			}
-			if (logged++ < 12) {
-				/* memory witness per pass: the widget dies at its 30 MB jetsam limit (log cycle-20261217T121757Z) */
-				task_vm_info_data_t vi = { 0 };
-				mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
-				malloc_statistics_t ms = { 0 };
-
-				(void)task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn);
-				malloc_zone_statistics(NULL, &ms);
-				smtl_log("M6: app pass %u draw(s) -> %lux%lu target (load %d): %lu covered, %lu non-zero of %lu pixels, centre-row first 0x%08x; "
-				    "KB footprint %llu internal %llu malloc in use %lu allocated %lu",
-				    gpu_draws, (unsigned long)target->w, (unsigned long)target->h, render_load, covered, any,
-				    (unsigned long)(target->w * target->h), first, (unsigned long long)(vi.phys_footprint >> 10),
-				    (unsigned long long)(vi.internal >> 10), (unsigned long)(ms.size_in_use >> 10), (unsigned long)(ms.size_allocated >> 10));
-			}
-		}
-		if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->var != NULL && target->pixels != NULL &&
-		    target->bpp == 4) {
-			/* M7 witness: what CA's own compositor left in its target (every 8th pixel of every 8th row), the first
-			 * 40 passes and then every 200th */
-			static unsigned passes;
-			unsigned long any = 0, opaque = 0, n = 0;
-			uint32_t centre;
-
-			if (passes < 40 || passes % 200 == 0) {
-				for (NSUInteger y = 0; y < target->h; y += 8) {
-					const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
-
-					for (NSUInteger x = 0; x < target->w; x += 8, n++) {
-						any += (row[x] & 0xffffff) != 0;
-						opaque += (row[x] >> 24) == 0xff;
-					}
-				}
-				centre = *(const uint32_t *)(target->pixels + (target->h / 2) * target->bpr + (target->w / 2) * 4);
-				smtl_log("M7: CA pass %u: %u draw(s) -> %lux%lu target fmt %lu (load %d, %s %u): %lu/%lu sampled pixels coloured, "
-				    "%lu opaque, centre 0x%08x", passes, gpu_draws, (unsigned long)target->w, (unsigned long)target->h,
-				    (unsigned long)target->pixel_format, render_load, target->owns_pixels ? "own memory" :
-				    (target->surface_id ? "IOSurface" : "buffer"), target->surface_id,
-				    any, n, opaque, centre);
-			}
-			passes++;
-		}
-		if (gpu_draws > 0) {
-			static int logged;
-
-			if (!logged++) {
-				smtl_log("M5: CA command buffer committed: %u draw(s) on the GPU, first target %lux%lu",
-				    gpu_draws, (unsigned long)target->w, (unsigned long)target->h);
-			}
-		}
+	if ((has_render && render_pipeline != nil && render_texture != nil && [render_pipeline isKindOfClass:[SweetMTLRenderPipeline class]] && (((SweetMTLRenderPipeline *)render_pipeline)->vk_pipeline != VK_NULL_HANDLE || ![((SweetMTLRenderPipeline *)render_pipeline)->vertex_name isEqualToString:@"m4_vertex"]))) {
+		[self runCaPass];
 	} else if (has_render && render_pipeline != nil && render_texture != nil) {
 		SweetMTLTexture *t = (SweetMTLTexture *)render_texture;
 		void *render_pixels = NULL;
@@ -1400,8 +1434,10 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx)
 
 	if (on < 0) {
 		on = getenv("SMTL_CA_PROBE") != NULL;
+		smtl_log("probe: %s (first draw target %ux%u bpp %u)", on ? "on" : "off", d->target ? d->target->width : 0,
+		    d->target ? d->target->height : 0, d->target ? d->target->bpp : 0);
 	}
-	if (!on || count >= 40 || d->target == NULL || d->target->bpp != 4 || d->target->width < 300 ||
+	if (!on || count >= 40 || d->target == NULL || d->target->width < 300 ||
 	    d->target->height < 100 || (d->target->width >= 1125 && d->target->height >= 2436)) {
 		return;
 	}
