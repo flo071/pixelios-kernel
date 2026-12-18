@@ -1501,7 +1501,7 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, cons
 /* SMTL_CA_WATCH=x:y[:x:y...] (diagnostic, up to 8 points): after every CA draw into a screen-sized target whose
  * scissor holds a watched pixel, read that texel back and log the draw when it changed it (pair, variant hashes,
  * bound textures): which draw paints the red corners of the Control Center sliders (photo of run
- * cycle-20261218T135020Z: bottom right of both sliders, top in an earlier boot). First 600 changes. */
+ * cycle-20261218T135020Z: bottom right of both sliders, top in an earlier boot). First 3000 changes. */
 #define SMTL_WATCH_MAX 8
 static void
 smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id pipeline)
@@ -1543,7 +1543,7 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 		}
 		smtl_log("watch: %s, %d points", npts > 0 ? "on" : "off", npts);
 	}
-	if (npts == 0 || count >= 600 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
+	if (npts == 0 || count >= 3000 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
 	    d->target->bpp != 4 || d->target_level != 0) {
 		return;
 	}
@@ -1566,13 +1566,17 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 			}
 		}
 		count++;
-		smtl_log("watch p%d draw %u: %s %016llx + %s %016llx -> bgra[%u,%u,%u,%u] (was [%u,%u,%u,%u]) target %p "
+		/* formatted here and logged through "%s", which smtl_log never limits: its per-site cap of 40 lines
+		 * swallowed every change after boot (run cycle-20261218T143950Z) */
+		char line[384];
+		snprintf(line, sizeof(line), "watch p%d draw %u: %s %016llx + %s %016llx -> bgra[%u,%u,%u,%u] (was [%u,%u,%u,%u]) target %p "
 		    "scissor %u,%u %ux%u%s", k, idx, p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
 		    p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
 		    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
 		    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, px[0], px[1], px[2], px[3], last[k][0],
 		    last[k][1], last[k][2], last[k][3], (void *)d->target, (unsigned)d->scissor_x, (unsigned)d->scissor_y,
 		    (unsigned)d->scissor_w, (unsigned)d->scissor_h, texs);
+		smtl_log("%s", line);
 		memcpy(last[k], px, 4);
 	}
 }
