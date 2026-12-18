@@ -46,6 +46,7 @@
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
 static void smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, const char *fname);
+static void smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id pipeline);
 #include "sweet_m3_spv.h"
 #include "sweet_m4_spv.h"
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
@@ -1068,6 +1069,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			break;
 		}
 		smtl_probe_draw(vk, &cd, i, p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
+		smtl_watch_draw(vk, &cd, i, p);
 		gpu_draws++;
 	}
 	if (target_tex != NULL) {
@@ -1494,6 +1496,51 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, cons
 		}
 		smtl_log("probe push %u (%u bytes, cx %u):%s", idx, d->push_len, d->cx_count, line);
 	}
+}
+
+/* SMTL_CA_WATCH=x,y (diagnostic): after every CA draw into a screen-sized target whose scissor holds pixel x,y,
+ * read that texel back and log the draw when it changed it (pair, variant hashes, bound textures): which draw
+ * paints the red corners above the Control Center sliders (run cycle-20261218T130416Z). First 400 changes. */
+static void
+smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id pipeline)
+{
+	static int on = -1;
+	static unsigned wx, wy, count;
+	static uint8_t last[4];
+	SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)pipeline;
+	uint8_t px[16] = { 0 };
+	char texs[256] = "";
+	size_t n = 0;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_CA_WATCH");
+
+		on = e != NULL && sscanf(e, "%u,%u", &wx, &wy) == 2;
+		smtl_log("watch: %s (%u,%u)", on ? "on" : "off", wx, wy);
+	}
+	if (!on || count >= 400 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
+	    d->target->bpp != 4 || d->target_level != 0) {
+		return;
+	}
+	if (d->scissor_w != 0 && (wx < d->scissor_x || wx >= d->scissor_x + d->scissor_w || wy < d->scissor_y ||
+	    wy >= d->scissor_y + d->scissor_h)) {
+		return;
+	}
+	if (sweet_vk_tex_read_texel(vk, d->target, wx, wy, px) != 0 || memcmp(px, last, 4) == 0) {
+		return;
+	}
+	for (unsigned k = 0; k < d->tex_count && k < 16 && n < sizeof(texs) - 32; k++) {
+		if (d->tex[k] != NULL) {
+			n += (size_t)snprintf(texs + n, sizeof(texs) - n, " t%u=%ux%u", k, d->tex[k]->width, d->tex[k]->height);
+		}
+	}
+	count++;
+	smtl_log("watch draw %u: %s %016llx + %s %016llx -> [%u,%u,%u,%u] (was [%u,%u,%u,%u]) scissor %u,%u %ux%u%s", idx,
+	    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?", p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
+	    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?", p->var != NULL ? (unsigned long long)p->var->fhash : 0ull,
+	    px[0], px[1], px[2], px[3], last[0], last[1], last[2], last[3], (unsigned)d->scissor_x, (unsigned)d->scissor_y,
+	    (unsigned)d->scissor_w, (unsigned)d->scissor_h, texs);
+	memcpy(last, px, 4);
 }
 
 @implementation SweetMTLBlitEncoder

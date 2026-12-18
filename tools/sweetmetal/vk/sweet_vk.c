@@ -1954,6 +1954,42 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 	return 0;
 }
 
+/* One texel of level 0 as stored (bpp bytes, at most 16), for the SMTL_CA_WATCH diagnostic. */
+static int
+sweet_vk_tex_read_texel_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint8_t *out)
+{
+	VkBufferImageCopy region = { 0 };
+	VkCommandBuffer cb;
+
+	if (x >= t->width || y >= t->height || t->bpp == 0 || t->bpp > 16 || t->image == VK_NULL_HANDLE) {
+		return -1;
+	}
+	if (sweet_vk_tex_stage_unlocked(vk, t) != 0) {
+		return -1;
+	}
+	cb = sweet_vk_cmd_begin(vk);
+	if (cb == VK_NULL_HANDLE) {
+		return -1;
+	}
+	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageOffset.x = (int32_t)x;
+	region.imageOffset.y = (int32_t)y;
+	region.imageExtent.width = 1;
+	region.imageExtent.height = 1;
+	region.imageExtent.depth = 1;
+	vk->CmdCopyImageToBuffer(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage_shared.buf, 1, &region);
+	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cb) != 0) {
+		sweet_vk_cmd_free(vk, cb);
+		return -1;
+	}
+	sweet_vk_cmd_free(vk, cb);
+	memcpy(out, stage_shared.map, t->bpp);
+	return 0;
+}
+
 /* ---- M5: CA's draws --------------------------------------------------------------------------- */
 
 static int
@@ -2866,6 +2902,16 @@ int sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void 
 
 	svk_lock();
 	r = sweet_vk_tex_upload_unlocked(vk, t, pixels, bpr);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_tex_read_texel(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint8_t *out)
+{
+	int r;
+
+	svk_lock();
+	r = sweet_vk_tex_read_texel_unlocked(vk, t, x, y, out);
 	svk_unlock();
 	return r;
 }
