@@ -49,6 +49,7 @@ PLAIN_PAIRS = [(v, f, 'BGRA8Unorm') for v, f in (
     ('downsample_blur_vert_lph', 'narrow_blur_23_frag_lph'),
     ('downsample_blur_vert_lph', 'narrow_blur_27_frag_lph'),
     ('variable_blur_vert_lph', 'variable_blur_frag_lph'),
+    ('downsample_blur_vert_lph', 'variable_blur_downsample_frag_lph'),
     ('std_vert1_lph', 'luma_boost_lph'),
     ('std_vert1_lph', 'inplace_copy_lph'),
     ('std_vert1_lph', 'home_affordance_base_lph'),
