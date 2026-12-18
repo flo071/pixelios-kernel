@@ -621,6 +621,117 @@ struct smtl_draw {
 	uint32_t sb_mask;
 };
 
+/* SMTL_CA_VDUMP=<fragment hash hex> (diagnostic): for the first 16 draws of pairs with that fragment variant, log
+ * the pipeline's vertex attributes and the first 6 indices with the vertices they name (each bound attribute
+ * decoded as floats/halfs). The Control Center sliders' backdrop draw (fixed_frag 9973a205518c408b) computes its
+ * continuous-corner coverage from texcoord1 (location 2) and leaves the corners unclipped (runs
+ * cycle-20261218T145630Z: red, then white with another wallpaper); this shows what texcoord1 carries. */
+static float
+smtl_half(uint16_t h)
+{
+	uint32_t sign = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023, f;
+
+	if (e == 0) {
+		return (h >> 15 ? -1.0f : 1.0f) * (float)m / 16777216.0f;
+	}
+	if (e == 31) {
+		f = sign | 0x7f800000u | (m << 13);
+	} else {
+		f = sign | ((e + 112) << 23) | (m << 13);
+	}
+	float r;
+	memcpy(&r, &f, 4);
+	return r;
+}
+
+static void
+smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
+{
+	static int on = -1;
+	static unsigned long long want;
+	static unsigned dumps;
+	char line[384];
+	size_t o;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_CA_VDUMP");
+
+		on = e != NULL && sscanf(e, "%llx", &want) == 1;
+		smtl_log("vdump: %s %016llx", on ? "on" : "off", want);
+	}
+	if (!on || dumps >= 16 || p->var == NULL || (unsigned long long)p->var->fhash != want) {
+		return;
+	}
+	dumps++;
+	o = (size_t)snprintf(line, sizeof(line), "vdump %u: %s %016llx, %u attrs:", dumps,
+	    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?", (unsigned long long)p->var->vhash, p->attr_count);
+	for (unsigned a = 0; a < p->attr_count && o < sizeof(line) - 40; a++) {
+		o += (size_t)snprintf(line + o, sizeof(line) - o, " [loc %d vkfmt %d off %u buf %u]", p->attr[a].location,
+		    p->attr[a].vk_format, p->attr[a].offset, p->attr[a].buffer);
+	}
+	o += (size_t)snprintf(line + o, sizeof(line) - o, " type %d count %lu idx %lu", dr->type,
+	    (unsigned long)dr->vertex_count, (unsigned long)dr->index_count);
+	smtl_log("%s", line);
+	for (unsigned n = 0; n < 6; n++) {
+		unsigned v = n;
+		SweetMTLBuffer *ib = (SweetMTLBuffer *)dr->ibo;
+
+		if (dr->index_count != 0) {
+			if (![ib isKindOfClass:[SweetMTLBuffer class]] || ib->map == NULL || n >= dr->index_count) {
+				break;
+			}
+			if (dr->index_type == MTLIndexTypeUInt32) {
+				v = ((const uint32_t *)((const uint8_t *)ib->map + dr->ibo_offset))[n];
+			} else {
+				v = ((const uint16_t *)((const uint8_t *)ib->map + dr->ibo_offset))[n];
+			}
+		} else if (n >= dr->vertex_count) {
+			break;
+		}
+		o = (size_t)snprintf(line, sizeof(line), "vdump %u: index %u -> vertex %u:", dumps, n, v);
+		for (unsigned a = 0; a < p->attr_count && o < sizeof(line) - 60; a++) {
+			unsigned bi = p->attr[a].buffer, stride = p->vb[bi < 8 ? bi : 0].stride;
+			SweetMTLBuffer *b = bi < 8 ? (SweetMTLBuffer *)dr->vb[bi] : nil;
+			size_t at;
+
+			if (![b isKindOfClass:[SweetMTLBuffer class]] || b->map == NULL) {
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=nobuf", p->attr[a].location);
+				continue;
+			}
+			at = dr->vboff[bi] + (size_t)v * stride + p->attr[a].offset;
+			if (at + 16 > b->length) {
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=oob", p->attr[a].location);
+				continue;
+			}
+			const uint8_t *q = (const uint8_t *)b->map + at;
+			const float *f = (const float *)q;
+			const uint16_t *h = (const uint16_t *)q;
+
+			switch (p->attr[a].vk_format) {
+			case 109: /* R32G32B32A32_SFLOAT */
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=(%g %g %g %g)", p->attr[a].location, f[0], f[1], f[2], f[3]);
+				break;
+			case 103: /* R32G32_SFLOAT */
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=(%g %g)", p->attr[a].location, f[0], f[1]);
+				break;
+			case 97: /* R16G16B16A16_SFLOAT */
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=h(%g %g %g %g)", p->attr[a].location,
+				    smtl_half(h[0]), smtl_half(h[1]), smtl_half(h[2]), smtl_half(h[3]));
+				break;
+			case 83: /* R16G16_SFLOAT */
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=h(%g %g)", p->attr[a].location,
+				    smtl_half(h[0]), smtl_half(h[1]));
+				break;
+			default:
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " L%d=raw(%08x %08x)", p->attr[a].location,
+				    ((const uint32_t *)q)[0], ((const uint32_t *)q)[1]);
+				break;
+			}
+		}
+		smtl_log("%s", line);
+	}
+}
+
 @interface SweetMTLCommandBuffer : SweetForward <MTLCommandBuffer> {
 @public
 	struct sweet_vk *vk;
@@ -1058,6 +1169,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 				cd.sbuf[k].range = b->length - dr->sboff[k];
 				cd.sbuf_mask |= 1u << k;
 			}
+		}
+		if (p->var != NULL) {
+			smtl_vdump(p, dr);
 		}
 		if (cd.pipeline == VK_NULL_HANDLE || (cd.ibo == VK_NULL_HANDLE && cd.index_count)) {
 			continue;
