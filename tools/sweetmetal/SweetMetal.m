@@ -562,6 +562,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int in_volatile;		/* listed in smtl_volatile (see smtl_purge_volatile) */
 	int smtl_tex_counted;		/* counted in smtl_tex_live */
 	int in_resident;		/* listed in smtl_resident (see smtl_evict) */
+	int rr_watch;			/* SMTL_PERF: log this texture's retains and releases (smtl_rr_note) */
 	uint64_t last_use;		/* CLOCK_MONOTONIC ns of the last gpuTexture */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
@@ -650,6 +651,41 @@ static int smtl_perf_on(void);
  * alive 182 -> 374, 10 -> 22 of 1 Mpx or more, none given back). The first 24 are logged with the return
  * addresses of their callers as image+offset, to be resolved against the shared cache offline.
  */
+/*
+ * SMTL_PERF retain witness: CA's textures only ever grow (run cycle-20261218T202639Z: 6 -> 1313 alive, 3 -> 65 of
+ * 1 Mpx or more, no fall), and with their GPU images evicted their CPU pixels drove backboardd into paging until
+ * the UI froze. Big textures number 6, 7 and 8 log each retain and release with the callers (image+offset), 60 lines
+ * each at most, to name who keeps them.
+ */
+static void
+smtl_rr_note(void *obj, const char *what, unsigned long rc)
+{
+	static int lines;
+	void *pcs[10];
+	char line[700];
+	int k, o;
+
+	if (lines >= 180) {
+		return;
+	}
+	lines++;
+	k = backtrace(pcs, 10);
+	o = snprintf(line, sizeof(line), "perf rr %p %s -> %lu from:", obj, what, rc);
+	for (int i = 2; i < k && o > 0 && o < (int)sizeof(line) - 80; i++) {
+		Dl_info di;
+
+		if (dladdr(pcs[i], &di) != 0 && di.dli_fname != NULL) {
+			const char *nm = strrchr(di.dli_fname, '/') != NULL ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+
+			o += snprintf(line + o, sizeof(line) - o, " %s+0x%lx", nm,
+			    (unsigned long)((uintptr_t)pcs[i] - (uintptr_t)di.dli_fbase));
+		}
+	}
+	smtl_log("%s", line);
+}
+
+static int smtl_big_seen;
+
 static void
 smtl_big_texture_witness(unsigned long w, unsigned long h)
 {
@@ -3143,6 +3179,11 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 	if (w * h >= 1000000) {
 		__sync_fetch_and_add(&smtl_tex_big_live, 1);
 		smtl_big_texture_witness((unsigned long)w, (unsigned long)h);
+		if (smtl_perf_on()) {
+			int nb = __sync_add_and_fetch(&smtl_big_seen, 1);
+
+			rr_watch = nb >= 6 && nb <= 8;
+		}
 	}
 	gpu_attempted = gpu_ready = gpu_clean = 0;
 	pixels = calloc(w * h, bpp);
@@ -3354,6 +3395,29 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 		[self syncFromGpu];
 		cpu_stale = 0;
 	}
+}
+- (id)retain
+{
+	id r = [super retain];
+
+	if (rr_watch) {
+		smtl_rr_note(self, "retain", (unsigned long)[self retainCount]);
+	}
+	return r;
+}
+- (oneway void)release
+{
+	if (rr_watch) {
+		smtl_rr_note(self, "release", (unsigned long)[self retainCount] - 1);
+	}
+	[super release];
+}
+- (id)autorelease
+{
+	if (rr_watch) {
+		smtl_rr_note(self, "autorelease", (unsigned long)[self retainCount]);
+	}
+	return [super autorelease];
 }
 - (NSUInteger)width { return w; }
 - (NSUInteger)height { return h; }
