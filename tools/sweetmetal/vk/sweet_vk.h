@@ -150,7 +150,12 @@ struct sweet_vk_tex {
 	int vk_format;
 	int layout;			/* current image layout (VkImageLayout) */
 	unsigned bpp;
+	VkImageView sample_view;	/* sampled through a swizzle (A8Unorm: alpha from red); NULL: view */
 };
+
+/* or'ed into vk_format for sweet_vk_tex_create: an A8Unorm texture held in R8_UNORM, sampled as (0, 0, 0, r) the
+ * way metal2vulkan's runtime views it (FormatEmulation::AlphaInRed: the translated modules do not convert) */
+#define SWEET_VK_ALPHA_IN_RED 0x40000000
 
 int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
     struct sweet_vk_tex *t);

@@ -1554,7 +1554,9 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 	VkImageViewCreateInfo vci = { 0 };
 	uint32_t type;
 	VkResult r;
+	int alpha_in_red = (vk_format & SWEET_VK_ALPHA_IN_RED) != 0;
 
+	vk_format &= ~SWEET_VK_ALPHA_IN_RED;
 	memset(t, 0, sizeof(*t));
 	t->width = w;
 	t->height = h;
@@ -1609,6 +1611,16 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 		return -1;
 	}
 	smtl_log("%s: tex_create view %p", SWEET_VK_TAG, t->view);
+	if (alpha_in_red) {
+		vci.components.r = VK_COMPONENT_SWIZZLE_ZERO;
+		vci.components.g = VK_COMPONENT_SWIZZLE_ZERO;
+		vci.components.b = VK_COMPONENT_SWIZZLE_ZERO;
+		vci.components.a = VK_COMPONENT_SWIZZLE_R;
+		if (vk->CreateImageView(vk->dev, &vci, NULL, &t->sample_view) != VK_SUCCESS) {
+			t->sample_view = VK_NULL_HANDLE;
+			return -1;
+		}
+	}
 	t->stage_size = (VkDeviceSize)w * h * bpp;
 	if (sweet_vk_buffer_create(vk, t->stage_size, &t->stage, &t->stage_mem, &t->stage_map) != 0) {
 		return -1;
@@ -1631,6 +1643,7 @@ sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 		if (df != NULL) df(vk->dev, t->fb, NULL);
 	}
 	if (t->view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->view, NULL);
+	if (t->sample_view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->sample_view, NULL);
 	if (t->image != VK_NULL_HANDLE && di != NULL) di(vk->dev, t->image, NULL);
 	if (t->mem != VK_NULL_HANDLE) vk->FreeMemory(vk->dev, t->mem, NULL);
 	if (t->stage != VK_NULL_HANDLE) sweet_vk_buffer_destroy(vk, t->stage, t->stage_mem);
@@ -2081,7 +2094,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 				t = &ca_shadow;
 			}
 			if (t != NULL && t->view != VK_NULL_HANDLE) {
-				images[i].imageView = t->view;
+				images[i].imageView = t->sample_view != VK_NULL_HANDLE ? t->sample_view : t->view;
 			}
 			samplers[i].sampler = smp;
 			if (i >= 1 && i <= 16 && d->smp[i - 1] != VK_NULL_HANDLE) {

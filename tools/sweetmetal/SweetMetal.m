@@ -2080,7 +2080,8 @@ smtl_texture_word(NSUInteger fmt)
 		return NULL;
 	}
 	gpu_attempted = 1;
-	if (sweet_vk_tex_create(vk, vk_format, bpp, (uint32_t)w, (uint32_t)h, &gpu) != 0) {
+	if (sweet_vk_tex_create(vk, vk_format | (pixel_format == 1 ? SWEET_VK_ALPHA_IN_RED : 0), bpp, (uint32_t)w,
+	    (uint32_t)h, &gpu) != 0) {
 		smtl_log("MTLTexture: no GPU texture for %lux%lu format %lu", (unsigned long)w,
 		    (unsigned long)h, (unsigned long)pixel_format);
 		return NULL;
