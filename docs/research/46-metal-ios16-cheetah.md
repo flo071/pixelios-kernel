@@ -890,6 +890,23 @@ one present per 10 s - the screen is not yet CA-on-Metal. Next: why CA stops pre
 (the remaining "Failed to allocate MTLTexture from IOSurface" lines are a lead), what those fresh surfaces are,
 and a look at the panel by the user.
 
+### 4t. M7: iOS's own UI composited by CA on Metal (2026-12-18)
+
+Runs `cycle-20261218T061058Z` .. `064111Z` [obs, photos by the user]: after the fixes in kernel commits e2b798a and
+f68ede4 the panel shows CA's own Metal compositing - lock screen with clock and date, SpringBoard with widgets
+(Weather, Calendar, Fitness), the App Library with its category platters, Settings (About page readable), the
+original home indicator; text renders, backboardd stays up (0 crashes, 0 allocation failures). What it took:
+setVertexBytes data bound as a vertex buffer by slot (fans from CA's origin before), the M4 test triangle kept to
+sweetmetaltest, small buffers suballocated (the Mali client allows 1024 buffer objects per process), A8Unorm held as
+R8_UNORM with an alpha-from-red sampled view (metal2vulkan's `FormatEmulation::AlphaInRed`; an identity view made
+every label a solid rectangle), log lines limited per call site (the flood ended the USB capture).
+
+Open: the blur and material passes (`downsample_blur_vert_lph` + `downsample_*`/`narrow_blur_*`/`variable_blur_*`,
+`std_vert1_lph` + `luma_boost_lph`/`inplace_copy_lph`/`home_affordance_base_lph`, `shadowGenVert`) still run as
+stubs: Control Center modules and App Library platters lack their blurred backgrounds. Next: translate those pairs
+through the same identity-domain path (gen-ca-variants.py PAIRS), then the remaining fixed_* variants (20 missing
+in the last run).
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
