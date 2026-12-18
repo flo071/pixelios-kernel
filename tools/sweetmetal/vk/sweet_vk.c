@@ -18,6 +18,78 @@ vk_get(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, const char *name)
 	return fn;
 }
 
+
+/*
+ * Count the device memory this process holds: the kernel's Mali client refuses an allocation past
+ * CSF_MAX_BOS (1024) objects or CSF_MAX_WIRED (1 GiB) in all (xnu patch 0426), and a failure must say
+ * which limit it met. Sizes are kept by handle in a small open-addressing table.
+ */
+#define MEM_HASH 4096
+static PFN_vkAllocateMemory mem_real_alloc;
+static PFN_vkFreeMemory mem_real_free;
+static struct { VkDeviceMemory mem; VkDeviceSize size; } mem_tab[MEM_HASH];
+static unsigned mem_live;
+static unsigned long long mem_bytes;
+static unsigned mem_fail_logs;
+
+static unsigned
+mem_slot(VkDeviceMemory m)
+{
+	return (unsigned)(((uintptr_t)m >> 3) * 2654435761u) & (MEM_HASH - 1);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+mem_count_alloc(VkDevice dev, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *cb, VkDeviceMemory *out)
+{
+	VkResult r = mem_real_alloc(dev, ai, cb, out);
+
+	if (r != VK_SUCCESS) {
+		if (mem_fail_logs++ < 40 || mem_fail_logs % 1000 == 0) {
+			smtl_log("%s: device memory refused for %llu bytes: %u objects, %llu MiB held", SWEET_VK_TAG,
+			    (unsigned long long)ai->allocationSize, mem_live, mem_bytes >> 20);
+		}
+		return r;
+	}
+	mem_live++;
+	mem_bytes += ai->allocationSize;
+	if ((mem_live & 127) == 0) {
+		smtl_log("%s: device memory: %u objects, %llu MiB held", SWEET_VK_TAG, mem_live, mem_bytes >> 20);
+	}
+	for (unsigned i = 0, k = mem_slot(*out); i < MEM_HASH; i++, k = (k + 1) & (MEM_HASH - 1)) {
+		if (mem_tab[k].mem == VK_NULL_HANDLE) {
+			mem_tab[k].mem = *out;
+			mem_tab[k].size = ai->allocationSize;
+			break;
+		}
+	}
+	return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+mem_count_free(VkDevice dev, VkDeviceMemory m, const VkAllocationCallbacks *cb)
+{
+	if (m != VK_NULL_HANDLE) {
+		for (unsigned i = 0, k = mem_slot(m); i < MEM_HASH; i++, k = (k + 1) & (MEM_HASH - 1)) {
+			if (mem_tab[k].mem == m) {
+				mem_bytes -= mem_tab[k].size;
+				mem_live--;
+				/* backward-shift delete keeps the probe chains intact */
+				for (unsigned j = (k + 1) & (MEM_HASH - 1); mem_tab[j].mem != VK_NULL_HANDLE; j = (j + 1) & (MEM_HASH - 1)) {
+					unsigned h = mem_slot(mem_tab[j].mem);
+
+					if (((j - h) & (MEM_HASH - 1)) >= ((j - k) & (MEM_HASH - 1))) {
+						mem_tab[k] = mem_tab[j];
+						k = j;
+					}
+				}
+				mem_tab[k].mem = VK_NULL_HANDLE;
+				break;
+			}
+		}
+	}
+	mem_real_free(dev, m, cb);
+}
+
 static int
 vk_memory_type(struct sweet_vk *vk, uint32_t type_bits, VkMemoryPropertyFlags want,
     uint32_t *out)
@@ -229,6 +301,10 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(BindBufferMemory, "vkBindBufferMemory");
 	GET_DEV(MapMemory, "vkMapMemory");
 	GET_DEV(UnmapMemory, "vkUnmapMemory");
+	mem_real_alloc = vk->AllocateMemory;
+	mem_real_free = vk->FreeMemory;
+	vk->AllocateMemory = mem_count_alloc;
+	vk->FreeMemory = mem_count_free;
 	GET_DEV(AllocateCommandBuffers, "vkAllocateCommandBuffers");
 	GET_DEV(FreeCommandBuffers, "vkFreeCommandBuffers");
 	GET_DEV(BeginCommandBuffer, "vkBeginCommandBuffer");
@@ -1633,25 +1709,42 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 }
 
 /*
- * The staging buffer is made on the first upload or download, not with the texture: render targets and the
- * framebuffer-fetch copy never move through the CPU, and a staging buffer as large as the image doubled their GPU
- * memory. backboardd reached the kernel's per-process wired limit (CSF_MAX_WIRED, 1 GiB, xnu patch 0426) in run
- * cycle-20261218T112329Z and its later texture allocations failed.
+ * All textures share one staging buffer, grown to the largest transfer so far: every transfer waits for the queue
+ * (sweet_vk_cmd_submit_unlocked) under the sweet_vk lock, so no two use it at once. A staging buffer per texture
+ * doubled the GPU memory of every uploaded texture and took a second kernel buffer object for each; backboardd
+ * reached the kernel's limits (CSF_MAX_BOS 1024 objects, CSF_MAX_WIRED 1 GiB, xnu patch 0426) in runs
+ * cycle-20261218T112329Z and T113143Z and its later allocations failed.
  */
+static struct {
+	VkBuffer buf;
+	VkDeviceMemory mem;
+	void *map;
+	VkDeviceSize size;
+} stage_shared;
+
 static int
 sweet_vk_tex_stage_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 {
-	if (t->stage != VK_NULL_HANDLE) {
+	VkDeviceSize want = (t->stage_size + 0xFFFFF) & ~(VkDeviceSize)0xFFFFF;	/* whole MiB, fewer regrows */
+
+	if (stage_shared.buf != VK_NULL_HANDLE && stage_shared.size >= t->stage_size) {
 		return 0;
 	}
-	if (sweet_vk_buffer_create(vk, t->stage_size, &t->stage, &t->stage_mem, &t->stage_map) != 0) {
-		t->stage = VK_NULL_HANDLE;
-		t->stage_mem = VK_NULL_HANDLE;
-		t->stage_map = NULL;
+	if (stage_shared.buf != VK_NULL_HANDLE) {
+		sweet_vk_buffer_destroy_unlocked(vk, stage_shared.buf, stage_shared.mem);
+		memset(&stage_shared, 0, sizeof(stage_shared));
+	}
+	if (sweet_vk_buffer_create_unlocked(vk, want, &stage_shared.buf, &stage_shared.mem, &stage_shared.map) != 0) {
 		smtl_log("%s: staging %ux%u (%llu bytes) failed", SWEET_VK_TAG, t->width, t->height,
-		    (unsigned long long)t->stage_size);
+		    (unsigned long long)want);
+		if (stage_shared.buf != VK_NULL_HANDLE || stage_shared.mem != VK_NULL_HANDLE) {
+			sweet_vk_buffer_destroy_unlocked(vk, stage_shared.buf, stage_shared.mem);
+		}
+		memset(&stage_shared, 0, sizeof(stage_shared));
 		return -1;
 	}
+	stage_shared.size = want;
+	smtl_log("%s: shared staging now %llu bytes", SWEET_VK_TAG, (unsigned long long)want);
 	return 0;
 }
 
@@ -1690,7 +1783,7 @@ sweet_vk_tex_upload_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, const 
 		return -1;
 	}
 	for (uint32_t row = 0; row < t->height; row++) {
-		memcpy((uint8_t *)t->stage_map + (VkDeviceSize)row * t->width * t->bpp,
+		memcpy((uint8_t *)stage_shared.map + (VkDeviceSize)row * t->width * t->bpp,
 		    (const uint8_t *)pixels + (VkDeviceSize)row * bpr, (size_t)t->width * t->bpp);
 	}
 	smtl_log("%s: tex_upload rows copied", SWEET_VK_TAG);
@@ -1706,7 +1799,7 @@ sweet_vk_tex_upload_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, const 
 	region.imageExtent.width = t->width;
 	region.imageExtent.height = t->height;
 	region.imageExtent.depth = 1;
-	vk->CmdCopyBufferToImage(cb, t->stage, t->image,
+	vk->CmdCopyBufferToImage(cb, stage_shared.buf, t->image,
 	    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	smtl_log("%s: tex_upload copy recorded", SWEET_VK_TAG);
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1744,7 +1837,7 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 	region.imageExtent.height = t->height;
 	region.imageExtent.depth = 1;
 	vk->CmdCopyImageToBuffer(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-	    t->stage, 1, &region);
+	    stage_shared.buf, 1, &region);
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cb) != 0) {
 		sweet_vk_cmd_free(vk, cb);
@@ -1753,7 +1846,7 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 	sweet_vk_cmd_free(vk, cb);
 	for (uint32_t row = 0; row < t->height; row++) {
 		memcpy((uint8_t *)pixels + (VkDeviceSize)row * bpr,
-		    (const uint8_t *)t->stage_map + (VkDeviceSize)row * t->width * t->bpp,
+		    (const uint8_t *)stage_shared.map + (VkDeviceSize)row * t->width * t->bpp,
 		    (size_t)t->width * t->bpp);
 	}
 	return 0;
