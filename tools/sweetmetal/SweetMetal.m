@@ -1724,13 +1724,21 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 		 * draw: whether the Control Center slider backdrop copy (459x459, run cycle-20261218T150635Z) loses its
 		 * corners before it is drawn back with them unclipped */
 		static int ton = -1;
-		static unsigned tw, th, tcount;
+		static unsigned tw, th, tcount, tx[2], ty[2];
 
 		if (ton < 0) {
 			const char *e = getenv("SMTL_CA_TWATCH");
 
+			/* W:H[:x0:y0:x1:y1]: the two points read as "top" and "bottom" (default the centre column 10 from
+			 * each end) */
 			ton = e != NULL && sscanf(e, "%u%*[^0-9]%u", &tw, &th) == 2;
-			smtl_log("twatch: %s %ux%u", ton ? "on" : "off", tw, th);
+			if (ton && sscanf(e, "%*u%*[^0-9]%*u%*[^0-9]%u%*[^0-9]%u%*[^0-9]%u%*[^0-9]%u", &tx[0], &ty[0], &tx[1],
+			    &ty[1]) != 4) {
+				tx[0] = tx[1] = tw / 2;
+				ty[0] = 10;
+				ty[1] = th > 10 ? th - 10 : 0;
+			}
+			smtl_log("twatch: %s %ux%u points %u,%u %u,%u", ton ? "on" : "off", tw, th, tx[0], ty[0], tx[1], ty[1]);
 		}
 		if (ton && tcount < 400 && d->target != NULL && d->target->width == tw && d->target->height == th &&
 		    d->target->bpp == 4 && d->target_level == 0) {
@@ -1740,8 +1748,8 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 			(void)sweet_vk_tex_read_texel(vk, d->target, 3, 3, c);
 			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, th / 2, m);
 			/* the red band of run cycle-20261218T145630Z spans the slider's width at one end */
-			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, 10, top);
-			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, th - 10, bot);
+			(void)sweet_vk_tex_read_texel(vk, d->target, tx[0], ty[0], top);
+			(void)sweet_vk_tex_read_texel(vk, d->target, tx[1], ty[1], bot);
 			tcount++;
 			snprintf(line, sizeof(line), "twatch draw %u: %s %016llx + %s %016llx -> %p corner bgra[%u,%u,%u,%u] centre "
 			    "bgra[%u,%u,%u,%u] top bgra[%u,%u,%u,%u] bottom bgra[%u,%u,%u,%u] scissor %u,%u %ux%u tex0 %ux%u blend %d %d/%d", idx,
