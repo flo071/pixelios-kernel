@@ -2185,10 +2185,35 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	 * cached framebuffer began a NULL render pass (FitnessWidget SIGSEGV far 0x48, run cycle-20261216T223845Z) */
 	rpbi.renderPass = d->pass;
 	rpbi.framebuffer = fb;
-	rpbi.renderArea.offset.x = (int32_t)d->scissor_x;
-	rpbi.renderArea.offset.y = (int32_t)d->scissor_y;
-	rpbi.renderArea.extent.width = d->scissor_w ? d->scissor_w : d->target->width;
-	rpbi.renderArea.extent.height = d->scissor_h ? d->scissor_h : d->target->height;
+	{
+		/*
+		 * The scissor (and render area) clamped to the target: Vulkan leaves a render area past the framebuffer
+		 * undefined, and with CA's small offscreen targets (76x5, 128x8, 512x32) the fragment queue faulted
+		 * right after such draws (CS fault 0x59/0x1059, cycle-20261218T090219Z and ..091035Z) and the GPU hung.
+		 */
+		uint32_t tw = d->target->width, th = d->target->height;
+		uint32_t x = d->scissor_x < tw ? (uint32_t)d->scissor_x : tw, y = d->scissor_y < th ? (uint32_t)d->scissor_y : th;
+		uint32_t w = d->scissor_w ? d->scissor_w : tw, h = d->scissor_h ? d->scissor_h : th;
+		static unsigned clamp_logs;
+
+		if (w > tw - x || h > th - y) {
+			if (clamp_logs++ < 20) {
+				smtl_log("%s: scissor %u,%u %ux%u clamped to target %ux%u", SWEET_VK_TAG, (unsigned)d->scissor_x,
+				    (unsigned)d->scissor_y, w, h, tw, th);
+			}
+			w = w > tw - x ? tw - x : w;
+			h = h > th - y ? th - y : h;
+		}
+		if (w == 0 || h == 0) {
+			vk->EndCommandBuffer(cb);
+			goto out;
+		}
+		sc.offset.x = (int32_t)x;
+		sc.offset.y = (int32_t)y;
+		sc.extent.width = w;
+		sc.extent.height = h;
+	}
+	rpbi.renderArea = sc;
 	rpbi.clearValueCount = 1;
 	rpbi.pClearValues = &clear_value;
 	/* Metal's viewport is top-left origin, y down; a negative-height Vulkan viewport starts at the
@@ -2199,10 +2224,6 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	vp.y = (float)d->viewport_y - vp.height;	/* = y + h */
 	vp.minDepth = 0.0f;
 	vp.maxDepth = 1.0f;
-	sc.offset.x = (int32_t)d->scissor_x;
-	sc.offset.y = (int32_t)d->scissor_y;
-	sc.extent.width = d->scissor_w ? d->scissor_w : d->target->width;
-	sc.extent.height = d->scissor_h ? d->scissor_h : d->target->height;
 	if (d->var && d->fetch && vk->CmdCopyImage != NULL && ca_shadow.image != VK_NULL_HANDLE) {
 		/* M7: framebuffer fetch reads the target as it was before this draw (each draw is its own pass) */
 		VkImageCopy ic = { 0 };
