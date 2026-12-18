@@ -60,8 +60,9 @@ smtl_log(const char *fmt, ...)
 	if (strncmp(fmt, "ONCE ", 5) == 0) {
 		/* one line per distinct message (texture shapes, pass targets, pipelines per target), never limited */
 		static uint64_t seen[4096];
+		static unsigned used;
 		uint64_t h = 1469598103934665603ull;
-		unsigned k;
+		unsigned k, probes = 0;
 
 		va_start(ap, fmt);
 		vsnprintf(msg, sizeof(msg), fmt + 5, ap);
@@ -70,12 +71,19 @@ smtl_log(const char *fmt, ...)
 			h = (h ^ (unsigned char)*c) * 1099511628211ull;
 		}
 		h |= 1;
-		for (k = (unsigned)(h % 4096); seen[k] != 0 && seen[k] != h; k = (k + 1) % 4096) {
+		/*
+		 * Bounded probe: with all 4096 slots taken the old loop never ended. backboardd's render thread spun here
+		 * for good after a few minutes of use (run cycle-20261218T194342Z, stall witness: smtl_log from
+		 * logDraw). A full table now keeps further new messages quiet.
+		 */
+		for (k = (unsigned)(h % 4096); seen[k] != 0 && seen[k] != h && probes < 4096; k = (k + 1) % 4096) {
+			probes++;
 		}
-		if (seen[k] == h) {
+		if (probes >= 4096 || seen[k] == h || used >= 4096 - 64) {
 			return;
 		}
 		seen[k] = h;
+		used++;
 		fmt = "%s";
 		smtl_log(fmt, msg);
 		return;
