@@ -1745,6 +1745,99 @@ smtl_perf_now(void)
 	return clock_gettime_nsec_np(CLOCK_MONOTONIC);
 }
 
+/*
+ * SMTL_PERF stall witness: backboardd's render thread stopped for good with the GPU idle (run
+ * cycle-20261218T193523Z, after evictions began). A thread checks once a second; when no commit came for 5 s
+ * after commits had come, it logs every thread's frame-pointer chain (16 frames, image+offset), once per quiet
+ * stretch and 6 times at most.
+ */
+static volatile uint64_t smtl_last_commit_ns;
+
+static void
+smtl_stall_dump(void)
+{
+	thread_act_array_t th = NULL;
+	mach_msg_type_number_t n = 0;
+
+	if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) {
+		return;
+	}
+	for (mach_msg_type_number_t i = 0; i < n; i++) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+		char line[1024];
+		int o;
+		uint64_t pcs[18];
+		int k = 0;
+
+		if (th[i] == mach_thread_self()) {
+			continue;
+		}
+		if (thread_suspend(th[i]) != KERN_SUCCESS) {
+			continue;
+		}
+		if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+			uint64_t fp = __darwin_arm_thread_state64_get_fp(st);
+
+			pcs[k++] = __darwin_arm_thread_state64_get_pc(st);
+			pcs[k++] = __darwin_arm_thread_state64_get_lr(st);
+			while (k < 18 && fp != 0 && (fp & 7) == 0) {
+				uint64_t *f = (uint64_t *)fp;
+				vm_size_t got = 0;
+				uint64_t pair[2];
+
+				if (vm_read_overwrite(mach_task_self(), (vm_address_t)f, sizeof(pair), (vm_address_t)pair, &got) !=
+				    KERN_SUCCESS || got != sizeof(pair) || pair[0] <= fp) {
+					break;
+				}
+				pcs[k++] = pair[1] & 0x0000000fffffffffull;
+				fp = pair[0];
+			}
+		}
+		(void)thread_resume(th[i]);
+		o = snprintf(line, sizeof(line), "perf stall: thread %u:", i);
+		for (int j = 0; j < k && o > 0 && o < (int)sizeof(line) - 64; j++) {
+			Dl_info di;
+
+			if (dladdr((void *)(uintptr_t)(pcs[j] & 0x0000000fffffffffull), &di) != 0 && di.dli_fname != NULL) {
+				const char *nm = strrchr(di.dli_fname, '/') != NULL ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+
+				o += snprintf(line + o, sizeof(line) - o, " %s+0x%lx", nm,
+				    (unsigned long)((pcs[j] & 0x0000000fffffffffull) - (uintptr_t)di.dli_fbase));
+			} else {
+				o += snprintf(line + o, sizeof(line) - o, " 0x%llx", (unsigned long long)pcs[j]);
+			}
+		}
+		smtl_log("%s", line);
+	}
+	for (mach_msg_type_number_t i = 0; i < n; i++) {
+		mach_port_deallocate(mach_task_self(), th[i]);
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof(th[0]));
+}
+
+static void *
+smtl_stall_watch(void *arg)
+{
+	uint64_t dumped = 0;
+	int dumps = 0;
+
+	(void)arg;
+	while (dumps < 6) {
+		uint64_t last = smtl_last_commit_ns;
+
+		sleep(1);
+		/* one dump per quiet stretch: an idle screen also stops committing, so the hang is among the first few */
+		if (last != 0 && last != dumped && clock_gettime_nsec_np(CLOCK_MONOTONIC) - last > 5000000000ull) {
+			smtl_log("perf stall: no commit for 5 s, threads:");
+			smtl_stall_dump();
+			dumped = last;
+			dumps++;
+		}
+	}
+	return NULL;
+}
+
 static int
 smtl_perf_on(void)
 {
@@ -1781,6 +1874,14 @@ smtl_perf_commit(uint64_t ns)
 	char line[384];
 	double wall;
 
+	if (smtl_last_commit_ns == 0) {
+		pthread_t wt;
+
+		if (pthread_create(&wt, NULL, smtl_stall_watch, NULL) == 0) {
+			pthread_detach(wt);
+		}
+	}
+	smtl_last_commit_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	smtl_perf_commits++;
 	smtl_perf_commit_ns += ns;
 	if (ns > smtl_perf_commit_max_ns) {
