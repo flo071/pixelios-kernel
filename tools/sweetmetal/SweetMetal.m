@@ -3077,8 +3077,9 @@ smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
  * Eviction. CA never gives its cached render surfaces back (CA::OGL::MetalContext::create_surface from
  * RenderSurface::set_dest, capture_backdrop, filter_backdrop, PingPongState: run cycle-20261218T191850Z),
  * never marks them volatile and keeps them past currentAllocatedSize; backboardd's device memory reached the
- * kernel's 1 GiB cap within ~2 minutes of use every time. Own-memory textures keep a CPU copy of their pixels,
- * so their GPU image can go: the least recently used ones (none used in the last 250 ms) are read back if a
+ * kernel's 1 GiB cap within ~2 minutes of use every time. Own-memory textures keep a CPU copy of their pixels and
+ * IOSurface textures have the surface, so their GPU image can go (ca76, run cycle-20261218T195151Z: with only
+ * own-memory ones evictable 995 MiB stayed held by surface textures, 220 MiB of it imported): the least recently used ones (none used in the last 250 ms) are read back if a
  * pass changed them, their image freed, and they upload again on their next use. Before an allocation would
  * pass SMTL_PURGE_MIB (default 640) of held memory, and after a refused one.
  */
@@ -3234,6 +3235,7 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 		gpu_ready = 1;
 		gpu_direct = 1;
 		gpu_clean = 0;	/* syncToGpu writes back what the CPU cache holds of the surface */
+		smtl_resident_add(self);
 		return &gpu;
 	}
 	{
@@ -3266,7 +3268,7 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 	}
 	gpu_ready = 1;
 	gpu_clean = 0;
-	if (owns_pixels && pixels != NULL) {
+	if (pixels != NULL) {
 		smtl_resident_add(self);
 	}
 	return &gpu;
@@ -3495,7 +3497,17 @@ smtl_evict(struct sweet_vk *vk, unsigned long long want)
 		if (t == nil) {
 			continue;
 		}
-		if (t->gpu_ready && !t->gpu_direct && t->owns_pixels && t->pixels != NULL) {
+		if (t->gpu_ready && t->gpu_direct) {
+			/* an imported surface: its memory is the surface's own, nothing to save; imported again on next use */
+			sz = (unsigned long long)t->bpr * t->h;
+			[t gpuDrew];
+			sweet_vk_tex_destroy(vk, &t->gpu);
+			memset(&t->gpu, 0, sizeof(t->gpu));
+			t->gpu_ready = t->gpu_attempted = t->gpu_clean = t->gpu_direct = t->cpu_stale = 0;
+			freed += sz;
+			smtl_evicted++;
+			smtl_evicted_mib += sz >> 20;
+		} else if (t->gpu_ready && t->pixels != NULL) {
 			if (t->cpu_stale) {
 				[t syncCpu];
 				smtl_evict_readbacks++;
