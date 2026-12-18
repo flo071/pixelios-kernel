@@ -1498,50 +1498,83 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, cons
 	}
 }
 
-/* SMTL_CA_WATCH=x:y (diagnostic): after every CA draw into a screen-sized target whose scissor holds pixel x,y,
- * read that texel back and log the draw when it changed it (pair, variant hashes, bound textures): which draw
- * paints the red corners above the Control Center sliders (run cycle-20261218T130416Z). First 400 changes. */
+/* SMTL_CA_WATCH=x:y[:x:y...] (diagnostic, up to 8 points): after every CA draw into a screen-sized target whose
+ * scissor holds a watched pixel, read that texel back and log the draw when it changed it (pair, variant hashes,
+ * bound textures): which draw paints the red corners of the Control Center sliders (photo of run
+ * cycle-20261218T135020Z: bottom right of both sliders, top in an earlier boot). First 600 changes. */
+#define SMTL_WATCH_MAX 8
 static void
 smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id pipeline)
 {
-	static int on = -1;
-	static unsigned wx, wy, count;
-	static uint8_t last[4];
+	static int npts = -1;
+	static unsigned wx[SMTL_WATCH_MAX], wy[SMTL_WATCH_MAX], count;
+	static uint8_t last[SMTL_WATCH_MAX][4];
 	SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)pipeline;
-	uint8_t px[16] = { 0 };
-	char texs[256] = "";
-	size_t n = 0;
 
-	if (on < 0) {
+	if (npts < 0) {
 		const char *e = getenv("SMTL_CA_WATCH");
 
 		/* any separator: sweetenv splits its value at commas, so the boot image passes x:y */
-		on = e != NULL && sscanf(e, "%u%*[^0-9]%u", &wx, &wy) == 2;
-		smtl_log("watch: %s (%u,%u)", on ? "on" : "off", wx, wy);
+		npts = 0;
+		while (e != NULL && *e != '\0' && npts < SMTL_WATCH_MAX) {
+			char *end;
+			unsigned long x, y;
+
+			while (*e != '\0' && (*e < '0' || *e > '9')) {
+				e++;
+			}
+			x = strtoul(e, &end, 10);
+			if (end == e) {
+				break;
+			}
+			e = end;
+			while (*e != '\0' && (*e < '0' || *e > '9')) {
+				e++;
+			}
+			y = strtoul(e, &end, 10);
+			if (end == e) {
+				break;
+			}
+			e = end;
+			wx[npts] = (unsigned)x;
+			wy[npts] = (unsigned)y;
+			smtl_log("watch: point %d (%u,%u)", npts, wx[npts], wy[npts]);
+			npts++;
+		}
+		smtl_log("watch: %s, %d points", npts > 0 ? "on" : "off", npts);
 	}
-	if (!on || count >= 400 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
+	if (npts == 0 || count >= 600 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
 	    d->target->bpp != 4 || d->target_level != 0) {
 		return;
 	}
-	if (d->scissor_w != 0 && (wx < d->scissor_x || wx >= d->scissor_x + d->scissor_w || wy < d->scissor_y ||
-	    wy >= d->scissor_y + d->scissor_h)) {
-		return;
-	}
-	if (sweet_vk_tex_read_texel(vk, d->target, wx, wy, px) != 0 || memcmp(px, last, 4) == 0) {
-		return;
-	}
-	for (unsigned k = 0; k < d->tex_count && k < 16 && n < sizeof(texs) - 32; k++) {
-		if (d->tex[k] != NULL) {
-			n += (size_t)snprintf(texs + n, sizeof(texs) - n, " t%u=%ux%u", k, d->tex[k]->width, d->tex[k]->height);
+	for (int k = 0; k < npts; k++) {
+		uint8_t px[16] = { 0 };
+		char texs[256] = "";
+		size_t n = 0;
+
+		if (d->scissor_w != 0 && (wx[k] < d->scissor_x || wx[k] >= d->scissor_x + d->scissor_w ||
+		    wy[k] < d->scissor_y || wy[k] >= d->scissor_y + d->scissor_h)) {
+			continue;
 		}
+		if (sweet_vk_tex_read_texel(vk, d->target, wx[k], wy[k], px) != 0 || memcmp(px, last[k], 4) == 0) {
+			continue;
+		}
+		for (unsigned t = 0; t < d->tex_count && t < 16 && n < sizeof(texs) - 32; t++) {
+			if (d->tex[t] != NULL) {
+				n += (size_t)snprintf(texs + n, sizeof(texs) - n, " t%u=%ux%u", t, d->tex[t]->width,
+				    d->tex[t]->height);
+			}
+		}
+		count++;
+		smtl_log("watch p%d draw %u: %s %016llx + %s %016llx -> bgra[%u,%u,%u,%u] (was [%u,%u,%u,%u]) target %p "
+		    "scissor %u,%u %ux%u%s", k, idx, p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
+		    p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
+		    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+		    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, px[0], px[1], px[2], px[3], last[k][0],
+		    last[k][1], last[k][2], last[k][3], (void *)d->target, (unsigned)d->scissor_x, (unsigned)d->scissor_y,
+		    (unsigned)d->scissor_w, (unsigned)d->scissor_h, texs);
+		memcpy(last[k], px, 4);
 	}
-	count++;
-	smtl_log("watch draw %u: %s %016llx + %s %016llx -> [%u,%u,%u,%u] (was [%u,%u,%u,%u]) scissor %u,%u %ux%u%s", idx,
-	    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?", p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
-	    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?", p->var != NULL ? (unsigned long long)p->var->fhash : 0ull,
-	    px[0], px[1], px[2], px[3], last[0], last[1], last[2], last[3], (unsigned)d->scissor_x, (unsigned)d->scissor_y,
-	    (unsigned)d->scissor_w, (unsigned)d->scissor_h, texs);
-	memcpy(last, px, 4);
 }
 
 @implementation SweetMTLBlitEncoder
