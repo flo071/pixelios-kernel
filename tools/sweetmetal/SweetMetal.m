@@ -1666,7 +1666,40 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 		}
 		smtl_log("watch: %s, %d points", npts > 0 ? "on" : "off", npts);
 	}
-	if (npts == 0 || count >= 3000 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
+	{
+		/* SMTL_CA_TWATCH=WxH: every draw into a WxH target logs its corner texel (3,3) and centre texel after the
+		 * draw: whether the Control Center slider backdrop copy (459x459, run cycle-20261218T150635Z) loses its
+		 * corners before it is drawn back with them unclipped */
+		static int ton = -1;
+		static unsigned tw, th, tcount;
+
+		if (ton < 0) {
+			const char *e = getenv("SMTL_CA_TWATCH");
+
+			ton = e != NULL && sscanf(e, "%u%*[^0-9]%u", &tw, &th) == 2;
+			smtl_log("twatch: %s %ux%u", ton ? "on" : "off", tw, th);
+		}
+		if (ton && tcount < 400 && d->target != NULL && d->target->width == tw && d->target->height == th &&
+		    d->target->bpp == 4 && d->target_level == 0) {
+			uint8_t c[16] = { 0 }, m[16] = { 0 };
+			char line[384];
+
+			(void)sweet_vk_tex_read_texel(vk, d->target, 3, 3, c);
+			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, th / 2, m);
+			tcount++;
+			snprintf(line, sizeof(line), "twatch draw %u: %s %016llx + %s %016llx -> %p corner bgra[%u,%u,%u,%u] centre "
+			    "bgra[%u,%u,%u,%u] scissor %u,%u %ux%u tex0 %ux%u blend %d %d/%d", idx,
+			    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
+			    p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
+			    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+			    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, (void *)d->target, c[0], c[1], c[2], c[3],
+			    m[0], m[1], m[2], m[3], (unsigned)d->scissor_x, (unsigned)d->scissor_y, (unsigned)d->scissor_w,
+			    (unsigned)d->scissor_h, d->tex_count > 3 && d->tex[3] != NULL ? d->tex[3]->width : 0,
+			    d->tex_count > 3 && d->tex[3] != NULL ? d->tex[3]->height : 0, p->blend, p->src_factor, p->dst_factor);
+			smtl_log("%s", line);
+		}
+	}
+	if (npts <= 0 || count >= 3000 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
 	    d->target->bpp != 4 || d->target_level != 0) {
 		return;
 	}
