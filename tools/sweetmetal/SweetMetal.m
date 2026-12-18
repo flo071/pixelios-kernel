@@ -644,6 +644,36 @@ smtl_half(uint16_t h)
 	return r;
 }
 
+static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) */
+
+/* the CPU address of a pushed buffer field (device address less 2^31, per varPush): the bytes ring or a bound
+ * buffer the draw retained; NULL when neither holds it */
+static const uint8_t *
+smtl_vdump_cpu(const struct smtl_draw *dr, unsigned off, size_t want)
+{
+	uint64_t q, a;
+	SweetMTLBuffer *r = (SweetMTLBuffer *)smtl_ring;
+
+	if (off + 8 > sizeof(dr->push)) {
+		return NULL;
+	}
+	memcpy(&q, dr->push + off, 8);
+	a = q + 0x80000000ull;
+	if ([r isKindOfClass:[SweetMTLBuffer class]] && r->gpu_address && r->map && a >= r->gpu_address &&
+	    a + want <= r->gpu_address + r->length) {
+		return (const uint8_t *)r->map + (a - r->gpu_address);
+	}
+	for (unsigned k = 0; k < 24; k++) {
+		SweetMTLBuffer *b = (SweetMTLBuffer *)dr->sb[k];
+
+		if ([b isKindOfClass:[SweetMTLBuffer class]] && b->gpu_address && b->map && a >= b->gpu_address &&
+		    a + want <= b->gpu_address + b->length) {
+			return (const uint8_t *)b->map + (a - b->gpu_address);
+		}
+	}
+	return NULL;
+}
+
 static void
 smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 {
@@ -662,6 +692,15 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 	if (!on || dumps >= 16 || p->var == NULL || (unsigned long long)p->var->fhash != want) {
 		return;
 	}
+	{
+		/* only the slider backdrops: their copy is 207x459 (run cycle-20261218T151457Z); home screen icons
+		 * use the same pair and used up the dumps before the Control Center opened */
+		SweetMTLTexture *t3 = (SweetMTLTexture *)dr->tex[3];
+
+		if (![t3 isKindOfClass:[SweetMTLTexture class]] || t3->w != 207 || t3->h != 459) {
+			return;
+		}
+	}
 	dumps++;
 	o = (size_t)snprintf(line, sizeof(line), "vdump %u: %s %016llx, %u attrs:", dumps,
 	    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?", (unsigned long long)p->var->vhash, p->attr_count);
@@ -672,23 +711,32 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 	o += (size_t)snprintf(line + o, sizeof(line) - o, " type %d count %lu idx %lu", dr->type,
 	    (unsigned long)dr->vertex_count, (unsigned long)dr->index_count);
 	smtl_log("%s", line);
-	for (unsigned n = 0; n < 6; n++) {
-		unsigned v = n;
-		SweetMTLBuffer *ib = (SweetMTLBuffer *)dr->ibo;
-
-		if (dr->index_count != 0) {
-			if (![ib isKindOfClass:[SweetMTLBuffer class]] || ib->map == NULL || n >= dr->index_count) {
-				break;
-			}
-			if (dr->index_type == MTLIndexTypeUInt32) {
-				v = ((const uint32_t *)((const uint8_t *)ib->map + dr->ibo_offset))[n];
-			} else {
-				v = ((const uint16_t *)((const uint8_t *)ib->map + dr->ibo_offset))[n];
-			}
-		} else if (n >= dr->vertex_count) {
-			break;
+	{
+		/* the push words and the head of each pushed buffer field (the corner shape's parameters come from
+		 * fragment buffer 1: v4 at 0, clamp bounds at 112) */
+		o = (size_t)snprintf(line, sizeof(line), "vdump %u: push", dumps);
+		for (unsigned w = 0; w < 28 && o < sizeof(line) - 12; w++) {
+			o += (size_t)snprintf(line + o, sizeof(line) - o, " %08x", ((const uint32_t *)dr->push)[w]);
 		}
-		o = (size_t)snprintf(line, sizeof(line), "vdump %u: index %u -> vertex %u:", dumps, n, v);
+		smtl_log("%s", line);
+		for (unsigned f = 0; f < p->var->field_count; f++) {
+			const struct ca_var_field *fl = &p->var->fields[f];
+			const float *fb;
+
+			if (fl->kind != 0 || fl->cls != 0 || (fb = (const float *)smtl_vdump_cpu(dr, fl->offset, 128)) == NULL) {
+				continue;
+			}
+			o = (size_t)snprintf(line, sizeof(line), "vdump %u: stage %u buffer %u:", dumps, fl->stage, fl->index);
+			for (unsigned w = 0; w < 32 && o < sizeof(line) - 14; w++) {
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " %g", fb[w]);
+			}
+			smtl_log("%s", line);
+		}
+	}
+	for (unsigned n = 0; n < 16; n++) {
+		unsigned v = n;
+
+		o = (size_t)snprintf(line, sizeof(line), "vdump %u: vertex %u:", dumps, v);
 		for (unsigned a = 0; a < p->attr_count && o < sizeof(line) - 60; a++) {
 			unsigned bi = p->attr[a].buffer, stride = p->vb[bi < 8 ? bi : 0].stride;
 			SweetMTLBuffer *b = bi < 8 ? (SweetMTLBuffer *)dr->vb[bi] : nil;
