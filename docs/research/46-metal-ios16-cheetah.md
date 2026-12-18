@@ -865,6 +865,31 @@ generic module with specialisation constants), then the client-surface textures.
 Build note: `tools/sweetmetal/build.sh` needs `CA_SPV_H`, `CA_NAMES_H` and `APP_METALLIBS` (see 4n/4o); without them it
 builds empty SPIR-V tables (no rings, no CA shaders) - the evening's test bundles were built that way.
 
+### 4s. M7: CA's uber shaders on the GPU (2026-12-17/18)
+
+CA composites with `fixed_vert_lph_spc` + `fixed_frag_lph_cph`, specialised by ~60 named function constants
+(`fc_has_image_0A`, `fc_blend_function`, `fc_framebuffer_fetch`, ...); the first log of their values had to be
+reassembled from 200-character pieces and crashed backboardd (an autoreleased set in the MRC build). Translated
+without constants the fragment module has no texture access (the translator folds the undefined constants), so
+every set CA uses is translated on its own: SweetMetal logs each new set as an `FCV` line keyed by an FNV-1a hash,
+`tools/sweetmetal/gen-ca-variants.py` collects them from cycle logs and translates every vertex x fragment pair
+with the metal2vulkan master CLI (rebuilt at 9e3ded3 in `~/pixelios-artifacts/m2v-master`; the fragment's push
+fields start where the vertex's end, hence pairs). 4 vertex x 27 fragment sets = 108 pairs, all `spirv-val` PASS.
+
+The modules use metal2vulkan's identity domains (its `docs/API.md` section 5, `docs/RESOURCE-ID.md`): buffer slots
+are pushed as device address - 2^31, textures/samplers as indices into set 1's arrays plus their resource words,
+constexpr samplers and framebuffer fetch as element indices. SweetMetal fills that push block from the encoder
+state; `newBufferWithBytesNoCopy:` (CA's vertex arena, unsupported until now - no draw had geometry) and linear
+textures over buffers (`newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`, CA's layer images)
+were added. Sampler address modes were passed to Vulkan raw (Metal's clamp-to-edge is Vulkan's repeat): fixed.
+
+Run `cycle-20261218T001235Z` [obs]: backboardd stable, ~3700 CA draws on the GPU. The first eleven passes target
+the display surfaces 2 and 3 (13-14k of 43k sampled pixels coloured, opaque); later passes each target a fresh
+1125x2436 IOSurface (38, 40, 54, ...: snapshots or detached layers, not yet identified), and the panel gets about
+one present per 10 s - the screen is not yet CA-on-Metal. Next: why CA stops presenting after the first frames
+(the remaining "Failed to allocate MTLTexture from IOSurface" lines are a lead), what those fresh surfaces are,
+and a look at the panel by the user.
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
