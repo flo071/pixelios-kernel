@@ -16,6 +16,8 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#define SWEET_VK_CA_CX 3	/* constexpr samplers of one CA pair: variable_blur_frag_lph has three */
+
 struct sweet_vk {
 	void *lib;
 	PFN_vkGetInstanceProcAddr gipa;
@@ -203,11 +205,11 @@ struct ca_draw {
 	unsigned tex_count;
 	/* M7: a specialised CA pair (gen-ca-variants.py): texture slot k at sampled-image element 1 + k, sampler slot
 	 * k (smp[k], VK_NULL_HANDLE = the default) at sampler element 1 + k, constexpr samplers cx[] (metal2vulkan's
-	 * constexpr word, low 32 bits) at elements 31 and 30, and with fetch a copy of the target from before the
-	 * draw at sampled-image element 30 */
+	 * constexpr word, low 32 bits) at sampler elements 31 down to 32 - SWEET_VK_CA_CX, and with fetch a copy of
+	 * the target from before the draw at sampled-image element 30 */
 	int var;
 	VkSampler smp[16];
-	uint32_t cx[2];
+	uint32_t cx[SWEET_VK_CA_CX];
 	unsigned cx_count;
 	int fetch;
 	/* M6: app modules (buffer arguments as storage buffers in set 0): binding b = vertex buffer b (0..7) or

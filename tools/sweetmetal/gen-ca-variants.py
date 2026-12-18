@@ -36,6 +36,11 @@ import subprocess
 import sys
 
 PAIRS = [('fixed_vert_lph_spc', 'fixed_frag_lph_cph', 'BGRA8Unorm')]
+# Pairs whose fields pass the 128-byte push window of the runtime floor: translated with --wide-profile, the
+# floor with maxPushConstantsSize 256 (PanVK's value, mesa src/panfrost/vulkan/panvk_vX_physical_device.c), so
+# they push everything and need no parameter block in memory (PushField::ArgumentTableAddress, which SweetMetal
+# does not fill). SweetMetal's CA pipeline layout pushes 256 bytes.
+WIDE_PAIRS = {('variable_blur_vert_lph', 'variable_blur_frag_lph')}
 # CA's pairs without function constants (backboardd's blur, material and display passes, run
 # cycle-20261218T064111Z): one translation each, keyed by hash 0 on both sides.
 PLAIN_PAIRS = [(v, f, 'BGRA8Unorm') for v, f in (
@@ -219,7 +224,9 @@ def translate(a, work, vd, vname, vvals, fname, fvals, fmt, base):
             fvals['fc_has_noise_scale'] = (fvals['fc_has_noise_scale'][0], '0')
         if 'fc_noise_width' in fvals:
             fvals['fc_noise_width'] = (fvals['fc_noise_width'][0], '0')
-    cmd = [a.metal2vulkan, a.metallib, base + '.spv', '--profile', a.profile, '--function', vname,
+    wide = (vname, fname) in WIDE_PAIRS and a.wide_profile
+    cmd = [a.metal2vulkan, a.metallib, base + '.spv', '--profile', a.wide_profile if wide else a.profile,
+           '--function', vname,
            '--fragment', fname, '--color-format', '0:' + fmt, '--vertex-descriptor', vd,
            '--emit-meta', base + '.json'] + args_of(vvals) + args_of(fvals)
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -239,7 +246,7 @@ def translate(a, work, vd, vname, vvals, fname, fvals, fmt, base):
             end = max(end, p['push_range'][0] + p['push_range'][1])
         if p['tail_word'] is not None:
             end = max(end, p['tail_word'] + 4)
-    if end > 128:
+    if end > (256 if wide else 128):
         return None, 'push end %u' % end
     loc = [-1] * 16
     for at in meta['vertex_input']['attributes']:
@@ -308,6 +315,7 @@ def main():
     ap.add_argument('--metal2vulkan')
     ap.add_argument('--metallib')
     ap.add_argument('--profile')
+    ap.add_argument('--wide-profile', help='profile with a 256-byte push window, for WIDE_PAIRS')
     ap.add_argument('--out')
     ap.add_argument('--workdir')
     ap.add_argument('--no-dither', action='store_true',

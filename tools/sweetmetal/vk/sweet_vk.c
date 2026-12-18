@@ -1369,7 +1369,10 @@ ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
 	layouts[1] = ca_set1;
 	pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	pc.offset = 0;
-	pc.size = 128;	/* M7: the specialised pairs push up to 128 bytes (metal2vulkan's window on the runtime floor) */
+	/* M7: the specialised pairs push up to 128 bytes (metal2vulkan's window on the runtime floor); variable_blur's
+	 * fragment fields pass that window and are translated for 256 bytes, PanVK's maxPushConstantsSize
+	 * (mesa src/panfrost/vulkan/panvk_vX_physical_device.c), so they need no parameter block in memory */
+	pc.size = 256;
 	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	plci.setLayoutCount = 2;
 	plci.pSetLayouts = layouts;
@@ -2234,7 +2237,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			if (i >= 1 && i <= 16 && d->smp[i - 1] != VK_NULL_HANDLE) {
 				samplers[i].sampler = d->smp[i - 1];
 			}
-			if ((i == 31 || i == 30) && 31 - i < d->cx_count) {
+			if (i >= 32 - SWEET_VK_CA_CX && 31 - i < d->cx_count) {
 				VkSampler c = ca_constexpr_sampler(vk, d->cx[31 - i]);
 
 				if (c != VK_NULL_HANDLE) {

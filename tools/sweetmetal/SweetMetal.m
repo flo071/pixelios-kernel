@@ -603,12 +603,12 @@ struct smtl_draw {
 	unsigned vb_count;
 	id tex[16];
 	unsigned tex_count;
-	uint8_t push[128];
+	uint8_t push[256];
 	unsigned push_len;
 	/* M7: a specialised pair's samplers (element 1 + slot), its constexpr samplers (elements 31, 30) and whether
 	 * it reads color attachment 0 (framebuffer fetch: sampled-image element 30) */
 	VkSampler smp[16];
-	uint32_t cx[2];
+	uint32_t cx[SWEET_VK_CA_CX];
 	unsigned cx_count;
 	int fetch;
 	int var;
@@ -2670,7 +2670,7 @@ smtl_texture_word(NSUInteger fmt)
 	uint64_t zero = smtl_ring_base([self device]);
 
 	memset(d->push, 0, sizeof(d->push));
-	d->push_len = 128;
+	d->push_len = v->push_end > 128 ? 256 : 128;
 	d->var = 1;
 	for (unsigned f = 0; f < v->field_count; f++) {
 		const struct ca_var_field *fl = &v->fields[f];
@@ -2719,7 +2719,7 @@ smtl_texture_word(NSUInteger fmt)
 		} else if (fl->kind == 1) {			/* framebuffer fetch of colour attachment 0 */
 			q = 30;
 			d->fetch = 1;
-		} else if (fl->kind == 2 && d->cx_count < 2) {	/* constexpr sampler */
+		} else if (fl->kind == 2 && d->cx_count < SWEET_VK_CA_CX) {	/* constexpr sampler */
 			d->cx[d->cx_count] = fl->extra;
 			q = 31 - d->cx_count;
 			d->cx_count++;
