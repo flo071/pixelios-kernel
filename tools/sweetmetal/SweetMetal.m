@@ -772,6 +772,7 @@ struct smtl_draw {
 	    format:[descriptor pixelFormat] base:(uint8_t *)[self contents] + offset bytesPerRow:bytes_per_row];
 	if (t != nil) {
 		objc_setAssociatedObject(t, (const void *)&smtl_buffer_quiet, self, OBJC_ASSOCIATION_RETAIN);
+		t->usage = [descriptor usage];	/* see the device's newTextureWithDescriptor: */
 	}
 	return t;
 }
@@ -3924,6 +3925,9 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 
 		if (t != nil) {
 			t->storage_mode = [descriptor storageMode];
+			/* the descriptor's usage (ShaderRead/Write, RenderTarget): it stayed 0, so every texture said no
+			 * shader may read it, and CA never captured a backdrop (runs cycle-20261218T072808Z..081640Z) */
+			t->usage = [descriptor usage];
 		}
 		return t;
 	}
@@ -4108,6 +4112,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 
 		if (t != nil) {
 			t->surface_id = (unsigned)IOSurfaceGetID(iosurface);
+			t->usage = [descriptor usage];	/* see newTextureWithDescriptor: */
 		}
 		return t;
 	}
