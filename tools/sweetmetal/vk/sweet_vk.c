@@ -3393,6 +3393,45 @@ int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	return r;
 }
 
+/*
+ * Panel twin (xnu 0427): the whole of `src` scaled (linear) onto the whole of `dst` and submitted, so the kernel can
+ * copy `dst` to the panel 1:1 instead of scaling `src` with the CPU (run cycle-20261218T204721Z: 47..54 ms per
+ * present while animating, sweetfb_copytime).
+ */
+int sweet_vk_tex_blit_scaled(struct sweet_vk *vk, struct sweet_vk_tex *src, struct sweet_vk_tex *dst)
+{
+	VkCommandBuffer cb;
+	VkImageBlit bl = { 0 };
+	int r = -1;
+
+	if (src == NULL || dst == NULL || src->image == VK_NULL_HANDLE || dst->image == VK_NULL_HANDLE ||
+	    vk->CmdBlitImage == NULL) {
+		return -1;
+	}
+	svk_lock();
+	cb = sweet_vk_cmd_begin(vk);
+	if (cb != VK_NULL_HANDLE) {
+		sweet_vk_image_barrier(vk, cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		sweet_vk_image_barrier(vk, cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		bl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		bl.srcSubresource.layerCount = 1;
+		bl.srcOffsets[1].x = (int32_t)src->width;
+		bl.srcOffsets[1].y = (int32_t)src->height;
+		bl.srcOffsets[1].z = 1;
+		bl.dstSubresource = bl.srcSubresource;
+		bl.dstOffsets[1].x = (int32_t)dst->width;
+		bl.dstOffsets[1].y = (int32_t)dst->height;
+		bl.dstOffsets[1].z = 1;
+		vk->CmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image,
+		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+		sweet_vk_image_barrier(vk, cb, dst, VK_IMAGE_LAYOUT_GENERAL);
+		r = vk->EndCommandBuffer(cb) == VK_SUCCESS && sweet_vk_cmd_submit(vk, cb) == 0 ? 0 : -1;
+		sweet_vk_cmd_free(vk, cb);
+	}
+	svk_unlock();
+	return r;
+}
+
 void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
 {
 	svk_lock();

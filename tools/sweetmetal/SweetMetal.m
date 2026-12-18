@@ -686,6 +686,15 @@ smtl_rr_note(void *obj, const char *what, unsigned long rc)
 
 static int smtl_big_seen;
 
+/*
+ * SMTL_PERF: the big textures alive, to see whether the ones CA no longer uses are still held by more than one
+ * owner (the retain witness above was spent on a live one). Logged every 2 s with the perf memory line.
+ */
+#define SMTL_BIG_MAX 4096
+static void *smtl_big[SMTL_BIG_MAX];
+static unsigned smtl_big_n;
+static os_unfair_lock smtl_big_lock = OS_UNFAIR_LOCK_INIT;
+
 static void
 smtl_big_texture_witness(unsigned long w, unsigned long h)
 {
@@ -719,6 +728,9 @@ static unsigned smtl_resident_n;	/* own-memory textures with a GPU image, see sm
 static unsigned long smtl_evicted, smtl_evicted_mib, smtl_evict_readbacks;
 static uint64_t smtl_perf_now(void);
 static int smtl_perf_draws_on(void);
+static void smtl_twin_note(id target);
+static void smtl_twin_flush(struct sweet_vk *vk);
+static unsigned long smtl_twin_blits, smtl_twin_blit_ns;	/* SMTL_PERF: panel twin scaling (smtl_twin_flush) */
 static void smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
     uint64_t ns, uint64_t area);
 
@@ -1210,6 +1222,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		[target syncToGpu];
 	}
 	target_tex = [target gpuTexture];
+	if (target->gpu_direct) {
+		smtl_twin_note(target);
+	}
 	{
 		/* M7: buffers over client memory (newBufferWithBytesNoCopy) get their current contents, once per commit */
 		static unsigned gen;
@@ -1942,8 +1957,34 @@ smtl_perf_commit(uint64_t ns)
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
 	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
-	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more), command buffers alive %d", smtl_tex_live,
-	    smtl_tex_big_live, smtl_cb_live);
+	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more), command buffers alive %d; panel twin blits %lu "
+	    "%.1f ms", smtl_tex_live, smtl_tex_big_live, smtl_cb_live, smtl_twin_blits, smtl_twin_blit_ns / 1e6);
+	smtl_twin_blits = smtl_twin_blit_ns = 0;
+	{
+		/* big textures by idle time and retain count: CA's idle cache entries should be held once */
+		uint64_t tnow = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		unsigned idle = 0, rc1 = 0, rc2 = 0, rc3 = 0, own = 0, surf = 0;
+
+		os_unfair_lock_lock(&smtl_big_lock);
+		for (unsigned i = 0; i < smtl_big_n; i++) {
+			SweetMTLTexture *bt = (SweetMTLTexture *)smtl_big[i];
+			unsigned long rc;
+
+			if (bt->last_use + 10000000000ull > tnow) {
+				continue;
+			}
+			idle++;
+			rc = (unsigned long)[bt retainCount];
+			rc1 += rc == 1;
+			rc2 += rc == 2;
+			rc3 += rc >= 3;
+			own += bt->owns_pixels != 0;
+			surf += bt->owns_pixels == 0;
+		}
+		os_unfair_lock_unlock(&smtl_big_lock);
+		smtl_log("perf memory: big textures idle 10 s or more: %u (own %u, surface %u); held once %u, twice %u, more %u",
+		    idle, own, surf, rc1, rc2, rc3);
+	}
 	smtl_log("perf memory: %llu MiB held; purgeable calls: query %lu, non-volatile %lu, volatile %lu, empty %lu; "
 	    "%u volatile listed; purged %lu textures %lu MiB; %u resident, evicted %lu (%lu MiB, %lu read back)",
 	    sweet_vk_mem_held() >> 20, smtl_purge_calls[1], smtl_purge_calls[2], smtl_purge_calls[3], smtl_purge_calls[4],
@@ -2053,6 +2094,9 @@ smtl_perf_commit(uint64_t ns)
 	}
 	if (vk != NULL && sweet_vk_flush(vk) != 0) {	/* passes left open in the batch (runCaPass) */
 		smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
+	}
+	if (vk != NULL) {
+		smtl_twin_flush(vk);
 	}
 	sweet_vk_serialize(0);
 	if (perf_t0 != 0) {
@@ -3179,6 +3223,11 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 	if (w * h >= 1000000) {
 		__sync_fetch_and_add(&smtl_tex_big_live, 1);
 		smtl_big_texture_witness((unsigned long)w, (unsigned long)h);
+		os_unfair_lock_lock(&smtl_big_lock);
+		if (smtl_big_n < SMTL_BIG_MAX) {
+			smtl_big[smtl_big_n++] = self;
+		}
+		os_unfair_lock_unlock(&smtl_big_lock);
 		if (smtl_perf_on()) {
 			int nb = __sync_add_and_fetch(&smtl_big_seen, 1);
 
@@ -3239,6 +3288,14 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 		__sync_fetch_and_sub(&smtl_tex_live, 1);
 		if (w * h >= 1000000) {
 			__sync_fetch_and_sub(&smtl_tex_big_live, 1);
+			os_unfair_lock_lock(&smtl_big_lock);
+			for (unsigned i = 0; i < smtl_big_n; i++) {
+				if (smtl_big[i] == (void *)self) {
+					smtl_big[i] = smtl_big[--smtl_big_n];
+					break;
+				}
+			}
+			os_unfair_lock_unlock(&smtl_big_lock);
 		}
 	}
 	if (gpu_ready && vk != NULL) {
@@ -3519,6 +3576,209 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 }
 
 @end
+
+/*
+ * Panel twins (xnu 0427 selectors 120/121, as libsweetgl does them; SMTL_PANELTWIN=0 turns them off). The kernel
+ * scales CA's 1125x2436 display surface to the 1440x3119 panel area with the CPU in present(): 47..54 ms per
+ * present while animating (run cycle-20261218T204721Z, sweetfb_copytime), the frame-rate ceiling. backboardd's
+ * display surfaces get a twin IOSurface of exactly the scaled size, imported as GPU memory; after each commit that
+ * drew a display surface the GPU scales it (linear blit) into its twin, and present() copies the twin 1:1.
+ * Display surfaces: imported, BGRA8, exactly the logical size, created by this process (the kernel refuses a twin
+ * for another process' surface, xnu 0443; such a surface is remembered and skipped). Framebuffer RAM only.
+ */
+/* IOKit's user-client calls (linked with -framework IOKit; the iOS SDK carries no IOKit headers) */
+typedef mach_port_t smtl_io_object_t;
+extern CFMutableDictionaryRef IOServiceMatching(const char *name);
+extern smtl_io_object_t IOServiceGetMatchingService(mach_port_t main_port, CFDictionaryRef matching);
+extern kern_return_t IOServiceOpen(smtl_io_object_t service, task_port_t owning_task, uint32_t type, mach_port_t *connect);
+extern kern_return_t IOConnectCallMethod(mach_port_t connection, uint32_t selector, const uint64_t *input,
+    uint32_t input_cnt, const void *input_struct, size_t input_struct_cnt, uint64_t *output, uint32_t *output_cnt,
+    void *output_struct, size_t *output_struct_cnt);
+
+#define SMTL_TWINS 4
+static struct smtl_twin {
+	unsigned disp;		/* display surface id (0 = free) */
+	SweetMTLTexture *src;	/* its texture (retained) */
+	IOSurfaceRef surf;	/* the twin */
+	struct sweet_vk_tex tex;	/* the twin's image (imported) */
+} smtl_twin[SMTL_TWINS];
+static int smtl_twin_state;	/* 0 not set up, 1 on, -1 off */
+static uint32_t smtl_twin_conn, smtl_twin_sw, smtl_twin_sh, smtl_twin_lw, smtl_twin_lh;
+static unsigned smtl_twin_next, smtl_twin_refused[16], smtl_twin_nref;
+static SweetMTLTexture *smtl_twin_pending[SMTL_TWINS];
+static unsigned smtl_twin_npending;
+
+static void
+smtl_twin_off(const char *why, int e)
+{
+	smtl_twin_state = -1;
+	smtl_log("panel twin OFF: %s (%#x); the kernel keeps its CPU scaling copy", why, e);
+}
+
+static void
+smtl_twin_setup(void)
+{
+	const char *e = getenv("SMTL_PANELTWIN");
+	const char *me = getprogname();
+	smtl_io_object_t svc;
+	uint64_t out[9] = { 0 };
+	uint32_t n = 9;
+	kern_return_t r;
+
+	smtl_twin_state = -1;
+	if ((e != NULL && e[0] == '0') || me == NULL || strcmp(me, "backboardd") != 0) {
+		return;
+	}
+	svc = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleCLCD"));
+	if (svc == MACH_PORT_NULL || IOServiceOpen(svc, mach_task_self(), 0, &smtl_twin_conn) != KERN_SUCCESS) {
+		smtl_twin_off("no AppleCLCD connection", 0);
+		return;
+	}
+	r = IOConnectCallMethod(smtl_twin_conn, 120, NULL, 0, NULL, 0, out, &n, NULL, NULL);
+	if (r != KERN_SUCCESS || n < 8 || out[4] == 0 || out[5] == 0) {
+		smtl_twin_off("selector 120", r);
+		return;
+	}
+	smtl_twin_lw = (uint32_t)out[2];
+	smtl_twin_lh = (uint32_t)out[3];
+	smtl_twin_sw = (uint32_t)out[4];
+	smtl_twin_sh = (uint32_t)out[5];
+	smtl_twin_state = 1;
+	smtl_log("panel twin ON: panel %llux%llu, logical %ux%u, twin %ux%u", (unsigned long long)out[0],
+	    (unsigned long long)out[1], smtl_twin_lw, smtl_twin_lh, smtl_twin_sw, smtl_twin_sh);
+}
+
+/* runCaPass: an imported target was drawn; a display surface among them gets its twin refreshed at commit */
+static void
+smtl_twin_note(id target)
+{
+	SweetMTLTexture *t = (SweetMTLTexture *)target;
+
+	if (smtl_twin_state == 0) {
+		smtl_twin_setup();
+	}
+	if (smtl_twin_state != 1 || t->pixel_format != 80 || t->w != smtl_twin_lw || t->h != smtl_twin_lh ||
+	    t->surface_id == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < smtl_twin_nref; i++) {
+		if (smtl_twin_refused[i] == t->surface_id) {
+			return;
+		}
+	}
+	for (unsigned i = 0; i < smtl_twin_npending; i++) {
+		if (smtl_twin_pending[i] == t) {
+			return;
+		}
+	}
+	if (smtl_twin_npending < SMTL_TWINS) {
+		smtl_twin_pending[smtl_twin_npending++] = [t retain];
+	}
+}
+
+static struct smtl_twin *
+smtl_twin_for(struct sweet_vk *vk, SweetMTLTexture *t)
+{
+	struct smtl_twin *tw = NULL;
+	int32_t w = (int32_t)smtl_twin_sw, h = (int32_t)smtl_twin_sh, bpe = 4, fmt = 0x42475241;	/* 'BGRA' */
+	int32_t bpr = (int32_t)((smtl_twin_sw * 4 + 255) & ~255u);
+	CFMutableDictionaryRef d;
+	IOSurfaceRef s;
+	uint64_t in[2];
+	kern_return_t r;
+
+	for (unsigned i = 0; i < SMTL_TWINS; i++) {
+		if (smtl_twin[i].disp == t->surface_id) {
+			return &smtl_twin[i];
+		}
+	}
+	for (unsigned i = 0; i < SMTL_TWINS && tw == NULL; i++) {
+		if (smtl_twin[i].disp == 0) {
+			tw = &smtl_twin[i];
+		}
+	}
+	if (tw == NULL) {	/* CA made new display surfaces: drop the oldest pair, the kernel's side first */
+		tw = &smtl_twin[smtl_twin_next++ % SMTL_TWINS];
+		in[0] = tw->disp;
+		in[1] = 0;
+		(void)IOConnectCallMethod(smtl_twin_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+		sweet_vk_tex_destroy(vk, &tw->tex);
+		CFRelease(tw->surf);
+		[tw->src release];
+		smtl_log("panel twin: dropped the pair of display surface %u", tw->disp);
+		memset(tw, 0, sizeof(*tw));
+	}
+	d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	{
+		const struct { CFStringRef k; int32_t *v; } kv[] = { { kIOSurfaceWidth, &w }, { kIOSurfaceHeight, &h },
+			{ kIOSurfaceBytesPerElement, &bpe }, { kIOSurfaceBytesPerRow, &bpr }, { kIOSurfacePixelFormat, &fmt } };
+
+		for (unsigned i = 0; i < sizeof(kv) / sizeof(kv[0]); i++) {
+			CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, kv[i].v);
+
+			CFDictionarySetValue(d, kv[i].k, num);
+			CFRelease(num);
+		}
+	}
+	s = IOSurfaceCreate(d);
+	CFRelease(d);
+	if (s == NULL) {
+		smtl_twin_off("IOSurfaceCreate", 0);
+		return NULL;
+	}
+	if (sweet_vk_tex_import(vk, smtl_pixel_vk_format(80), 4, smtl_twin_sw, smtl_twin_sh,
+	    (uint32_t)IOSurfaceGetBytesPerRow(s), (unsigned)IOSurfaceGetID(s), (uint64_t)IOSurfaceGetAllocSize(s), &tw->tex) != 0) {
+		CFRelease(s);
+		smtl_twin_off("twin import", 0);
+		return NULL;
+	}
+	in[0] = t->surface_id;
+	in[1] = IOSurfaceGetID(s);
+	r = IOConnectCallMethod(smtl_twin_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+	if (r != KERN_SUCCESS) {
+		sweet_vk_tex_destroy(vk, &tw->tex);
+		CFRelease(s);
+		memset(tw, 0, sizeof(*tw));
+		if (r == (kern_return_t)0xe00002e2 && smtl_twin_nref < 16) {	/* kIOReturnNotPermitted: not our surface (xnu 0443) */
+			smtl_twin_refused[smtl_twin_nref++] = t->surface_id;
+			smtl_log("panel twin: surface %u is not this process' display surface (kernel refused)", t->surface_id);
+			return NULL;
+		}
+		smtl_twin_off("selector 121", r);
+		return NULL;
+	}
+	tw->disp = t->surface_id;
+	tw->src = [t retain];
+	tw->surf = s;
+	smtl_log("panel twin: display surface %u -> twin %u (%ux%u bpr %lu)", tw->disp, (unsigned)IOSurfaceGetID(s),
+	    smtl_twin_sw, smtl_twin_sh, (unsigned long)IOSurfaceGetBytesPerRow(s));
+	return tw;
+}
+
+/* commit end, after the frame's passes went out: scale every display surface the commit drew into its twin */
+static void
+smtl_twin_flush(struct sweet_vk *vk)
+{
+	unsigned n = smtl_twin_npending;
+
+	smtl_twin_npending = 0;
+	for (unsigned i = 0; i < n; i++) {
+		SweetMTLTexture *t = smtl_twin_pending[i];
+		struct smtl_twin *tw = smtl_twin_state == 1 ? smtl_twin_for(vk, t) : NULL;
+		struct sweet_vk_tex *src = tw != NULL ? [t gpuTexture] : NULL;
+
+		if (tw != NULL && src != NULL) {
+			uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+			if (sweet_vk_tex_blit_scaled(vk, src, &tw->tex) != 0) {
+				smtl_log("panel twin: scaling surface %u failed", tw->disp);
+			}
+			smtl_twin_blits++;
+			smtl_twin_blit_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+		}
+		[t release];
+	}
+}
 
 static unsigned long long
 smtl_evict(struct sweet_vk *vk, unsigned long long want)
