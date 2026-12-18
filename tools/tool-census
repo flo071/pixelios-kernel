@@ -53,8 +53,8 @@ MAX_BYTES = 2_000_000
 MIN_REASON = 10
 ROOT_KINDS = ("gate", "runplan", "skill", "agent", "workflow", "hook")   # "test" is a root only for a test without an own tool (see reachable)
 # subdirectories of tools/ that are support code/data of a tool, not tools: check_rules = package of check-rules.py, testdata = test
-# fixtures, gate-image = the gate container recipe (Dockerfile, requirements.txt, verlist.sh; caller tools/remote-job), sim = simulation-framework support code (fakephone.py, imported by test_phone_sm.py; PLAN-SIM), third_party/__pycache__ = vendored/generated, sweet-mali-host = host test harness of bsd/dev/sweet_mali.c (run.sh, T-06ad). Any other directory is an UNTRACKED-DIR finding (rea is inventoried as a tool).
-KNOWN_DIRS = ("check_rules", "gate-image", "sim", "hooks", "testdata", "third_party", "__pycache__", "sweet-mali-host")
+# fixtures, gate-image = the gate container recipe (Dockerfile, requirements.txt, verlist.sh; caller tools/remote-job), sim = simulation-framework support code (fakephone.py, imported by test_phone_sm.py; PLAN-SIM), third_party/__pycache__ = vendored/generated, sweet-mali-host = host test harness of bsd/dev/sweet_mali.c (run.sh, T-06ad), sweetmetal = the stage-M0 Metal driver bundle (bundle sources + iOS build, docs/research/46; caller tools/test_sweetmetal.py). Any other directory is an UNTRACKED-DIR finding (rea is inventoried as a tool).
+KNOWN_DIRS = ("check_rules", "gate-image", "sim", "hooks", "testdata", "third_party", "__pycache__", "sweet-mali-host", "sweetmetal")
 SKIPPED, NOTES, UNTRACKED, HOOKBAD, TESTBAD = [], [], [], [], []
 
 
