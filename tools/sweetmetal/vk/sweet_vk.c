@@ -1627,11 +1627,31 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 		}
 	}
 	t->stage_size = (VkDeviceSize)w * h * bpp;
+	smtl_log("%s: texture %ux%u vk format %d (%u bytes/pixel, staging %llu bytes on first transfer)", SWEET_VK_TAG,
+	    w, h, vk_format, bpp, (unsigned long long)t->stage_size);
+	return 0;
+}
+
+/*
+ * The staging buffer is made on the first upload or download, not with the texture: render targets and the
+ * framebuffer-fetch copy never move through the CPU, and a staging buffer as large as the image doubled their GPU
+ * memory. backboardd reached the kernel's per-process wired limit (CSF_MAX_WIRED, 1 GiB, xnu patch 0426) in run
+ * cycle-20261218T112329Z and its later texture allocations failed.
+ */
+static int
+sweet_vk_tex_stage_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
+{
+	if (t->stage != VK_NULL_HANDLE) {
+		return 0;
+	}
 	if (sweet_vk_buffer_create(vk, t->stage_size, &t->stage, &t->stage_mem, &t->stage_map) != 0) {
+		t->stage = VK_NULL_HANDLE;
+		t->stage_mem = VK_NULL_HANDLE;
+		t->stage_map = NULL;
+		smtl_log("%s: staging %ux%u (%llu bytes) failed", SWEET_VK_TAG, t->width, t->height,
+		    (unsigned long long)t->stage_size);
 		return -1;
 	}
-	smtl_log("%s: texture %ux%u vk format %d (%u bytes/pixel, staging %llu bytes)", SWEET_VK_TAG, w, h,
-	    vk_format, bpp, (unsigned long long)t->stage_size);
 	return 0;
 }
 
@@ -1666,6 +1686,9 @@ sweet_vk_tex_upload_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, const 
 	}
 	smtl_log("%s: tex_upload %ux%u enter (layout %d, bpr %u)", SWEET_VK_TAG, t->width, t->height,
 	    t->layout, bpr);
+	if (sweet_vk_tex_stage_unlocked(vk, t) != 0) {
+		return -1;
+	}
 	for (uint32_t row = 0; row < t->height; row++) {
 		memcpy((uint8_t *)t->stage_map + (VkDeviceSize)row * t->width * t->bpp,
 		    (const uint8_t *)pixels + (VkDeviceSize)row * bpr, (size_t)t->width * t->bpp);
@@ -1707,6 +1730,9 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 		return -1;
 	}
 	smtl_log("%s: tex_download %ux%u (layout %d)", SWEET_VK_TAG, t->width, t->height, t->layout);
+	if (sweet_vk_tex_stage_unlocked(vk, t) != 0) {
+		return -1;
+	}
 	cb = sweet_vk_cmd_begin(vk);
 	if (cb == VK_NULL_HANDLE) {
 		return -1;
