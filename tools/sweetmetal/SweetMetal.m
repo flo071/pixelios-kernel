@@ -1258,9 +1258,14 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		}
 		gpu_draws++;
 	}
-	/* the pass's draws were recorded into one batch (sweet_vk.c svk_batch_cb): run it before the pass counts as
-	 * done (commit handlers, the display reading an IOSurface) */
-	if (gpu_draws > 0 && sweet_vk_flush(vk) != 0) {
+	/*
+	 * the pass's draws were recorded into one batch (sweet_vk.c svk_batch_cb). A target in our own memory is read
+	 * only through this process's own calls, each of which submits the batch first, so its pass stays open and
+	 * the next pass's draws join it; commit submits what is left. One submit per pass was still ~3 ms of waiting
+	 * each, 110..135 per 2 s (SMTL_PERF, run cycle-20261218T163948Z). An IOSurface or buffer target is read by
+	 * others (the display, the app): its pass goes out now.
+	 */
+	if (gpu_draws > 0 && (target_tex == NULL || !target->owns_pixels) && sweet_vk_flush(vk) != 0) {
 		smtl_log("MTLCommandBuffer: CA pass of %u draw(s) failed on the GPU", gpu_draws);
 	}
 	if (target_tex != NULL) {
@@ -1666,6 +1671,9 @@ smtl_perf_commit(uint64_t ns)
 		}
 	}
 	(void)gpu_draws;
+	}
+	if (vk != NULL && sweet_vk_flush(vk) != 0) {	/* passes left open in the batch (runCaPass) */
+		smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
 	}
 	sweet_vk_serialize(0);
 	if (perf_t0 != 0) {
