@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <vulkan/vulkan.h>
 
+#define SWEET_VK_MAX_LEVELS 14	/* mip levels of one texture: 8192 pixels wide */
 #define SWEET_VK_CA_CX 3	/* constexpr samplers of one CA pair: variable_blur_frag_lph has three */
 
 struct sweet_vk {
@@ -85,6 +86,7 @@ struct sweet_vk {
 	PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
 	PFN_vkCmdCopyImage CmdCopyImage;
+	PFN_vkCmdBlitImage CmdBlitImage;
 	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 	PFN_vkResetCommandPool ResetCommandPool;
 	PFN_vkCmdClearColorImage CmdClearColorImage;
@@ -145,6 +147,13 @@ struct sweet_vk_tex {
 	VkImage image;
 	VkDeviceMemory mem;		/* VK_NULL_HANDLE when slab is set: the image lies in a shared slab chunk */
 	int slab;
+	/* mip levels (1 = none). With more, `view` and `fb` are level 0, `sample_view` covers every level, and a
+	 * render into level k > 0 uses lview[k]/lfb[k]; llayout holds each level's layout (layout = level 0's) */
+	uint32_t levels;
+	int llayout[SWEET_VK_MAX_LEVELS];
+	VkImageView lview[SWEET_VK_MAX_LEVELS];
+	VkFramebuffer lfb[SWEET_VK_MAX_LEVELS];
+	VkRenderPass lfb_pass[SWEET_VK_MAX_LEVELS];
 	VkImageView view;
 	VkFramebuffer fb;		/* cached for the render pass it was made for */
 	VkRenderPass fb_pass;
@@ -163,6 +172,10 @@ struct sweet_vk_tex {
  * way metal2vulkan's runtime views it (FormatEmulation::AlphaInRed: the translated modules do not convert) */
 #define SWEET_VK_ALPHA_IN_RED 0x40000000
 
+int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
+    uint32_t levels, struct sweet_vk_tex *t);
+/* fill levels 1.. of a mipmapped texture from level 0 (MTLBlitCommandEncoder generateMipmapsForTexture:) */
+int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t);
 int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
     struct sweet_vk_tex *t);
 void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t);
@@ -187,6 +200,7 @@ struct ca_draw {
 	VkPipelineLayout layout;
 	VkRenderPass pass;		/* the pass the pipeline was built for (per attachment format) */
 	struct sweet_vk_tex *target;
+	unsigned target_level;		/* the mip level drawn into (the pass's colour attachment level) */
 	int clear;			/* loadOp clear instead of load */
 	float clear_color[4];
 	int32_t viewport_x, viewport_y;

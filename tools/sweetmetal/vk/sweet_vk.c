@@ -342,6 +342,7 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(CreateSampler, "vkCreateSampler");
 	GET_DEV(CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
 	GET_DEV(CmdCopyImage, "vkCmdCopyImage");
+	GET_DEV(CmdBlitImage, "vkCmdBlitImage");
 	GET_DEV(CmdCopyBufferToImage, "vkCmdCopyBufferToImage");
 	GET_DEV(CmdPipelineBarrier, "vkCmdPipelineBarrier");
 	{
@@ -1626,31 +1627,30 @@ sweet_vk_buffer_address_unlocked(struct sweet_vk *vk, VkBuffer buf)
 /* ---- M5 textures: a VkImage plus a staging buffer ---------------------------------------------- */
 
 static void
-sweet_vk_image_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *t, int new_layout)
+sweet_vk_level_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *t, int new_layout,
+    uint32_t level, int old_layout)
 {
 	VkImageMemoryBarrier b = { 0 };
 
-	if (t->layout == new_layout) {
-		return;
-	}
 	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-	b.oldLayout = (VkImageLayout)t->layout;
+	b.oldLayout = (VkImageLayout)old_layout;
 	b.newLayout = (VkImageLayout)new_layout;
 	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.image = t->image;
 	b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	b.subresourceRange.baseMipLevel = level;
 	b.subresourceRange.levelCount = 1;
 	b.subresourceRange.layerCount = 1;
-	if (t->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+	if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
 		b.srcAccessMask = 0;
-	} else if (t->layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+	} else if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
 		b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	} else if (t->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+	} else if (old_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
 		b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-	} else if (t->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+	} else if (old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
 		b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	} else if (t->layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+	} else if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
 		b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 	}
 	if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
@@ -1664,12 +1664,38 @@ sweet_vk_image_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_
 	}
 	vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 	    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-	t->layout = new_layout;
+}
+
+/* levels [first, first + count) of t to new_layout, each from the layout it is in */
+static void
+sweet_vk_image_barrier_levels(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *t, int new_layout,
+    uint32_t first, uint32_t count)
+{
+	if (t->levels <= 1) {
+		if (first == 0 && count > 0 && t->layout != new_layout) {
+			sweet_vk_level_barrier(vk, cb, t, new_layout, 0, t->layout);
+			t->layout = new_layout;
+		}
+		return;
+	}
+	for (uint32_t l = first; l < first + count && l < t->levels; l++) {
+		if (t->llayout[l] != new_layout) {
+			sweet_vk_level_barrier(vk, cb, t, new_layout, l, t->llayout[l]);
+			t->llayout[l] = new_layout;
+		}
+	}
+	t->layout = t->llayout[0];
+}
+
+static void
+sweet_vk_image_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *t, int new_layout)
+{
+	sweet_vk_image_barrier_levels(vk, cb, t, new_layout, 0, t->levels ? t->levels : 1);
 }
 
 static int
 sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
-    struct sweet_vk_tex *t)
+    uint32_t levels, struct sweet_vk_tex *t)
 {
 	VkImageCreateInfo ici = { 0 };
 	VkMemoryRequirements req;
@@ -1686,13 +1712,27 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 	t->vk_format = vk_format;
 	t->bpp = bpp;
 	t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	{
+		/* at most the full chain of the larger side (Metal refuses more) and SWEET_VK_MAX_LEVELS */
+		uint32_t full = 1, m = w > h ? w : h;
+
+		while ((m >>= 1) != 0) {
+			full++;
+		}
+		levels = levels < 1 ? 1 : levels > full ? full : levels;
+		levels = levels > SWEET_VK_MAX_LEVELS ? SWEET_VK_MAX_LEVELS : levels;
+	}
+	t->levels = levels;
+	for (uint32_t l = 0; l < SWEET_VK_MAX_LEVELS; l++) {
+		t->llayout[l] = VK_IMAGE_LAYOUT_UNDEFINED;
+	}
 	ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	ici.imageType = VK_IMAGE_TYPE_2D;
 	ici.format = (VkFormat)vk_format;
 	ici.extent.width = w;
 	ici.extent.height = h;
 	ici.extent.depth = 1;
-	ici.mipLevels = 1;
+	ici.mipLevels = levels;
 	ici.arrayLayers = 1;
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1700,7 +1740,7 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 	    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	smtl_log("%s: tex_create %ux%u fmt %d bpp %u enter", SWEET_VK_TAG, w, h, vk_format, bpp);
+	smtl_log("%s: tex_create %ux%u fmt %d bpp %u levels %u enter", SWEET_VK_TAG, w, h, vk_format, bpp, levels);
 	r = vk->CreateImage(vk->dev, &ici, NULL, &t->image);
 	if (r != VK_SUCCESS) {
 		smtl_log("%s: vkCreateImage %ux%u fmt %d -> %d", SWEET_VK_TAG, w, h, vk_format, r);
@@ -1740,11 +1780,15 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 		return -1;
 	}
 	smtl_log("%s: tex_create view %p", SWEET_VK_TAG, t->view);
-	if (alpha_in_red) {
-		vci.components.r = VK_COMPONENT_SWIZZLE_ZERO;
-		vci.components.g = VK_COMPONENT_SWIZZLE_ZERO;
-		vci.components.b = VK_COMPONENT_SWIZZLE_ZERO;
-		vci.components.a = VK_COMPONENT_SWIZZLE_R;
+	if (alpha_in_red || levels > 1) {
+		/* the view shaders sample: every level (CA's variable blur picks its level per pixel from a mask) */
+		vci.subresourceRange.levelCount = levels;
+		if (alpha_in_red) {
+			vci.components.r = VK_COMPONENT_SWIZZLE_ZERO;
+			vci.components.g = VK_COMPONENT_SWIZZLE_ZERO;
+			vci.components.b = VK_COMPONENT_SWIZZLE_ZERO;
+			vci.components.a = VK_COMPONENT_SWIZZLE_R;
+		}
 		if (vk->CreateImageView(vk->dev, &vci, NULL, &t->sample_view) != VK_SUCCESS) {
 			t->sample_view = VK_NULL_HANDLE;
 			return -1;
@@ -1807,6 +1851,15 @@ sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 		    "vkDestroyFramebuffer");
 
 		if (df != NULL) df(vk->dev, t->fb, NULL);
+	}
+	for (uint32_t l = 1; l < SWEET_VK_MAX_LEVELS; l++) {
+		if (t->lfb[l] != VK_NULL_HANDLE) {
+			PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa, vk->instance,
+			    "vkDestroyFramebuffer");
+
+			if (df != NULL) df(vk->dev, t->lfb[l], NULL);
+		}
+		if (t->lview[l] != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->lview[l], NULL);
 	}
 	if (t->view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->view, NULL);
 	if (t->sample_view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->sample_view, NULL);
@@ -2156,6 +2209,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	VkDeviceSize vboff[8];
 	VkFramebuffer fb = VK_NULL_HANDLE;
 	VkCommandBuffer cb;
+	uint32_t lvl, lw, lh;	/* the mip level drawn and its size */
 	int ret = -1;
 
 	if (d->target == NULL || d->target->view == VK_NULL_HANDLE || d->pipeline == VK_NULL_HANDLE) {
@@ -2170,7 +2224,51 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	/* One framebuffer per target and render pass, kept until the texture goes away: CA draws the same
 	 * target many times per frame, and destroying it per draw was the first suspect for the abort after
 	 * the pass (run cycle-20261207T030905Z). */
-	if (d->target->fb == VK_NULL_HANDLE || d->target->fb_pass != d->pass) {
+	lvl = d->target_level < d->target->levels ? d->target_level : 0;
+	lw = d->target->width >> lvl ? d->target->width >> lvl : 1;
+	lh = d->target->height >> lvl ? d->target->height >> lvl : 1;
+	if (lvl > 0) {
+		/* a render into mip level lvl (CA's variable blur builds its chain with draws, one level each) */
+		struct sweet_vk_tex *tt = d->target;
+
+		if (tt->lview[lvl] == VK_NULL_HANDLE) {
+			VkImageViewCreateInfo vci = { 0 };
+
+			vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+			vci.image = tt->image;
+			vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			vci.format = (VkFormat)tt->vk_format;
+			vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			vci.subresourceRange.baseMipLevel = lvl;
+			vci.subresourceRange.levelCount = 1;
+			vci.subresourceRange.layerCount = 1;
+			if (vk->CreateImageView(vk->dev, &vci, NULL, &tt->lview[lvl]) != VK_SUCCESS) {
+				tt->lview[lvl] = VK_NULL_HANDLE;
+				return -1;
+			}
+		}
+		if (tt->lfb[lvl] == VK_NULL_HANDLE || tt->lfb_pass[lvl] != d->pass) {
+			if (tt->lfb[lvl] != VK_NULL_HANDLE) {
+				PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
+				    vk->instance, "vkDestroyFramebuffer");
+
+				if (df != NULL) df(vk->dev, tt->lfb[lvl], NULL);
+				tt->lfb[lvl] = VK_NULL_HANDLE;
+			}
+			fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+			fci.renderPass = d->pass;
+			fci.attachmentCount = 1;
+			fci.pAttachments = &tt->lview[lvl];
+			fci.width = lw;
+			fci.height = lh;
+			fci.layers = 1;
+			if (vk->CreateFramebuffer2(vk->dev, &fci, NULL, &tt->lfb[lvl]) != VK_SUCCESS) {
+				tt->lfb[lvl] = VK_NULL_HANDLE;
+				return -1;
+			}
+			tt->lfb_pass[lvl] = d->pass;
+		}
+	} else if (d->target->fb == VK_NULL_HANDLE || d->target->fb_pass != d->pass) {
 		if (d->target->fb != VK_NULL_HANDLE) {
 			PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
 			    vk->instance, "vkDestroyFramebuffer");
@@ -2190,7 +2288,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		}
 		d->target->fb_pass = d->pass;
 	}
-	fb = d->target->fb;
+	fb = lvl > 0 ? d->target->lfb[lvl] : d->target->fb;
 	if (ca_desc_pool == VK_NULL_HANDLE) {
 		VkDescriptorPoolSize sizes[3];
 		VkDescriptorPoolCreateInfo pci = { 0 };
@@ -2265,7 +2363,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 				memset(&ca_shadow, 0, sizeof(ca_shadow));
 			}
 			if (ca_shadow.image == VK_NULL_HANDLE && sweet_vk_tex_create_unlocked(vk, d->target->vk_format,
-			    d->target->bpp, sw, sh, &ca_shadow) != 0) {
+			    d->target->bpp, sw, sh, 1, &ca_shadow) != 0) {
 				memset(&ca_shadow, 0, sizeof(ca_shadow));
 				goto out;
 			}
@@ -2369,7 +2467,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		 * undefined, and with CA's small offscreen targets (76x5, 128x8, 512x32) the fragment queue faulted
 		 * right after such draws (CS fault 0x59/0x1059, cycle-20261218T090219Z and ..091035Z) and the GPU hung.
 		 */
-		uint32_t tw = d->target->width, th = d->target->height;
+		uint32_t tw = lw, th = lh;
 		uint32_t x = d->scissor_x < tw ? (uint32_t)d->scissor_x : tw, y = d->scissor_y < th ? (uint32_t)d->scissor_y : th;
 		uint32_t w = d->scissor_w ? d->scissor_w : tw, h = d->scissor_h ? d->scissor_h : th;
 		static unsigned clamp_logs;
@@ -2409,12 +2507,12 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	/* Metal's viewport is top-left origin, y down; a negative-height Vulkan viewport starts at the
 	 * bottom edge (y + h) and flips the clip-space Y. */
 	vp.x = (float)d->viewport_x;
-	vp.width = d->viewport_w ? (float)d->viewport_w : (float)d->target->width;
-	vp.height = -(float)(d->viewport_h ? d->viewport_h : d->target->height);
+	vp.width = d->viewport_w ? (float)d->viewport_w : (float)lw;
+	vp.height = -(float)(d->viewport_h ? d->viewport_h : lh);
 	vp.y = (float)d->viewport_y - vp.height;	/* = y + h */
 	vp.minDepth = 0.0f;
 	vp.maxDepth = 1.0f;
-	if (d->var && d->fetch && vk->CmdCopyImage != NULL && ca_shadow.image != VK_NULL_HANDLE) {
+	if (d->var && d->fetch && lvl == 0 && vk->CmdCopyImage != NULL && ca_shadow.image != VK_NULL_HANDLE) {
 		/* M7: framebuffer fetch reads the target as it was before this draw (each draw is its own pass) */
 		VkImageCopy ic = { 0 };
 
@@ -2433,9 +2531,14 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	for (unsigned i = 0; d->var && i < d->tex_count && i < 16; i++) {
 		if (d->tex[i] != NULL && d->tex[i] != d->target) {
 			sweet_vk_image_barrier(vk, cb, d->tex[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		} else if (d->tex[i] == d->target && d->target->levels > 1) {
+			/* the target's other levels are read while level lvl is drawn (a mip chain built by draws) */
+			sweet_vk_image_barrier_levels(vk, cb, d->target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, lvl);
+			sweet_vk_image_barrier_levels(vk, cb, d->target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, lvl + 1,
+			    d->target->levels - lvl - 1);
 		}
 	}
-	sweet_vk_image_barrier(vk, cb, d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	sweet_vk_image_barrier_levels(vk, cb, d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, lvl, 1);
 	if (d->clear) {
 		VkClearColorValue c = { { 0 } };
 		VkImageSubresourceRange range = { 0 };
@@ -2445,6 +2548,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		c.float32[2] = d->clear_color[2];
 		c.float32[3] = d->clear_color[3];
 		range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		range.baseMipLevel = lvl;
 		range.levelCount = 1;
 		range.layerCount = 1;
 		vk->CmdClearColorImage(cb, d->target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &c,
@@ -2694,10 +2798,57 @@ int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, c
 
 int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h, struct sweet_vk_tex *t)
 {
+	return sweet_vk_tex_create_levels(vk, vk_format, bpp, w, h, 1, t);
+}
+
+int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
+    uint32_t levels, struct sweet_vk_tex *t)
+{
 	int r;
 
 	svk_lock();
-	r = sweet_vk_tex_create_unlocked(vk, vk_format, bpp, w, h, t);
+	r = sweet_vk_tex_create_unlocked(vk, vk_format, bpp, w, h, levels, t);
+	svk_unlock();
+	return r;
+}
+
+/* Levels 1.. from level 0, each a linear blit of the one above (Metal's generateMipmapsForTexture:). */
+int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t)
+{
+	VkCommandBuffer cb;
+	int r = -1;
+
+	if (t == NULL || t->image == VK_NULL_HANDLE || t->levels <= 1 || vk->CmdBlitImage == NULL) {
+		return t != NULL && t->levels <= 1 ? 0 : -1;
+	}
+	svk_lock();
+	cb = sweet_vk_cmd_begin(vk);
+	if (cb != VK_NULL_HANDLE) {
+		for (uint32_t l = 1; l < t->levels; l++) {
+			VkImageBlit bl = { 0 };
+			int32_t sw = (int32_t)(t->width >> (l - 1)), sh = (int32_t)(t->height >> (l - 1));
+			int32_t dw = (int32_t)(t->width >> l), dh = (int32_t)(t->height >> l);
+
+			sweet_vk_image_barrier_levels(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, l - 1, 1);
+			sweet_vk_image_barrier_levels(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l, 1);
+			bl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			bl.srcSubresource.mipLevel = l - 1;
+			bl.srcSubresource.layerCount = 1;
+			bl.srcOffsets[1].x = sw > 0 ? sw : 1;
+			bl.srcOffsets[1].y = sh > 0 ? sh : 1;
+			bl.srcOffsets[1].z = 1;
+			bl.dstSubresource = bl.srcSubresource;
+			bl.dstSubresource.mipLevel = l;
+			bl.dstOffsets[1].x = dw > 0 ? dw : 1;
+			bl.dstOffsets[1].y = dh > 0 ? dh : 1;
+			bl.dstOffsets[1].z = 1;
+			vk->CmdBlitImage(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->image,
+			    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+		}
+		sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		r = vk->EndCommandBuffer(cb) == VK_SUCCESS && sweet_vk_cmd_submit(vk, cb) == 0 ? 0 : -1;
+		sweet_vk_cmd_free(vk, cb);
+	}
 	svk_unlock();
 	return r;
 }

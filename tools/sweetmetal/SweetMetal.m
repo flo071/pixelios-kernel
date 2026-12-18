@@ -513,6 +513,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int gpu_clean;		/* the image holds the current `pixels` */
 	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
 	unsigned surface_id;		/* M7: the IOSurface it wraps (0 = none), for the pass witness */
+	unsigned levels;		/* the descriptor's mipmapLevelCount (0 = 1) */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
@@ -642,6 +643,7 @@ struct smtl_draw {
 	struct smtl_draw *draws;	/* M5: the CA draws of this buffer (SMTL_MAX_DRAWS) */
 	unsigned draw_count;
 	int render_load;		/* the pass keeps the attachment's content (MTLLoadActionLoad) */
+	unsigned render_level;		/* the colour attachment's mip level */
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
 @end
@@ -946,6 +948,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		cd.layout = p->vk_layout;
 		cd.pass = p->vk_pass;
 		cd.target = target_tex;
+		cd.target_level = render_level;
 		cd.clear = (gpu_draws == 0 && !render_load);	/* the first draw that runs (a stub draw 0 is skipped) */
 		cd.clear_color[0] = clear_color[0];
 		cd.clear_color[1] = clear_color[1];
@@ -1250,6 +1253,10 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	[render_texture release];
 	render_texture = [att.texture retain];
 	render_load = [att loadAction] == MTLLoadActionLoad;
+	render_level = (unsigned)[att level];
+	if (render_level != 0) {
+		smtl_log("ONCE render pass into mip level %u", render_level);
+	}
 	{
 		MTLClearColor clear = att.clearColor;
 		clear_color[0] = (float)clear.red;
@@ -1594,10 +1601,17 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, cons
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
-	static int once;
+	SweetMTLTexture *t = (SweetMTLTexture *)texture;
+	struct sweet_vk_tex *g;
 
-	if (!once++) {
-		smtl_log("MTLBlitEncoder: generateMipmapsForTexture no-op (our textures are single-level)");
+	if (command == nil || ![t isKindOfClass:[SweetMTLTexture class]] || t->levels <= 1) {
+		return;
+	}
+	[t syncToGpu];
+	g = [t gpuTexture];
+	if (g == NULL || sweet_vk_tex_gen_mips(command->vk, g) != 0) {
+		smtl_log("MTLBlitEncoder: generateMipmapsForTexture %lux%lu failed", (unsigned long)t->w,
+		    (unsigned long)t->h);
 	}
 }
 
@@ -2207,8 +2221,8 @@ smtl_texture_word(NSUInteger fmt)
 		return NULL;
 	}
 	gpu_attempted = 1;
-	if (sweet_vk_tex_create(vk, vk_format | (pixel_format == 1 ? SWEET_VK_ALPHA_IN_RED : 0), bpp, (uint32_t)w,
-	    (uint32_t)h, &gpu) != 0) {
+	if (sweet_vk_tex_create_levels(vk, vk_format | (pixel_format == 1 ? SWEET_VK_ALPHA_IN_RED : 0), bpp, (uint32_t)w,
+	    (uint32_t)h, levels ? levels : 1, &gpu) != 0) {
 		smtl_log("MTLTexture: no GPU texture for %lux%lu format %lu", (unsigned long)w,
 		    (unsigned long)h, (unsigned long)pixel_format);
 		return NULL;
@@ -2253,7 +2267,7 @@ smtl_texture_word(NSUInteger fmt)
 - (NSUInteger)width { return w; }
 - (NSUInteger)height { return h; }
 - (NSUInteger)depth { return 1; }
-- (NSUInteger)mipmapLevelCount { return 1; }
+- (NSUInteger)mipmapLevelCount { return gpu_ready && gpu.levels ? gpu.levels : levels ? levels : 1; }
 - (NSUInteger)sampleCount { return 1; }
 - (NSUInteger)pixelFormat { return pixel_format; }
 - (NSUInteger)storageMode { return storage_mode; }
@@ -4066,6 +4080,14 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 			/* the descriptor's usage (ShaderRead/Write, RenderTarget): it stayed 0, so every texture said no
 			 * shader may read it, and CA never captured a backdrop (runs cycle-20261218T072808Z..081640Z) */
 			t->usage = [descriptor usage];
+			/* mip levels: CA's variable blur draws its chain into levels 1.. of one texture and reads them
+			 * by a per-pixel level; with one level its source stayed empty and the App Library's header
+			 * drew black (probe, run cycle-20261218T124557Z) */
+			t->levels = [descriptor mipmapLevelCount] > 1 ? (unsigned)[descriptor mipmapLevelCount] : 1;
+			if (t->levels > 1) {
+				smtl_log("ONCE texture %lux%lu fmt %lu with %u mip levels", (unsigned long)width,
+				    (unsigned long)height, (unsigned long)format, t->levels);
+			}
 		}
 		return t;
 	}
