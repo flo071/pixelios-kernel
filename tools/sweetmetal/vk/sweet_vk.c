@@ -392,7 +392,7 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
  * USB log drowned in the errors). A buffer of at most 256 KiB takes a slot of its power-of-two class (16 KiB up)
  * in a chunk of 64 slots; the chunk's memory is mapped once and never freed. Its VkDeviceMemory handle is not
  * handed out (mem stays VK_NULL_HANDLE): the slot is found again by the VkBuffer when it is destroyed.
- * Small textures (at most 256 KiB) take slots too, in chunks of their own memory type that are not mapped:
+ * Small textures (at most 256 KiB) take slots too, in chunks of their own memory type:
  * backboardd held 973 objects (381 MiB) after the App Library and the clock widget and every later texture
  * failed (run cycle-20261218T122921Z, the screen froze); most of them were small layer textures.
  */
@@ -407,7 +407,7 @@ struct slab_chunk {
 	uint8_t *map;
 	uint64_t used;
 };
-/* kind 0: buffers (host-visible, mapped); kind 1: images (device-local, one memory type, not mapped) */
+/* kind 0: buffers (host-visible); kind 1: images (device-local, one memory type); both mapped */
 static struct slab_chunk slab_chunk[2][SLAB_CLASSES][SLAB_CHUNKS];
 static unsigned slab_chunks[2][SLAB_CLASSES];
 static uint32_t slab_image_type = UINT32_MAX;
@@ -446,11 +446,10 @@ slab_alloc_chunk(struct sweet_vk *vk, unsigned kind, unsigned cls, uint32_t type
 		c->mem = VK_NULL_HANDLE;
 		return -1;
 	}
-	if (kind == 1) {
-		c->map = NULL;
-		c->used = 0;
-		return 0;
-	}
+	/* image chunks are mapped too, though SweetMetal never writes them: PanVK zeroes an image's CRC state at bind
+	 * through the memory's host mapping, and without one it maps the BO for the moment, which crashed backboardd
+	 * at the first slab image bound past the chunk's start (run cycle-20261218T123742Z, SIGSEGV in memset right
+	 * after tex_create; mesa src/panfrost/vulkan/panvk_image.c panvk_image_plane_bind_mem) */
 	if (vk->MapMemory(vk->dev, c->mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
 		vk->FreeMemory(vk->dev, c->mem, NULL);
 		c->mem = VK_NULL_HANDLE;
