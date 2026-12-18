@@ -40,6 +40,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <mach-o/dyld.h>
@@ -639,6 +640,42 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 static unsigned long smtl_perf_passes;	/* SMTL_PERF: CA passes that drew (see smtl_perf_commit) */
 static unsigned smtl_volatile_n;	/* purgeable textures, see smtl_purge_volatile */
 static volatile int smtl_tex_live, smtl_tex_big_live;	/* SMTL_PERF: SweetMTLTextures alive (big: >= 1 Mpx) */
+static volatile int smtl_cb_live;	/* SMTL_PERF: SweetMTLCommandBuffers alive */
+static int smtl_perf_on(void);
+
+/*
+ * SMTL_PERF: who asks for the big own-memory textures that stay alive (run cycle-20261218T191035Z: textures
+ * alive 182 -> 374, 10 -> 22 of 1 Mpx or more, none given back). The first 24 are logged with the return
+ * addresses of their callers as image+offset, to be resolved against the shared cache offline.
+ */
+static void
+smtl_big_texture_witness(unsigned long w, unsigned long h)
+{
+	static int n;
+	void *pcs[14];
+	char line[900];
+	int k, o;
+
+	if (!smtl_perf_on() || n >= 24) {
+		return;
+	}
+	n++;
+	k = backtrace(pcs, 14);
+	o = snprintf(line, sizeof(line), "perf big texture %d %lux%lu from:", n, w, h);
+	for (int i = 2; i < k && o > 0 && o < (int)sizeof(line) - 80; i++) {
+		Dl_info di;
+		const char *nm = "?";
+
+		if (dladdr(pcs[i], &di) != 0 && di.dli_fname != NULL) {
+			nm = strrchr(di.dli_fname, '/') != NULL ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+			o += snprintf(line + o, sizeof(line) - o, " %s+0x%lx", nm,
+			    (unsigned long)((uintptr_t)pcs[i] - (uintptr_t)di.dli_fbase));
+		} else {
+			o += snprintf(line + o, sizeof(line) - o, " %p", pcs[i]);
+		}
+	}
+	smtl_log("%s", line);
+}
 static unsigned long smtl_purge_calls[5], smtl_purged, smtl_purged_mib;
 static uint64_t smtl_perf_now(void);
 static int smtl_perf_draws_on(void);
@@ -1106,6 +1143,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		vk = v;
 		handlers = [[NSMutableArray alloc] init];
 		draws = calloc(SMTL_MAX_DRAWS, sizeof(*draws));
+		__sync_fetch_and_add(&smtl_cb_live, 1);
 	}
 	return self;
 }
@@ -1497,6 +1535,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 
 - (void)dealloc
 {
+	__sync_fetch_and_sub(&smtl_cb_live, 1);
 	[self releaseDraws];
 	/*
 	 * The encoders' retained state: never released before, so every render target stayed alive with its CPU mirror,
@@ -1762,7 +1801,8 @@ smtl_perf_commit(uint64_t ns)
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
 	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
-	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more)", smtl_tex_live, smtl_tex_big_live);
+	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more), command buffers alive %d", smtl_tex_live,
+	    smtl_tex_big_live, smtl_cb_live);
 	smtl_log("perf memory: %llu MiB held; purgeable calls: query %lu, non-volatile %lu, volatile %lu, empty %lu; "
 	    "%u volatile listed; purged %lu textures %lu MiB", sweet_vk_mem_held() >> 20, smtl_purge_calls[1],
 	    smtl_purge_calls[2], smtl_purge_calls[3], smtl_purge_calls[4], smtl_volatile_n, smtl_purged, smtl_purged_mib);
@@ -2953,6 +2993,7 @@ smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
 	__sync_fetch_and_add(&smtl_tex_live, 1);
 	if (w * h >= 1000000) {
 		__sync_fetch_and_add(&smtl_tex_big_live, 1);
+		smtl_big_texture_witness((unsigned long)w, (unsigned long)h);
 	}
 	gpu_attempted = gpu_ready = gpu_clean = 0;
 	pixels = calloc(w * h, bpp);
