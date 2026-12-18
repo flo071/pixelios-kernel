@@ -302,6 +302,7 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV(BindBufferMemory, "vkBindBufferMemory");
 	GET_DEV(MapMemory, "vkMapMemory");
 	GET_DEV(UnmapMemory, "vkUnmapMemory");
+	GET_DEV(InvalidateMappedMemoryRanges, "vkInvalidateMappedMemoryRanges");
 	mem_real_alloc = vk->AllocateMemory;
 	mem_real_free = vk->FreeMemory;
 	vk->AllocateMemory = mem_count_alloc;
@@ -675,11 +676,48 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 	return r;
 }
 
+/*
+ * CA draws batched into one command buffer: each draw was its own submit followed by vkQueueWaitIdle, 200..600
+ * per 2 s and 0.3..1.0 s of them while animating (SMTL_PERF, runs cycle-20261218T161047Z and T161915Z). The draws
+ * of a pass now go into svk_batch_cb and are submitted together when anything else needs the queue or the command
+ * pool: any other entry point (svk_lock flushes), sweet_vk_cmd_begin_unlocked (it resets the whole pool), and
+ * the points in ca_draw that destroy or reset what recorded draws still use (framebuffers, the descriptor pool, the
+ * framebuffer-fetch copy). The order of commands on the queue is unchanged, so are the layout transitions.
+ */
+static int sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb);
+static struct sweet_vk *svk_batch_vk;
+static VkCommandBuffer svk_batch_cb = VK_NULL_HANDLE;
+static unsigned svk_batch_draws;
+
+static int
+svk_batch_flush_unlocked(void)
+{
+	VkCommandBuffer cb = svk_batch_cb;
+	struct sweet_vk *vk = svk_batch_vk;
+	unsigned n = svk_batch_draws;
+
+	if (cb == VK_NULL_HANDLE) {
+		return 0;
+	}
+	svk_batch_cb = VK_NULL_HANDLE;
+	svk_batch_draws = 0;
+	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit_unlocked(vk, cb) != 0) {
+		smtl_log("%s: batch of %u draw(s) failed to submit", SWEET_VK_TAG, n);
+		return -1;
+	}
+	return 0;
+}
+
 static VkCommandBuffer
 sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk)
 {
 	VkCommandBufferBeginInfo bi = { 0 };
-	VkCommandBuffer cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
+	VkCommandBuffer cb;
+
+	if (svk_batch_cb != VK_NULL_HANDLE) {
+		(void)svk_batch_flush_unlocked();	/* the pool reset below would discard the batch */
+	}
+	cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
 
 	/*
 	 * Reuse the pre-allocated command buffers and reset the whole pool: allocating/freeing one buffer per frame
@@ -1862,6 +1900,86 @@ sweet_vk_tex_stage_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	return 0;
 }
 
+/*
+ * Read-back staging in CPU-cached memory. stage_shared is host-visible coherent memory without the CPU cache:
+ * reading a 10.5 MB screen back out of it took ~25 ms (~400 MB/s, SMTL_PERF run cycle-20261218T161915Z). Vulkan
+ * 1.x spec, "Memory Heaps": HOST_CACHED memory is cached on the host; when it is not also HOST_COHERENT, device
+ * writes become visible to the host only after vkInvalidateMappedMemoryRanges. No cached type: stage_shared.
+ */
+static struct {
+	VkBuffer buf;
+	VkDeviceMemory mem;
+	void *map;
+	VkDeviceSize size;
+	int coherent;
+	int unavailable;
+} stage_read;
+
+static int
+sweet_vk_read_stage_unlocked(struct sweet_vk *vk, VkDeviceSize need)
+{
+	VkDeviceSize want = (need + 0xFFFFF) & ~(VkDeviceSize)0xFFFFF;
+	VkBufferCreateInfo bci = { 0 };
+	VkMemoryRequirements req;
+	VkMemoryAllocateInfo mai = { 0 };
+	uint32_t type;
+
+	if (stage_read.unavailable) {
+		return -1;
+	}
+	if (stage_read.buf != VK_NULL_HANDLE && stage_read.size >= need) {
+		return 0;
+	}
+	if (stage_read.buf != VK_NULL_HANDLE) {
+		vk->DestroyBuffer(vk->dev, stage_read.buf, NULL);
+		vk->FreeMemory(vk->dev, stage_read.mem, NULL);
+		stage_read.buf = VK_NULL_HANDLE;
+		stage_read.mem = VK_NULL_HANDLE;
+		stage_read.size = 0;
+	}
+	bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	bci.size = want;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vk->CreateBuffer(vk->dev, &bci, NULL, &stage_read.buf) != VK_SUCCESS) {
+		stage_read.buf = VK_NULL_HANDLE;
+		return -1;
+	}
+	vk->GetBufferMemoryRequirements(vk->dev, stage_read.buf, &req);
+	stage_read.coherent = 1;
+	if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+	    VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &type) != 0) {
+		stage_read.coherent = 0;
+		if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		    VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &type) != 0) {
+			smtl_log("%s: no host-cached memory type, read-backs stay uncached", SWEET_VK_TAG);
+			vk->DestroyBuffer(vk->dev, stage_read.buf, NULL);
+			stage_read.buf = VK_NULL_HANDLE;
+			stage_read.unavailable = 1;
+			return -1;
+		}
+	}
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = req.size;
+	mai.memoryTypeIndex = type;
+	if (vk->AllocateMemory(vk->dev, &mai, NULL, &stage_read.mem) != VK_SUCCESS ||
+	    vk->BindBufferMemory(vk->dev, stage_read.buf, stage_read.mem, 0) != VK_SUCCESS ||
+	    vk->MapMemory(vk->dev, stage_read.mem, 0, VK_WHOLE_SIZE, 0, &stage_read.map) != VK_SUCCESS) {
+		smtl_log("%s: cached read staging (%llu bytes) failed", SWEET_VK_TAG, (unsigned long long)want);
+		vk->DestroyBuffer(vk->dev, stage_read.buf, NULL);
+		if (stage_read.mem != VK_NULL_HANDLE) {
+			vk->FreeMemory(vk->dev, stage_read.mem, NULL);
+		}
+		stage_read.buf = VK_NULL_HANDLE;
+		stage_read.mem = VK_NULL_HANDLE;
+		return -1;
+	}
+	stage_read.size = want;
+	smtl_log("%s: cached read staging now %llu bytes (memory type %u, %s)", SWEET_VK_TAG,
+	    (unsigned long long)want, type, stage_read.coherent ? "coherent" : "invalidated after each copy");
+	return 0;
+}
+
 static void
 sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 {
@@ -1942,12 +2060,14 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 {
 	VkBufferImageCopy region = { 0 };
 	VkCommandBuffer cb;
+	int cached;
 
 	if (pixels == NULL || bpr < t->width * t->bpp) {
 		return -1;
 	}
 	smtl_log("%s: tex_download %ux%u (layout %d)", SWEET_VK_TAG, t->width, t->height, t->layout);
-	if (sweet_vk_tex_stage_unlocked(vk, t) != 0) {
+	cached = sweet_vk_read_stage_unlocked(vk, (VkDeviceSize)t->width * t->height * t->bpp) == 0;
+	if (!cached && sweet_vk_tex_stage_unlocked(vk, t) != 0) {
 		return -1;
 	}
 	cb = sweet_vk_cmd_begin(vk);
@@ -1961,16 +2081,39 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 	region.imageExtent.height = t->height;
 	region.imageExtent.depth = 1;
 	vk->CmdCopyImageToBuffer(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-	    stage_shared.buf, 1, &region);
+	    cached ? stage_read.buf : stage_shared.buf, 1, &region);
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	if (cached) {
+		/* make the transfer write available to the host before vkQueueWaitIdle returns (spec, "Host
+		 * Write Ordering" / "Memory Dependencies": host reads need a dependency with VK_ACCESS_HOST_READ) */
+		VkMemoryBarrier mb = { 0 };
+
+		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+		    NULL, 0, NULL);
+	}
 	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cb) != 0) {
 		sweet_vk_cmd_free(vk, cb);
 		return -1;
 	}
 	sweet_vk_cmd_free(vk, cb);
+	if (cached && !stage_read.coherent) {
+		VkMappedMemoryRange range = { 0 };
+
+		range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+		range.memory = stage_read.mem;
+		range.size = VK_WHOLE_SIZE;
+		(void)vk->InvalidateMappedMemoryRanges(vk->dev, 1, &range);
+	}
+	if ((size_t)bpr == (size_t)t->width * t->bpp) {
+		memcpy(pixels, cached ? stage_read.map : stage_shared.map, (size_t)bpr * t->height);
+		return 0;
+	}
 	for (uint32_t row = 0; row < t->height; row++) {
 		memcpy((uint8_t *)pixels + (VkDeviceSize)row * bpr,
-		    (const uint8_t *)stage_shared.map + (VkDeviceSize)row * t->width * t->bpp,
+		    (const uint8_t *)(cached ? stage_read.map : stage_shared.map) + (VkDeviceSize)row * t->width * t->bpp,
 		    (size_t)t->width * t->bpp);
 	}
 	return 0;
@@ -2310,6 +2453,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 				PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
 				    vk->instance, "vkDestroyFramebuffer");
 
+				(void)svk_batch_flush_unlocked();	/* recorded draws may still use it */
 				if (df != NULL) df(vk->dev, tt->lfb[lvl], NULL);
 				tt->lfb[lvl] = VK_NULL_HANDLE;
 			}
@@ -2331,6 +2475,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
 			    vk->instance, "vkDestroyFramebuffer");
 
+			(void)svk_batch_flush_unlocked();	/* recorded draws may still use it */
 			if (df != NULL) df(vk->dev, d->target->fb, NULL);
 			d->target->fb = VK_NULL_HANDLE;
 		}
@@ -2373,6 +2518,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		PFN_vkResetDescriptorPool rp = (PFN_vkResetDescriptorPool)vk_get(vk->gipa, vk->instance,
 		    "vkResetDescriptorPool");
 
+		(void)svk_batch_flush_unlocked();	/* the reset frees the sets recorded draws use */
 		if (rp == NULL || rp(vk->dev, ca_desc_pool, 0) != VK_SUCCESS ||
 		    vk->AllocateDescriptorSets(vk->dev, &ai, &set) != VK_SUCCESS) {
 			goto out;
@@ -2417,6 +2563,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 					sw = ca_shadow.width > sw ? ca_shadow.width : sw;
 					sh = ca_shadow.height > sh ? ca_shadow.height : sh;
 				}
+				(void)svk_batch_flush_unlocked();
 				sweet_vk_tex_destroy_unlocked(vk, &ca_shadow);
 				memset(&ca_shadow, 0, sizeof(ca_shadow));
 			}
@@ -2506,7 +2653,12 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	smtl_log("%s: ca_draw descriptor set %p (%u textures)", SWEET_VK_TAG, set, d->tex_count);
 	}
 
-	cb = sweet_vk_cmd_begin(vk);
+	if (svk_batch_cb == VK_NULL_HANDLE) {
+		svk_batch_cb = sweet_vk_cmd_begin_unlocked(vk);
+		svk_batch_vk = vk;
+		svk_batch_draws = 0;
+	}
+	cb = svk_batch_cb;
 	if (cb == VK_NULL_HANDLE) {
 		goto out;
 	}
@@ -2548,9 +2700,8 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 				    (unsigned)d->viewport_h, tw, th);
 			}
 			/* nothing of the target is drawn: the draw succeeds without a submit (returning an error here
-			 * made the encoder drop every later draw of the pass: frames flickered, run cycle-20261218T092049Z) */
-			vk->EndCommandBuffer(cb);
-			sweet_vk_cmd_free(vk, cb);
+			 * made the encoder drop every later draw of the pass: frames flickered, run cycle-20261218T092049Z);
+			 * nothing was recorded into the batch yet */
 			ret = 0;
 			goto out;
 		}
@@ -2640,12 +2791,20 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		vk->CmdDraw(cb, d->vertex_count, 1, 0, 0);
 	}
 	vk->CmdEndRenderPass(cb);
-	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit(vk, cb) != 0) {
-		sweet_vk_cmd_free(vk, cb);
-		goto out;
+	svk_batch_draws++;
+	{
+		static int nobatch = -1;
+
+		if (nobatch < 0) {
+			const char *e = getenv("SMTL_VK_NOBATCH");	/* A/B switch: one submit per draw as before */
+
+			nobatch = e != NULL && *e != '0';
+		}
+		if (nobatch && svk_batch_flush_unlocked() != 0) {
+			goto out;
+		}
 	}
-	sweet_vk_cmd_free(vk, cb);
-	smtl_log("%s: ca_draw submitted", SWEET_VK_TAG);
+	smtl_log("%s: ca_draw recorded", SWEET_VK_TAG);
 	ret = 0;
 out:
 	return ret;
@@ -2711,11 +2870,23 @@ svk_lock_init(void)
 	pthread_mutexattr_destroy(&a);
 }
 
+/* take the lock and leave a batch of recorded draws open (sweet_vk_ca_draw adds to it) */
 static void
-svk_lock(void)
+svk_lock_keep(void)
 {
 	pthread_once(&svk_once, svk_lock_init);
 	pthread_mutex_lock(&svk_mtx);
+}
+
+/* take the lock and submit the open batch first: every other entry point uses the queue, the pool or objects
+ * the batch records */
+static void
+svk_lock(void)
+{
+	svk_lock_keep();
+	if (svk_batch_cb != VK_NULL_HANDLE) {
+		(void)svk_batch_flush_unlocked();
+	}
 }
 
 static void
@@ -2982,9 +3153,20 @@ int sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, 
 	return r;
 }
 
+int sweet_vk_flush(struct sweet_vk *vk)
+{
+	int r;
+
+	(void)vk;
+	svk_lock_keep();
+	r = svk_batch_flush_unlocked();
+	svk_unlock();
+	return r;
+}
+
 void sweet_vk_perf_take(struct sweet_vk_perf *out)
 {
-	svk_lock();
+	svk_lock_keep();
 	*out = svk_perf;
 	memset(&svk_perf, 0, sizeof(svk_perf));
 	svk_unlock();
@@ -2994,7 +3176,7 @@ int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 {
 	int r;
 
-	svk_lock();
+	svk_lock_keep();
 	{
 		uint64_t t0 = svk_now_ns();
 

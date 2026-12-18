@@ -1244,6 +1244,11 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		smtl_watch_draw(vk, &cd, i, p);
 		gpu_draws++;
 	}
+	/* the pass's draws were recorded into one batch (sweet_vk.c svk_batch_cb): run it before the pass counts as
+	 * done (commit handlers, the display reading an IOSurface) */
+	if (gpu_draws > 0 && sweet_vk_flush(vk) != 0) {
+		smtl_log("MTLCommandBuffer: CA pass of %u draw(s) failed on the GPU", gpu_draws);
+	}
 	if (target_tex != NULL) {
 		/* after the pass the VkImage holds the frame: mark it current so syncFromGpu copies it back. A pass
 		 * that clears instead of loading never called syncToGpu, so gpu_clean stayed 0 and the CPU mirror
