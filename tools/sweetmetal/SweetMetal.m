@@ -40,6 +40,8 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
+#include <mach-o/dyld.h>
+#include <stdatomic.h>
 
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
@@ -4678,12 +4680,171 @@ smtl_capture_stdio(void)
 	smtl_log("stdout/stderr captured for CA_PRINT_*");
 }
 
+/*
+ * CA vtable probe (SMTL_CA_VTHOOK=1, backboardd only): logs which virtual methods of QuartzCore's
+ * CA::OGL::MetalContext the CA renderer calls, so a run shows whether the blur path (capture_backdrop ->
+ * create_surface, GaussianBlurFilter::render -> blur_surface) is reached and what MetalContext::get answers.
+ * It patches only the vtable (data, made a private copy with VM_PROT_COPY), never code. The addresses are from
+ * the iOS 16.6 (20H392) shared cache's symbol table (~/pixelios-artifacts/dsc-20H392, __ZTVN2CA3OGL12MetalContextE
+ * at 0x1d5b2ffd8, 129 slots up to 0x400; slot 0xa0 MetalContext::get 0x1882f1394, 0x248 create_surface 0x18830cb4c,
+ * 0x310 blur_surface 0x18834d3b8); the probe checks slot 0xa0 and gives up on any other cache.
+ */
+#define SMTL_VT_ADDR 0x1d5b2ffe8ull		/* vtable symbol + 0x10 (offset-to-top, typeinfo) */
+#define SMTL_VT_SLOTS 129
+#define SMTL_VT_GET_ADDR 0x1882f1394ull
+static uintptr_t smtl_vt_orig[SMTL_VT_SLOTS];
+static _Atomic unsigned smtl_vt_count[SMTL_VT_SLOTS];
+extern char smtl_vt_thunks[];
+
+__asm__(
+    ".text\n"
+    ".p2align 2\n"
+    "_smtl_vt_common:\n"
+    "	sub sp, sp, #0xe0\n"
+    "	stp x0, x1, [sp, #0x00]\n"
+    "	stp x2, x3, [sp, #0x10]\n"
+    "	stp x4, x5, [sp, #0x20]\n"
+    "	stp x6, x7, [sp, #0x30]\n"
+    "	stp x8, x30, [sp, #0x40]\n"
+    "	stp q0, q1, [sp, #0x60]\n"
+    "	stp q2, q3, [sp, #0x80]\n"
+    "	stp q4, q5, [sp, #0xa0]\n"
+    "	stp q6, q7, [sp, #0xc0]\n"
+    "	mov x0, x16\n"
+    "	bl _smtl_vt_note\n"
+    "	mov x16, x0\n"
+    "	ldp q6, q7, [sp, #0xc0]\n"
+    "	ldp q4, q5, [sp, #0xa0]\n"
+    "	ldp q2, q3, [sp, #0x80]\n"
+    "	ldp q0, q1, [sp, #0x60]\n"
+    "	ldp x8, x30, [sp, #0x40]\n"
+    "	ldp x6, x7, [sp, #0x30]\n"
+    "	ldp x4, x5, [sp, #0x20]\n"
+    "	ldp x2, x3, [sp, #0x10]\n"
+    "	ldp x0, x1, [sp, #0x00]\n"
+    "	add sp, sp, #0xe0\n"
+    "	br x16\n"
+    ".p2align 3\n"
+    ".globl _smtl_vt_thunks\n"
+    "_smtl_vt_thunks:\n"
+    ".set smtl_i, 0\n"
+    ".rept 129\n"
+    "	mov x16, #smtl_i\n"
+    "	b _smtl_vt_common\n"
+    ".set smtl_i, smtl_i + 1\n"
+    ".endr\n");
+
+__attribute__((used)) uintptr_t
+smtl_vt_note(unsigned slot)
+{
+	unsigned n = atomic_fetch_add(&smtl_vt_count[slot], 1) + 1;
+
+	if (n == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 || n == 100000) {
+		smtl_log("vt slot 0x%x call %u", slot * 8, n);
+	}
+	return smtl_vt_orig[slot];
+}
+
+static unsigned long
+smtl_vt_get(void *ctx, unsigned prop)
+{
+	static _Atomic unsigned char seen[256][4];
+	static _Atomic unsigned other;
+	unsigned long r = ((unsigned long (*)(void *, unsigned))smtl_vt_orig[0xa0 / 8])(ctx, prop);
+	unsigned v = (unsigned)(r & 0xff);
+
+	if (prop < 256 && v < 4) {
+		if (atomic_exchange(&seen[prop][v], 1) == 0) {
+			smtl_log("vt get(0x%x) = %lu (0x%lx)", prop, (unsigned long)v, r);
+		}
+	} else if (atomic_fetch_add(&other, 1) < 64) {
+		smtl_log("vt get(0x%x) = 0x%lx", prop, r);
+	}
+	return r;
+}
+
+static void *
+smtl_vt_create_surface(void *ctx, int type, const int32_t *b, unsigned flags)
+{
+	static _Atomic unsigned n;
+	void *r = ((void *(*)(void *, int, const int32_t *, unsigned))smtl_vt_orig[0x248 / 8])(ctx, type, b, flags);
+
+	if (atomic_fetch_add(&n, 1) < 200) {
+		smtl_log("vt create_surface type %d [%d %d %d %d] flags 0x%x -> %p", type, b[0], b[1], b[2], b[3], flags, r);
+	}
+	return r;
+}
+
+static void
+smtl_vt_blur_surface(void *ctx, float r, void *surf, float f2, const float *params, float *out)
+{
+	static _Atomic unsigned n;
+
+	if (atomic_fetch_add(&n, 1) < 200) {
+		smtl_log("vt blur_surface r %.2f f2 %.2f surf %p params %.2f %.2f mode %d", r, f2, surf,
+		    params[0], params[1], ((const int *)params)[10]);
+	}
+	((void (*)(void *, float, void *, float, const float *, float *))smtl_vt_orig[0x310 / 8])(ctx, r, surf, f2,
+	    params, out);
+}
+
+static void
+smtl_ca_vthook(void)
+{
+	uintptr_t slide = 0;
+	int found = 0;
+
+	if (getenv("SMTL_CA_VTHOOK") == NULL || strcmp(getprogname(), "backboardd") != 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *name = _dyld_get_image_name(i);
+
+		if (name != NULL && strstr(name, "/QuartzCore.framework/QuartzCore") != NULL) {
+			slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+			found = 1;
+			break;
+		}
+	}
+	if (!found) {
+		smtl_log("vthook: QuartzCore not loaded");
+		return;
+	}
+	uintptr_t *vt = (uintptr_t *)(SMTL_VT_ADDR + slide);
+
+	if (vt[0xa0 / 8] != SMTL_VT_GET_ADDR + slide) {
+		smtl_log("vthook: slot 0xa0 is 0x%lx, not MetalContext::get 0x%llx (other cache?), off",
+		    (unsigned long)vt[0xa0 / 8], SMTL_VT_GET_ADDR + slide);
+		return;
+	}
+	memcpy(smtl_vt_orig, vt, sizeof(smtl_vt_orig));
+	vm_address_t page = (vm_address_t)vt & ~(vm_address_t)vm_page_mask;
+	vm_size_t len = ((vm_address_t)(vt + SMTL_VT_SLOTS) - page + vm_page_mask) & ~(vm_size_t)vm_page_mask;
+	kern_return_t kr = vm_protect(mach_task_self(), page, len, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+
+	if (kr != KERN_SUCCESS) {
+		smtl_log("vthook: vm_protect %d, off", kr);
+		return;
+	}
+	for (unsigned s = 0; s < SMTL_VT_SLOTS; s++) {
+		if (smtl_vt_orig[s] != 0) {
+			vt[s] = (uintptr_t)(smtl_vt_thunks + 8 * s);
+		}
+	}
+	vt[0xa0 / 8] = (uintptr_t)smtl_vt_get;
+	vt[0x248 / 8] = (uintptr_t)smtl_vt_create_surface;
+	vt[0x310 / 8] = (uintptr_t)smtl_vt_blur_surface;
+	vm_protect(mach_task_self(), page, len, FALSE, VM_PROT_READ);
+	smtl_log("vthook: MetalContext vtable hooked (slide 0x%lx)", (unsigned long)slide);
+}
+
 __attribute__((constructor)) static void
 sweet_metal_register(void)
 {
 	Class dev = sweet_make_device_class();
 
 	smtl_capture_stdio();
+	smtl_ca_vthook();
 
 	if (smtl_trace_wanted()) {
 		static const char *names[] = { "SweetMTLBuffer", "SweetMTLQueue", "SweetMTLCommandBuffer", "SweetMTLBlitEncoder",
