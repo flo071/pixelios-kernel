@@ -47,6 +47,7 @@
 #include "vk/sweet_vk.h"
 static void smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, const char *fname);
 static void smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id pipeline);
+static void smtl_redscan(const uint8_t *pixels, size_t bpr, unsigned w, unsigned h);
 #include "sweet_m3_spv.h"
 #include "sweet_m4_spv.h"
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
@@ -1082,6 +1083,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		}
 		[target syncFromGpu];
 	}
+	if (gpu_draws > 0 && target->bpp == 4 && render_level == 0) {
+		smtl_redscan(target->pixels, target->bpr, (unsigned)target->w, (unsigned)target->h);
+	}
 	if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->app && target->pixels != NULL &&
 	    target->bpp == 4) {
 		/* M6 witness: how much of the target the app's draws covered (alpha != 0), and its centre row's
@@ -1503,12 +1507,17 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, cons
  * bound textures): which draw paints the red corners of the Control Center sliders (photo of run
  * cycle-20261218T135020Z: bottom right of both sliders, top in an earlier boot). First 3000 changes. */
 #define SMTL_WATCH_MAX 8
+static int smtl_watch_npts = -1;
+static unsigned smtl_watch_x[SMTL_WATCH_MAX], smtl_watch_y[SMTL_WATCH_MAX];
+static uint8_t smtl_watch_last[SMTL_WATCH_MAX][4];
+#define npts smtl_watch_npts
+#define wx smtl_watch_x
+#define wy smtl_watch_y
+#define last smtl_watch_last
 static void
 smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id pipeline)
 {
-	static int npts = -1;
-	static unsigned wx[SMTL_WATCH_MAX], wy[SMTL_WATCH_MAX], count;
-	static uint8_t last[SMTL_WATCH_MAX][4];
+	static unsigned count;
 	SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)pipeline;
 
 	if (npts < 0) {
@@ -1580,6 +1589,88 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 		memcpy(last[k], px, 4);
 	}
 }
+
+/* SMTL_CA_REDSCAN=x0:y0:x1:y1 (diagnostic): after each CA pass into a screen-sized target, at most every 500 ms,
+ * look for opaque pure red (R > 200, G and B < 60) in that rectangle of the CPU mirror, log the red pixels' count
+ * and bounding box when it changes, and move the SMTL_CA_WATCH points onto up to 8 red pixels at least 24 pixels
+ * apart: the red corners of the Control Center sliders move between boots and the photo-derived points missed
+ * them (run cycle-20261218T144806Z). */
+static void
+smtl_redscan(const uint8_t *pixels, size_t bpr, unsigned w, unsigned h)
+{
+	static int on = -1;
+	static unsigned rx0, ry0, rx1, ry1, scans;
+	static unsigned long lastn = ~0ul;
+	static uint64_t lastt;
+	unsigned long n = 0;
+	unsigned bx0 = ~0u, by0 = ~0u, bx1 = 0, by1 = 0, found = 0, fx[SMTL_WATCH_MAX], fy[SMTL_WATCH_MAX];
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_CA_REDSCAN");
+
+		on = e != NULL && sscanf(e, "%u%*[^0-9]%u%*[^0-9]%u%*[^0-9]%u", &rx0, &ry0, &rx1, &ry1) == 4;
+		smtl_log("redscan: %s (%u,%u)-(%u,%u)", on ? "on" : "off", rx0, ry0, rx1, ry1);
+	}
+	if (!on || pixels == NULL || w < 1000 || h < 2000 || now - lastt < 500000000ull || scans >= 2000) {
+		return;
+	}
+	lastt = now;
+	scans++;
+	for (unsigned y = ry0; y < ry1 && y < h; y++) {
+		const uint8_t *row = pixels + (size_t)y * bpr;
+
+		for (unsigned x = rx0; x < rx1 && x < w; x++) {
+			const uint8_t *px = row + (size_t)x * 4;	/* BGRA */
+			int near = 0;
+
+			if (!(px[2] > 200 && px[1] < 60 && px[0] < 60 && px[3] > 200)) {
+				continue;
+			}
+			n++;
+			bx0 = x < bx0 ? x : bx0;
+			by0 = y < by0 ? y : by0;
+			bx1 = x > bx1 ? x : bx1;
+			by1 = y > by1 ? y : by1;
+			for (unsigned k = 0; k < found; k++) {
+				near |= (x > fx[k] ? x - fx[k] : fx[k] - x) < 24 && (y > fy[k] ? y - fy[k] : fy[k] - y) < 24;
+			}
+			if (!near && found < SMTL_WATCH_MAX) {
+				fx[found] = x;
+				fy[found] = y;
+				found++;
+			}
+		}
+	}
+	if (n == lastn) {
+		return;
+	}
+	lastn = n;
+	{
+		char line[384];
+		size_t o = (size_t)snprintf(line, sizeof(line), "redscan %u: %lu red px", scans, n);
+
+		if (n > 0) {
+			o += (size_t)snprintf(line + o, sizeof(line) - o, " in (%u,%u)-(%u,%u), watch", bx0, by0, bx1, by1);
+			for (unsigned k = 0; k < found && o < sizeof(line) - 16; k++) {
+				o += (size_t)snprintf(line + o, sizeof(line) - o, " %u:%u", fx[k], fy[k]);
+			}
+		}
+		smtl_log("%s", line);
+	}
+	if (found > 0) {
+		npts = (int)found;
+		for (unsigned k = 0; k < found; k++) {
+			wx[k] = fx[k];
+			wy[k] = fy[k];
+			memset(last[k], 0, 4);
+		}
+	}
+}
+#undef npts
+#undef wx
+#undef wy
+#undef last
 
 @implementation SweetMTLBlitEncoder
 
