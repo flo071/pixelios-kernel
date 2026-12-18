@@ -27,6 +27,7 @@
  * window server, which is why stage M0 must not reach it.
  */
 #include <libkern/OSCacheControl.h>
+#include <mach-o/loader.h>
 #import <Foundation/Foundation.h>
 #include <os/lock.h>
 #import <IOSurface/IOSurfaceRef.h>
@@ -1556,6 +1557,20 @@ smtl_perf_on(void)
 
 		on = e != NULL && *e != '0';
 		smtl_log("perf: %s", on ? "on" : "off");
+		if (on) {
+			/* load addresses of the images outside the dyld shared cache (SweetMetal, the Vulkan driver, the DRM
+			 * emulation), so that the kernel PC sampler's rows (boot-arg sweetpcsamp, xnu patch 0263) can be
+			 * symbolised with llvm-nm of those files */
+			for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+				const struct mach_header *mh = _dyld_get_image_header(i);
+				const char *name = _dyld_get_image_name(i);
+
+				if (mh != NULL && name != NULL && !(mh->flags & MH_DYLIB_IN_CACHE)) {
+					smtl_log("perf image %p slide %#lx %s", (const void *)mh, (unsigned long)_dyld_get_image_vmaddr_slide(i),
+					    name);
+				}
+			}
+		}
 	}
 	return on;
 }
