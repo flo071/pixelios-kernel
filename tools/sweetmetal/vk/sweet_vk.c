@@ -133,6 +133,11 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 				vk->max_wg[i] = props.limits.maxComputeWorkGroupSize[i];
 			}
 			vk->max_dim2d = props.limits.maxImageDimension2D;
+			vk->max_color_att = props.limits.maxColorAttachments;
+			vk->max_stage_images = props.limits.maxPerStageDescriptorSampledImages;
+			vk->max_stage_samplers = props.limits.maxPerStageDescriptorSamplers;
+			smtl_log("%s: maxColorAttachments %u maxPerStageDescriptorSampledImages %u maxPerStageDescriptorSamplers %u",
+			    SWEET_VK_TAG, vk->max_color_att, vk->max_stage_images, vk->max_stage_samplers);
 			smtl_log("%s: %s api %u.%u.%u driver %#x vulkan12 %d maxImageDimension2D %u", SWEET_VK_TAG, props.deviceName,
 			    VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
 			    VK_VERSION_PATCH(props.apiVersion), props.driverVersion,

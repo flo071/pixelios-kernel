@@ -30,6 +30,9 @@ struct sweet_vk {
 	int f12_checked;
 	uint32_t max_wg[3];		/* VkPhysicalDeviceLimits maxComputeWorkGroupSize (Metal maxThreadsPerThreadgroup) */
 	uint32_t max_dim2d;		/* VkPhysicalDeviceLimits maxImageDimension2D (Metal maxTextureWidth2D/Height2D) */
+	uint32_t max_color_att;		/* VkPhysicalDeviceLimits maxColorAttachments (Metal maxColorAttachments) */
+	uint32_t max_stage_images;	/* maxPerStageDescriptorSampledImages (Metal maxFragmentTextures) */
+	uint32_t max_stage_samplers;	/* maxPerStageDescriptorSamplers (Metal maxFragmentSamplers) */
 #define SWEET_VK_CMDS 4
 	VkCommandBuffer cmds[SWEET_VK_CMDS];	/* reused: allocating per frame grew the shim mapping arena (M4 panel runs) */
 	unsigned cmd_next;

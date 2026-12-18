@@ -3802,12 +3802,24 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 
 - (NSUInteger)maxFragmentTextures
 {
-	return 0;
+	/*
+	 * PanVK's maxPerStageDescriptorSampledImages. Was 0 (M0 placeholder); CA::OGL::new_metal_context stores it at
+	 * ctx+0xa18 (20H392 QuartzCore 0x188488710).
+	 */
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	return vk != NULL ? vk->max_stage_images : 0;
 }
 
 - (NSUInteger)maxFragmentSamplers
 {
-	return 0;
+	/*
+	 * PanVK's maxPerStageDescriptorSamplers. Was 0 (M0 placeholder); CA::OGL::new_metal_context stores it (or
+	 * maxFragmentTextures, whichever it picks) at ctx+0xa18 (20H392 QuartzCore 0x188488718).
+	 */
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	return vk != NULL ? vk->max_stage_samplers : 0;
 }
 
 - (NSUInteger)maxTextureWidth2D
@@ -3836,7 +3848,15 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 
 - (NSUInteger)maxColorAttachments
 {
-	return 0;
+	/*
+	 * PanVK's maxColorAttachments. Was 0 (M0 placeholder): CA::OGL::new_metal_context stores min(maxColorAttachments, 3)
+	 * at ctx+0xa38 and MetalContext::create_surface refuses every surface type above it, so with 0 each offscreen
+	 * surface failed (SMTL_CA_VTHOOK run cycle-20261218T084713Z: create_surface type 1 ... -> 0x0, every call) and CA
+	 * had no backdrop buffer, no blur and no offscreen passes (20H392 QuartzCore 0x188488738..0x188488758, 0x18830cba4).
+	 */
+	struct sweet_vk *vk = sweet_device_vk(self);
+
+	return vk != NULL ? vk->max_color_att : 0;
 }
 
 /* M0 creates nothing. Each of these logs once so the next stage knows the call order. */
