@@ -193,6 +193,9 @@ int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32
     struct sweet_vk_tex *t);
 void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t);
 int sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr);
+/* the rectangle x,y w*h of level 0 only, into `pixels` laid out as the whole image (rows `bpr` apart) */
+int sweet_vk_tex_download_rect(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint32_t w,
+    uint32_t h, void *pixels, unsigned bpr);
 int sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr);
 
 /* M5: one CA draw with its own vertex layout and dynamic viewport/scissor. */

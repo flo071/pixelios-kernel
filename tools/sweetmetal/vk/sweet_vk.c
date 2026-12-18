@@ -2100,14 +2100,19 @@ sweet_vk_tex_upload_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, const 
 	return 0;
 }
 
+/* Read the rectangle x,y w*h of level 0 back into `pixels` (the whole image's rows, `bpr` apart). */
 static int
-sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr)
+sweet_vk_tex_download_rect_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint32_t w,
+    uint32_t h, void *pixels, unsigned bpr)
 {
 	VkBufferImageCopy region = { 0 };
 	VkCommandBuffer cb;
 	int cached;
+	const uint8_t *src;
+	size_t row_bytes;
 
-	if (pixels == NULL || bpr < t->width * t->bpp) {
+	if (pixels == NULL || bpr < t->width * t->bpp || w == 0 || h == 0 || x >= t->width || y >= t->height ||
+	    w > t->width - x || h > t->height - y) {
 		return -1;
 	}
 	smtl_log("%s: tex_download %ux%u (layout %d)", SWEET_VK_TAG, t->width, t->height, t->layout);
@@ -2122,8 +2127,10 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	region.imageSubresource.layerCount = 1;
-	region.imageExtent.width = t->width;
-	region.imageExtent.height = t->height;
+	region.imageOffset.x = (int32_t)x;
+	region.imageOffset.y = (int32_t)y;
+	region.imageExtent.width = w;
+	region.imageExtent.height = h;
 	region.imageExtent.depth = 1;
 	vk->CmdCopyImageToBuffer(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 	    cached ? stage_read.buf : stage_shared.buf, 1, &region);
@@ -2152,16 +2159,23 @@ sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void
 		range.size = VK_WHOLE_SIZE;
 		(void)vk->InvalidateMappedMemoryRanges(vk->dev, 1, &range);
 	}
-	if ((size_t)bpr == (size_t)t->width * t->bpp) {
-		memcpy(pixels, cached ? stage_read.map : stage_shared.map, (size_t)bpr * t->height);
+	src = (const uint8_t *)(cached ? stage_read.map : stage_shared.map);
+	row_bytes = (size_t)w * t->bpp;
+	if (x == 0 && w == t->width && (size_t)bpr == row_bytes) {
+		memcpy((uint8_t *)pixels + (size_t)y * bpr, src, row_bytes * h);
 		return 0;
 	}
-	for (uint32_t row = 0; row < t->height; row++) {
-		memcpy((uint8_t *)pixels + (VkDeviceSize)row * bpr,
-		    (const uint8_t *)(cached ? stage_read.map : stage_shared.map) + (VkDeviceSize)row * t->width * t->bpp,
-		    (size_t)t->width * t->bpp);
+	for (uint32_t row = 0; row < h; row++) {
+		memcpy((uint8_t *)pixels + (size_t)(y + row) * bpr + (size_t)x * t->bpp, src + (size_t)row * row_bytes,
+		    row_bytes);
 	}
 	return 0;
+}
+
+static int
+sweet_vk_tex_download_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pixels, unsigned bpr)
+{
+	return sweet_vk_tex_download_rect_unlocked(vk, t, 0, 0, t->width, t->height, pixels, bpr);
 }
 
 /* One texel of level 0 as stored (bpp bytes, at most 16), for the SMTL_CA_WATCH diagnostic. */
@@ -3158,6 +3172,24 @@ int sweet_vk_tex_read_texel(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_
 
 	svk_lock();
 	r = sweet_vk_tex_read_texel_unlocked(vk, t, x, y, out);
+	svk_unlock();
+	return r;
+}
+
+int sweet_vk_tex_download_rect(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint32_t w,
+    uint32_t h, void *pixels, unsigned bpr)
+{
+	int r;
+
+	svk_lock();
+	{
+		uint64_t t0 = svk_now_ns();
+
+		r = sweet_vk_tex_download_rect_unlocked(vk, t, x, y, w, h, pixels, bpr);
+		svk_perf.downloads++;
+		svk_perf.download_ns += svk_now_ns() - t0;
+		svk_perf.download_bytes += (unsigned long long)w * h * t->bpp;
+	}
 	svk_unlock();
 	return r;
 }

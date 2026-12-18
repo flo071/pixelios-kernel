@@ -526,6 +526,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 - (struct sweet_vk_tex *)gpuTexture;
 - (int)syncToGpu;
 - (void)syncFromGpu;
+- (void)syncFromGpuX:(uint32_t)x y:(uint32_t)y w:(uint32_t)rw h:(uint32_t)rh;
 - (void)syncCpu;
 @end
 
@@ -1066,6 +1067,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 - (void)runCaPass
 {
 	unsigned gpu_draws = 0;
+	/* what the pass's draws can have changed (their scissors): only that is read back into an IOSurface */
+	uint32_t dirty_x0 = UINT32_MAX, dirty_y0 = UINT32_MAX, dirty_x1 = 0, dirty_y1 = 0;
+	int dirty_all = !render_load || render_level != 0;
 
 	/* M5: CA's own render pass, executed draw by draw. */
 	SweetMTLTexture *target = (SweetMTLTexture *)render_texture;
@@ -1242,6 +1246,16 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		}
 		smtl_probe_draw(vk, &cd, i, p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
 		smtl_watch_draw(vk, &cd, i, p);
+		if (cd.clear || cd.scissor_w == 0 || cd.scissor_h == 0) {
+			dirty_all = 1;
+		} else {
+			uint32_t x1 = cd.scissor_x + cd.scissor_w, y1 = cd.scissor_y + cd.scissor_h;
+
+			dirty_x0 = cd.scissor_x < dirty_x0 ? cd.scissor_x : dirty_x0;
+			dirty_y0 = cd.scissor_y < dirty_y0 ? cd.scissor_y : dirty_y0;
+			dirty_x1 = x1 > dirty_x1 ? x1 : dirty_x1;
+			dirty_y1 = y1 > dirty_y1 ? y1 : dirty_y1;
+		}
 		gpu_draws++;
 	}
 	/* the pass's draws were recorded into one batch (sweet_vk.c svk_batch_cb): run it before the pass counts as
@@ -1265,6 +1279,18 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			 * the app) and stay read back at once. */
 			if (gpu_draws > 0) {
 				target->cpu_stale = 1;
+			}
+		} else if (!dirty_all && gpu_draws > 0 && getenv("SMTL_FULL_READBACK") == NULL) {
+			/*
+			 * A pass that loads the target changes only what its draws' scissors cover; the rest of the
+			 * CPU mirror already matches the image. Whole-screen read-backs cost ~25 ms each out of the
+			 * uncached staging memory, PanVK offering no host-cached type (run cycle-20261218T163131Z).
+			 */
+			uint32_t x1 = dirty_x1 < target->w ? dirty_x1 : (uint32_t)target->w;
+			uint32_t y1 = dirty_y1 < target->h ? dirty_y1 : (uint32_t)target->h;
+
+			if (dirty_x0 < x1 && dirty_y0 < y1) {
+				[target syncFromGpuX:dirty_x0 y:dirty_y0 w:x1 - dirty_x0 h:y1 - dirty_y0];
 			}
 		} else {
 			[target syncFromGpu];
@@ -2755,6 +2781,20 @@ smtl_texture_word(NSUInteger fmt)
 		return;
 	}
 	cpu_stale = 0;
+}
+
+/* Pull one rectangle of the VkImage back (a pass that loaded the target changed only that). */
+- (void)syncFromGpuX:(uint32_t)x y:(uint32_t)y w:(uint32_t)rw h:(uint32_t)rh
+{
+	struct sweet_vk *vk = sweet_device_vk(dev);
+
+	if (!gpu_ready || !gpu_clean || pixels == NULL || vk == NULL) {
+		return;
+	}
+	if (sweet_vk_tex_download_rect(vk, &gpu, x, y, rw, rh, pixels, (unsigned)bpr) != 0) {
+		smtl_log("MTLTexture: download of %ux%u at %u,%u of %lux%lu failed", rw, rh, x, y, (unsigned long)w,
+		    (unsigned long)h);
+	}
 }
 
 /* Before the CPU reads or partly writes `pixels`: fetch what the GPU drew since the last read-back. */
