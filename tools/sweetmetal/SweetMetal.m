@@ -3604,13 +3604,21 @@ static struct smtl_twin {
 } smtl_twin[SMTL_TWINS];
 static int smtl_twin_state;	/* 0 not set up, 1 on, -1 off */
 static uint32_t smtl_twin_conn, smtl_twin_sw, smtl_twin_sh, smtl_twin_lw, smtl_twin_lh;
-static unsigned smtl_twin_next, smtl_twin_refused[16], smtl_twin_nref;
+static unsigned smtl_twin_next, smtl_twin_refused[64], smtl_twin_nref;	/* refused: a ring */
 static SweetMTLTexture *smtl_twin_pending[SMTL_TWINS];
 static unsigned smtl_twin_npending;
 
 static void
 smtl_twin_off(const char *why, int e)
 {
+	for (unsigned i = 0; i < SMTL_TWINS; i++) {	/* the kernel must not keep copying twins nobody refreshes */
+		if (smtl_twin[i].disp != 0) {
+			uint64_t in[2] = { smtl_twin[i].disp, 0 };
+
+			(void)IOConnectCallMethod(smtl_twin_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
+			smtl_twin[i].disp = 0;	/* the GPU image and IOSurface stay: cheaper than a racy teardown */
+		}
+	}
 	smtl_twin_state = -1;
 	smtl_log("panel twin OFF: %s (%#x); the kernel keeps its CPU scaling copy", why, e);
 }
@@ -3661,7 +3669,7 @@ smtl_twin_note(id target)
 	    t->surface_id == 0) {
 		return;
 	}
-	for (unsigned i = 0; i < smtl_twin_nref; i++) {
+	for (unsigned i = 0; i < smtl_twin_nref && i < 64; i++) {
 		if (smtl_twin_refused[i] == t->surface_id) {
 			return;
 		}
@@ -3739,8 +3747,8 @@ smtl_twin_for(struct sweet_vk *vk, SweetMTLTexture *t)
 		sweet_vk_tex_destroy(vk, &tw->tex);
 		CFRelease(s);
 		memset(tw, 0, sizeof(*tw));
-		if (r == (kern_return_t)0xe00002e2 && smtl_twin_nref < 16) {	/* kIOReturnNotPermitted: not our surface (xnu 0443) */
-			smtl_twin_refused[smtl_twin_nref++] = t->surface_id;
+		if (r == (kern_return_t)0xe00002e2) {	/* kIOReturnNotPermitted: not our surface (xnu 0443) */
+			smtl_twin_refused[smtl_twin_nref++ % 64] = t->surface_id;
 			smtl_log("panel twin: surface %u is not this process' display surface (kernel refused)", t->surface_id);
 			return NULL;
 		}
