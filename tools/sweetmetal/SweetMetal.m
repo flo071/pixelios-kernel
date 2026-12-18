@@ -666,6 +666,8 @@ struct smtl_draw {
 	unsigned fragment_sampler_count;
 	uint64_t vertex_bytes_addr[8];	/* M7: device address of setVertexBytes/setFragmentBytes copies (0 = none) */
 	uint64_t fragment_bytes_addr[8];
+	uint32_t vbytes_len[8];		/* their lengths (a SlotBounds field's buffer length) */
+	uint32_t fbytes_len[8];
 	uint8_t vertex_bytes[256];	/* setVertexBytes: Metal's push constants */
 	NSUInteger vertex_bytes_len;
 	uint8_t fragment_bytes[256];
@@ -2377,6 +2379,7 @@ smtl_texture_word(NSUInteger fmt)
 {
 	if (index < 8) {
 		vertex_bytes_addr[index] = smtl_ring_copy([self device], bytes, length);
+		vbytes_len[index] = (uint32_t)length;
 		/* the last binding of an index wins: a buffer bound before must not stay the vertex data (M7: CA's
 		 * small quads came from the previous draw's arena, fans from the top-left corner on the panel) */
 		[vertex_buffers[index] release];
@@ -2398,6 +2401,7 @@ smtl_texture_word(NSUInteger fmt)
 {
 	if (index < 8) {
 		fragment_bytes_addr[index] = smtl_ring_copy([self device], bytes, length);
+		fbytes_len[index] = (uint32_t)length;
 	}
 	[self appBytes:bytes length:length atIndex:index fragment:1];
 	if (index != 0 || bytes == NULL || length > sizeof(fragment_bytes)) {
@@ -2582,6 +2586,23 @@ smtl_texture_word(NSUInteger fmt)
 			d->cx[d->cx_count] = fl->extra;
 			q = 31 - d->cx_count;
 			d->cx_count++;
+		} else if (fl->kind == 3) {			/* ZeroAddress: 16 zero bytes nothing writes */
+			/* API.md: the device's fence word lies SEQ_CST_FENCE_WORD (256) bytes past it; both stay
+			 * inside the ring's zero page, clear of its start (the address of an unbound slot) */
+			q = zero + 2048;
+		} else if (fl->kind == 4 && fl->cls == 0 && fl->index < 8) {	/* SlotBounds: before, length */
+			unsigned k = fl->index;
+			uint64_t before = 0, len = 0;
+			SweetMTLBuffer *b = (SweetMTLBuffer *)(fl->stage == 0 ? vertex_buffers[k] : fragment_buffers[k]);
+			uint64_t bytes = fl->stage == 0 ? vertex_bytes_addr[k] : fragment_bytes_addr[k];
+
+			if (bytes) {
+				len = fl->stage == 0 ? vbytes_len[k] : fbytes_len[k];
+			} else if ([b isKindOfClass:[SweetMTLBuffer class]]) {
+				before = fl->stage == 0 ? vertex_offsets[k] : fragment_offsets[k];
+				len = b->length;
+			}
+			q = (before & 0xffffffffull) | (len & 0xffffffffull) << 32;
 		}
 		memcpy(d->push + fl->offset, &q, fl->size < 8 ? fl->size : 8);
 	}
@@ -4203,7 +4224,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 			const struct ca_var_entry *var = NULL;
 
 			if ([vf isKindOfClass:[SweetMTLFunction class]] && [ff isKindOfClass:[SweetMTLFunction class]] &&
-			    vf->fc_set && ff->fc_set) {
+			    1) {	/* a function without constants has hash 0 (gen-ca-variants.py PLAIN_PAIRS) */
 				for (unsigned i = 0; i < ca_var_count; i++) {
 					if (ca_var[i].vname != NULL && ca_var[i].vhash == vf->fc_hash &&
 					    ca_var[i].fhash == ff->fc_hash && strcmp(ca_var[i].vname, [[vertex name] UTF8String]) == 0 &&
