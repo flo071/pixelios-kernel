@@ -559,6 +559,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	unsigned levels;		/* the descriptor's mipmapLevelCount (0 = 1) */
 	unsigned purge_state;		/* MTLPurgeableState last set: 2 non-volatile, 3 volatile, 4 empty */
 	int in_volatile;		/* listed in smtl_volatile (see smtl_purge_volatile) */
+	int smtl_tex_counted;		/* counted in smtl_tex_live */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
@@ -637,6 +638,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 
 static unsigned long smtl_perf_passes;	/* SMTL_PERF: CA passes that drew (see smtl_perf_commit) */
 static unsigned smtl_volatile_n;	/* purgeable textures, see smtl_purge_volatile */
+static volatile int smtl_tex_live, smtl_tex_big_live;	/* SMTL_PERF: SweetMTLTextures alive (big: >= 1 Mpx) */
 static unsigned long smtl_purge_calls[5], smtl_purged, smtl_purged_mib;
 static uint64_t smtl_perf_now(void);
 static int smtl_perf_draws_on(void);
@@ -1760,6 +1762,7 @@ smtl_perf_commit(uint64_t ns)
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
 	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
+	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more)", smtl_tex_live, smtl_tex_big_live);
 	smtl_log("perf memory: %llu MiB held; purgeable calls: query %lu, non-volatile %lu, volatile %lu, empty %lu; "
 	    "%u volatile listed; purged %lu textures %lu MiB", sweet_vk_mem_held() >> 20, smtl_purge_calls[1],
 	    smtl_purge_calls[2], smtl_purge_calls[3], smtl_purge_calls[4], smtl_volatile_n, smtl_purged, smtl_purged_mib);
@@ -2946,6 +2949,11 @@ smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
 	}
 	bpr = w * bpp;
 	owns_pixels = 1;
+	smtl_tex_counted = 1;
+	__sync_fetch_and_add(&smtl_tex_live, 1);
+	if (w * h >= 1000000) {
+		__sync_fetch_and_add(&smtl_tex_big_live, 1);
+	}
 	gpu_attempted = gpu_ready = gpu_clean = 0;
 	pixels = calloc(w * h, bpp);
 	if (width == 0 || height == 0 || pixels == NULL) {
@@ -2974,6 +2982,11 @@ smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
 	    (unsigned long)format, bpp);
 	bpr = bytes_per_row ? bytes_per_row : width * bpp;
 	owns_pixels = 0;
+	smtl_tex_counted = 1;
+	__sync_fetch_and_add(&smtl_tex_live, 1);
+	if (w * h >= 1000000) {
+		__sync_fetch_and_add(&smtl_tex_big_live, 1);
+	}
 	gpu_attempted = gpu_ready = gpu_clean = 0;
 	pixels = base;
 	if (bpp == 0 || width == 0 || height == 0 || pixels == NULL || bpr < width * bpp) {
@@ -2990,6 +3003,12 @@ smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
 	struct sweet_vk *vk = sweet_device_vk(dev);
 
 	smtl_volatile_remove(self);
+	if (smtl_tex_counted) {
+		__sync_fetch_and_sub(&smtl_tex_live, 1);
+		if (w * h >= 1000000) {
+			__sync_fetch_and_sub(&smtl_tex_big_live, 1);
+		}
+	}
 	if (gpu_ready && vk != NULL) {
 		sweet_vk_tex_destroy(vk, &gpu);
 	}
@@ -4639,9 +4658,14 @@ sweet_client_allowed(const char *name)
 	return (uint64_t)512 << 20;
 }
 
+/*
+ * The device memory this process holds. It returned 0: CA sizes its cache of released render targets by
+ * it against recommendedMaxWorkingSetSize (assumed; CA never called setPurgeableState in run
+ * cycle-20261218T190217Z), and backboardd kept screen-sized targets until the kernel's 1 GiB cap.
+ */
 - (uint64_t)currentAllocatedSize
 {
-	return 0;
+	return sweet_vk_mem_held();
 }
 
 - (BOOL)hasUnifiedMemory
