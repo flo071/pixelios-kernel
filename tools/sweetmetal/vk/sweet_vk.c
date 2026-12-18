@@ -2883,8 +2883,16 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		ic.srcSubresource.layerCount = 1;
 		ic.dstSubresource = ic.srcSubresource;
-		ic.extent.width = d->target->width;
-		ic.extent.height = d->target->height;
+		/*
+		 * only what the draw can touch: the fragment shader reads the copy at its own pixel, and no pixel outside
+		 * the scissor runs. Copying the whole 1125x2436 target before each of ~2400 fetch draws per minute was a
+		 * large part of their cost (SMTL_PERF_DRAWS, run cycle-20261218T182838Z: luma_boost 15 ms per draw).
+		 */
+		ic.srcOffset.x = sc.offset.x;
+		ic.srcOffset.y = sc.offset.y;
+		ic.dstOffset = ic.srcOffset;
+		ic.extent.width = sc.extent.width;
+		ic.extent.height = sc.extent.height;
 		ic.extent.depth = 1;
 		vk->CmdCopyImage(cb, d->target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca_shadow.image,
 		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
