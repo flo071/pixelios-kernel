@@ -26,3 +26,8 @@ tools/public-push-guard.urls
 # T-dd93: private offload host values (tools/offload-host.conf.example is the committed template)
 tools/offload-host.conf
 tools/public-push-guard.identities
+
+# iOSOnAnd tracker: the CLI stays outside the repo, its key in TRACKER_TOKEN or the CLI's saved login, never here
+.env.*
+cli.mjs
+TRACKER_QUEUE.md
