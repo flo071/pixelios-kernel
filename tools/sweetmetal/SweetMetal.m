@@ -26,6 +26,7 @@
  * keeps using the working GLES path; a registered device that cannot draw aborts the
  * window server, which is why stage M0 must not reach it.
  */
+#include <libkern/OSCacheControl.h>
 #import <Foundation/Foundation.h>
 #include <os/lock.h>
 #import <IOSurface/IOSurfaceRef.h>
@@ -514,6 +515,8 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int gpu_attempted;
 	int gpu_clean;		/* the image holds the current `pixels` */
 	int cpu_stale;		/* `pixels` is older than the image (a pass wrote it, nobody read it back yet) */
+	int gpu_direct;		/* the image lies in the IOSurface's own memory (sweet_vk_tex_import): no copies */
+	uint64_t surface_size;	/* IOSurfaceGetAllocSize of surface_id, for the import */
 	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
 	unsigned surface_id;		/* M7: the IOSurface it wraps (0 = none), for the pass witness */
 	unsigned levels;		/* the descriptor's mipmapLevelCount (0 = 1) */
@@ -528,6 +531,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 - (void)syncFromGpu;
 - (void)syncFromGpuX:(uint32_t)x y:(uint32_t)y w:(uint32_t)rw h:(uint32_t)rh;
 - (void)syncCpu;
+- (void)gpuDrew;
 @end
 
 @interface SweetMTLRenderPipeline : SweetForward <MTLRenderPipelineState> {
@@ -1075,8 +1079,10 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	SweetMTLTexture *target = (SweetMTLTexture *)render_texture;
 	struct sweet_vk_tex *target_tex;
 
-	if (render_load) {
-		[target syncToGpu];	/* keep what is already there */
+	if (render_load || target->gpu_direct) {
+		/* keep what is already there; a surface the GPU draws into directly also needs the CPU's pending writes
+		 * out of the cache first, or their later write-back would land over the frame (syncToGpu) */
+		[target syncToGpu];
 	}
 	target_tex = [target gpuTexture];
 	{
@@ -1520,6 +1526,20 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 static unsigned long smtl_perf_commits;
 static unsigned long long smtl_perf_commit_ns, smtl_perf_commit_max_ns, smtl_perf_t0;
 
+static unsigned long smtl_perf_flushes;
+static unsigned long long smtl_perf_flush_ns;
+
+/* clean + invalidate the CPU data cache over [p, p + len) (libkern/OSCacheControl.h sys_dcache_flush) */
+static void
+smtl_cache_flush(void *p, size_t len)
+{
+	uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+	sys_dcache_flush(p, len);
+	smtl_perf_flushes++;
+	smtl_perf_flush_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0;
+}
+
 static uint64_t
 smtl_perf_now(void)
 {
@@ -1569,10 +1589,12 @@ smtl_perf_commit(uint64_t ns)
 	    v.submit_max_ns / 1e6, v.uploads, v.upload_ns / 1e6, v.upload_bytes / 1048576.0, v.downloads,
 	    v.download_ns / 1e6, v.download_bytes / 1048576.0);
 	smtl_log("%s", line);
-	smtl_log("perf batches: %lu draws in %lu submits; cause: entry %lu, begin %lu, framebuffer %lu, pool %lu, "
-	    "fetch copy %lu, pass end %lu", v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
+	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
+	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
 	smtl_perf_commits = smtl_perf_passes = 0;
+	smtl_perf_flushes = 0;
+	smtl_perf_flush_ns = 0;
 	smtl_perf_commit_ns = smtl_perf_commit_max_ns = 0;
 	smtl_perf_t0 = now;
 }
@@ -2745,6 +2767,14 @@ smtl_texture_word(NSUInteger fmt)
 		return NULL;
 	}
 	gpu_attempted = 1;
+	if (surface_id != 0 && surface_size != 0 && !owns_pixels && bpp == 4 && levels <= 1 && getenv("SMTL_NO_IMPORT") == NULL &&
+	    sweet_vk_tex_import(vk, vk_format, bpp, (uint32_t)w, (uint32_t)h, (uint32_t)bpr, surface_id, surface_size, &gpu) == 0) {
+		/* the GPU draws into the surface itself: nothing to upload or read back, only the CPU cache to keep in step */
+		gpu_ready = 1;
+		gpu_direct = 1;
+		gpu_clean = 0;	/* syncToGpu writes back what the CPU cache holds of the surface */
+		return &gpu;
+	}
 	if (sweet_vk_tex_create_levels(vk, vk_format | (pixel_format == 1 ? SWEET_VK_ALPHA_IN_RED : 0), bpp, (uint32_t)w,
 	    (uint32_t)h, levels ? levels : 1, &gpu) != 0) {
 		smtl_log("MTLTexture: no GPU texture for %lux%lu format %lu", (unsigned long)w,
@@ -2769,6 +2799,13 @@ smtl_texture_word(NSUInteger fmt)
 	if (t == NULL || vk == NULL) {
 		return -1;
 	}
+	if (gpu_direct) {
+		/* CPU writes still in the data cache reach the memory the GPU reads, and cannot be written back later over
+		 * what the GPU draws (clean + invalidate to the point of coherency) */
+		smtl_cache_flush(pixels, bpr * h);
+		gpu_clean = 1;
+		return 0;
+	}
 	if (sweet_vk_tex_upload(vk, t, pixels, (unsigned)bpr) != 0) {
 		return -1;
 	}
@@ -2782,6 +2819,10 @@ smtl_texture_word(NSUInteger fmt)
 	struct sweet_vk *vk = sweet_device_vk(dev);
 
 	if (!gpu_ready || !gpu_clean || pixels == NULL || vk == NULL) {
+		return;
+	}
+	if (gpu_direct) {
+		[self gpuDrew];
 		return;
 	}
 	if (sweet_vk_tex_download(vk, &gpu, pixels, (unsigned)bpr) != 0) {
@@ -2799,9 +2840,22 @@ smtl_texture_word(NSUInteger fmt)
 	if (!gpu_ready || !gpu_clean || pixels == NULL || vk == NULL) {
 		return;
 	}
+	if (gpu_direct) {
+		[self gpuDrew];
+		return;
+	}
 	if (sweet_vk_tex_download_rect(vk, &gpu, x, y, rw, rh, pixels, (unsigned)bpr) != 0) {
 		smtl_log("MTLTexture: download of %ux%u at %u,%u of %lux%lu failed", rw, rh, x, y, (unsigned long)w,
 		    (unsigned long)h);
+	}
+}
+
+/* A direct (imported) image after a pass drew it (and the batch went out): drop the CPU cache's stale lines of the
+ * surface so that the CPU readers (the framebuffer's present copy, getBytes) see what the GPU wrote. */
+- (void)gpuDrew
+{
+	if (gpu_direct && pixels != NULL) {
+		smtl_cache_flush(pixels, bpr * h);
 	}
 }
 
@@ -4823,6 +4877,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 
 		if (t != nil) {
 			t->surface_id = (unsigned)IOSurfaceGetID(iosurface);
+			t->surface_size = (uint64_t)IOSurfaceGetAllocSize(iosurface);
 			t->usage = [descriptor usage];	/* see newTextureWithDescriptor: */
 		}
 		return t;

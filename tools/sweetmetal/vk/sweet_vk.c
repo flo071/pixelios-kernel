@@ -3,6 +3,8 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <time.h>
+#include <stdio.h>
+#include <unistd.h>
 
 #include "../sweetmetal_log.h"
 
@@ -277,6 +279,32 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 			smtl_log("%s: enabling bufferDeviceAddress %d, runtimeDescriptorArray %d",
 			    SWEET_VK_TAG, want12.bufferDeviceAddress, want12.runtimeDescriptorArray);
 		}
+	}
+	{
+		/* IOSurface import (sweet_vk_tex_import): only when the driver has all three */
+		static const char *const want[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+		    "VK_EXT_image_drm_format_modifier" };
+		PFN_vkEnumerateDeviceExtensionProperties enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)vk_get(vk->gipa,
+		    vk->instance, "vkEnumerateDeviceExtensionProperties");
+		VkExtensionProperties ext[256];
+		uint32_t n = 256, have = 0;
+
+		if (enum_ext != NULL && enum_ext(vk->phys, NULL, &n, ext) >= 0) {
+			for (unsigned w = 0; w < 3; w++) {
+				for (uint32_t i = 0; i < n; i++) {
+					if (strcmp(ext[i].extensionName, want[w]) == 0) {
+						have++;
+						break;
+					}
+				}
+			}
+		}
+		vk->can_import = have == 3;
+		if (vk->can_import) {
+			device_info.enabledExtensionCount = 3;
+			device_info.ppEnabledExtensionNames = want;
+		}
+		smtl_log("%s: IOSurface import extensions %s (%u of 3)", SWEET_VK_TAG, vk->can_import ? "on" : "off", have);
 	}
 	result = create_device(vk->phys, &device_info, NULL, &vk->dev);
 	if (result != VK_SUCCESS) {
@@ -1798,11 +1826,31 @@ sweet_vk_image_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_
 	sweet_vk_image_barrier_levels(vk, cb, t, new_layout, 0, t->levels ? t->levels : 1);
 }
 
+/* An IOSurface's memory as the image's (sweet_vk_tex_import): the stand-in dma-buf fd and the surface's row pitch. */
+struct svk_import {
+	int fd;
+	VkDeviceSize size;
+	uint32_t row_pitch;
+};
+
+static int sweet_vk_tex_create2_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
+    uint32_t levels, struct sweet_vk_tex *t, const struct svk_import *imp);
+
 static int
 sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
     uint32_t levels, struct sweet_vk_tex *t)
 {
+	return sweet_vk_tex_create2_unlocked(vk, vk_format, bpp, w, h, levels, t, NULL);
+}
+
+static int
+sweet_vk_tex_create2_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
+    uint32_t levels, struct sweet_vk_tex *t, const struct svk_import *imp)
+{
 	VkImageCreateInfo ici = { 0 };
+	VkSubresourceLayout plane = { 0 };
+	VkImageDrmFormatModifierExplicitCreateInfoEXT modi = { 0 };
+	VkExternalMemoryImageCreateInfo exti = { 0 };
 	VkMemoryRequirements req;
 	VkMemoryAllocateInfo mai = { 0 };
 	VkImageViewCreateInfo vci = { 0 };
@@ -1845,6 +1893,23 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 	    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (imp != NULL) {
+		/* linear rows at the surface's own pitch (VK_EXT_image_drm_format_modifier, DRM_FORMAT_MOD_LINEAR = 0) in
+		 * memory imported as a dma-buf (VK_EXT_external_memory_dma_buf), the way libsweetgl imports surfaces
+		 * (pixelios-userland tools/sweetgl-eagl/eagl_mesa.c import_resource: modifier LINEAR, stride = pitch) */
+		plane.rowPitch = imp->row_pitch;
+		modi.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+		modi.drmFormatModifier = 0;
+		modi.drmFormatModifierPlaneCount = 1;
+		modi.pPlaneLayouts = &plane;
+		exti.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+		exti.pNext = &modi;
+		exti.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+		ici.pNext = &exti;
+		ici.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+		ici.mipLevels = 1;
+		t->levels = levels = 1;
+	}
 	smtl_log("%s: tex_create %ux%u fmt %d bpp %u levels %u enter", SWEET_VK_TAG, w, h, vk_format, bpp, levels);
 	r = vk->CreateImage(vk->dev, &ici, NULL, &t->image);
 	if (r != VK_SUCCESS) {
@@ -1857,7 +1922,35 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 		return -1;
 	}
 	t->mem = VK_NULL_HANDLE;
-	if (slab_bind_kind(vk, 1, (uint64_t)(uintptr_t)t->image, &req, type, NULL) == 0) {
+	if (imp != NULL) {
+		VkImportMemoryFdInfoKHR fdi = { 0 };
+		VkMemoryDedicatedAllocateInfo ded = { 0 };
+
+		if (req.size > imp->size) {
+			smtl_log("%s: import %ux%u pitch %u needs %llu bytes, the surface has %llu", SWEET_VK_TAG, w, h,
+			    imp->row_pitch, (unsigned long long)req.size, (unsigned long long)imp->size);
+			return -1;
+		}
+		ded.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+		ded.image = t->image;
+		fdi.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+		fdi.pNext = &ded;
+		fdi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+		fdi.fd = imp->fd;	/* the driver owns it on success (Vulkan spec, VkImportMemoryFdInfoKHR) */
+		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		mai.pNext = &fdi;
+		mai.allocationSize = imp->size;
+		mai.memoryTypeIndex = type;
+		r = vk->AllocateMemory(vk->dev, &mai, NULL, &t->mem);
+		if (r != VK_SUCCESS) {
+			smtl_log("%s: import of %ux%u (%llu bytes) -> %d", SWEET_VK_TAG, w, h, (unsigned long long)imp->size, r);
+			t->mem = VK_NULL_HANDLE;
+			return -2;	/* the fd was not taken */
+		}
+		if (vk->BindImageMemory(vk->dev, t->image, t->mem, 0) != VK_SUCCESS) {
+			return -1;
+		}
+	} else if (slab_bind_kind(vk, 1, (uint64_t)(uintptr_t)t->image, &req, type, NULL) == 0) {
 		t->slab = 1;
 		smtl_log("%s: tex_create slab slot size %llu", SWEET_VK_TAG, (unsigned long long)req.size);
 	} else {
@@ -3099,6 +3192,73 @@ int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp,
 	r = sweet_vk_tex_create_unlocked(vk, vk_format, bpp, w, h, levels, t);
 	svk_unlock();
 	return r;
+}
+
+/*
+ * Make t an image in the memory of IOSurface `surface_id` (`size` bytes, rows `row_pitch` apart): the GPU then draws
+ * into the surface itself and nothing is copied back. The surface goes to the driver as a stand-in dma-buf, as
+ * libsweetgl does (eagl_mesa.c import_resource): a temp file whose size is the surface's, registered with the
+ * CSF DRM emulation (sweet_drm_csf_register_surface, pixelios-userland tools/mesa-csf/sweet_drm_csf.c), which
+ * turns drmPrimeFDToHandle on it into SweetMaliCSF importSurface (xnu patch 0426). 0, or -1 (t untouched).
+ */
+int sweet_vk_tex_import(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h, uint32_t row_pitch,
+    uint32_t surface_id, uint64_t size, struct sweet_vk_tex *t)
+{
+	static int (*reg)(int, uint32_t, uint64_t);
+	static void (*unreg)(int);
+	static int looked;
+	struct svk_import imp;
+	struct sweet_vk_tex nt;
+	FILE *f;
+	int fd, r;
+
+	if (!vk->can_import || surface_id == 0 || size == 0) {
+		return -1;
+	}
+	if (!looked) {
+		looked = 1;
+		reg = (int (*)(int, uint32_t, uint64_t))dlsym(RTLD_DEFAULT, "sweet_drm_csf_register_surface");
+		unreg = (void (*)(int))dlsym(RTLD_DEFAULT, "sweet_drm_csf_unregister_surface");
+		smtl_log("%s: surface registration %s", SWEET_VK_TAG, reg != NULL && unreg != NULL ? "found" : "missing");
+	}
+	if (reg == NULL || unreg == NULL) {
+		return -1;
+	}
+	f = tmpfile();
+	if (f == NULL) {
+		return -1;
+	}
+	fd = dup(fileno(f));
+	fclose(f);
+	if (fd < 0) {
+		return -1;
+	}
+	if (ftruncate(fd, (off_t)size) != 0 || reg(fd, surface_id, size) != 0) {
+		smtl_log("%s: surface %u: stand-in fd refused", SWEET_VK_TAG, surface_id);
+		close(fd);
+		return -1;
+	}
+	imp.fd = fd;
+	imp.size = size;
+	imp.row_pitch = row_pitch;
+	svk_lock();
+	r = sweet_vk_tex_create2_unlocked(vk, vk_format, bpp, w, h, 1, &nt, &imp);
+	if (r != 0) {
+		sweet_vk_tex_destroy_unlocked(vk, &nt);
+	}
+	svk_unlock();
+	unreg(fd);
+	if (r != 0) {
+		if (r == -2) {
+			close(fd);
+		}
+		smtl_log("%s: surface %u %ux%u pitch %u: import failed, read-back path", SWEET_VK_TAG, surface_id, w, h, row_pitch);
+		return -1;
+	}
+	*t = nt;
+	smtl_log("%s: surface %u %ux%u pitch %u imported (%llu bytes)", SWEET_VK_TAG, surface_id, w, h, row_pitch,
+	    (unsigned long long)size);
+	return 0;
 }
 
 /* Levels 1.. from level 0, each a linear blit of the one above (Metal's generateMipmapsForTexture:). */

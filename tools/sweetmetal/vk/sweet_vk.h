@@ -31,6 +31,7 @@ struct sweet_vk {
 	int bda;			/* M5: bufferDeviceAddress supported (the CA shaders read buffers by address) */
 	int runtime_arrays;		/* M5: runtimeDescriptorArray supported (CA's set 1 image/sampler arrays) */
 	int f12_checked;
+	int can_import;			/* IOSurface import extensions enabled (sweet_vk_tex_import) */
 	uint32_t max_wg[3];		/* VkPhysicalDeviceLimits maxComputeWorkGroupSize (Metal maxThreadsPerThreadgroup) */
 	uint32_t max_dim2d;		/* VkPhysicalDeviceLimits maxImageDimension2D (Metal maxTextureWidth2D/Height2D) */
 	uint32_t max_color_att;		/* VkPhysicalDeviceLimits maxColorAttachments (Metal maxColorAttachments) */
@@ -173,6 +174,10 @@ struct sweet_vk_tex {
  * way metal2vulkan's runtime views it (FormatEmulation::AlphaInRed: the translated modules do not convert) */
 #define SWEET_VK_ALPHA_IN_RED 0x40000000
 
+/* t becomes an image in IOSurface surface_id's memory (linear, rows row_pitch apart); 0, or -1 when the driver or
+ * the kernel cannot import it (then use sweet_vk_tex_create) */
+int sweet_vk_tex_import(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h, uint32_t row_pitch,
+    uint32_t surface_id, uint64_t size, struct sweet_vk_tex *t);
 int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
     uint32_t levels, struct sweet_vk_tex *t);
 /* fill levels 1.. of a mipmapped texture from level 0 (MTLBlitCommandEncoder generateMipmapsForTexture:) */
