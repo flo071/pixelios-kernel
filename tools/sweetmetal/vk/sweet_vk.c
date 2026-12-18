@@ -30,10 +30,71 @@ vk_get(PFN_vkGetInstanceProcAddr gipa, VkInstance instance, const char *name)
 #define MEM_HASH 4096
 static PFN_vkAllocateMemory mem_real_alloc;
 static PFN_vkFreeMemory mem_real_free;
-static struct { VkDeviceMemory mem; VkDeviceSize size; } mem_tab[MEM_HASH];
+static struct { VkDeviceMemory mem; VkDeviceSize size; int imported; } mem_tab[MEM_HASH];
 static unsigned mem_live;
 static unsigned long long mem_bytes;
 static unsigned mem_fail_logs;
+static unsigned long long mem_next_report = 256ull << 20;
+
+/*
+ * What the held device memory is made of: object count and MiB per allocation size (the 8 largest
+ * shares), imported IOSurface memory apart. Logged each time the total passes another 128 MiB and on
+ * the first refusals: backboardd reached the kernel's 1 GiB cap while the user animated (runs
+ * cycle-20261218T183658Z, ...184546Z), after which CA's textures fail and widgets show old memory.
+ */
+static void
+mem_report(const char *why)
+{
+	struct { VkDeviceSize size; int imported; unsigned n; } h[64];
+	unsigned hn = 0, imp_n = 0;
+	unsigned long long imp_b = 0;
+	char line[512];
+	int o;
+
+	for (unsigned k = 0; k < MEM_HASH; k++) {
+		unsigned j;
+
+		if (mem_tab[k].mem == VK_NULL_HANDLE) {
+			continue;
+		}
+		if (mem_tab[k].imported) {
+			imp_n++;
+			imp_b += mem_tab[k].size;
+		}
+		for (j = 0; j < hn; j++) {
+			if (h[j].size == mem_tab[k].size && h[j].imported == mem_tab[k].imported) {
+				break;
+			}
+		}
+		if (j == hn && hn < 64) {
+			h[hn].size = mem_tab[k].size;
+			h[hn].imported = mem_tab[k].imported;
+			h[hn].n = 0;
+			hn++;
+		}
+		if (j < hn) {
+			h[j].n++;
+		}
+	}
+	o = snprintf(line, sizeof(line), "%s: device memory %s: %u objects %llu MiB (imported %u, %llu MiB); by size:",
+	    SWEET_VK_TAG, why, mem_live, mem_bytes >> 20, imp_n, imp_b >> 20);
+	for (unsigned t = 0; t < 8 && o > 0 && o < (int)sizeof(line) - 48; t++) {
+		unsigned best = hn;
+
+		for (unsigned j = 0; j < hn; j++) {
+			if (h[j].n != 0 && (best == hn || h[j].n * h[j].size > h[best].n * h[best].size)) {
+				best = j;
+			}
+		}
+		if (best == hn) {
+			break;
+		}
+		o += snprintf(line + o, sizeof(line) - o, " %ux%lluK%s", h[best].n, (unsigned long long)(h[best].size >> 10),
+		    h[best].imported ? "i" : "");
+		h[best].n = 0;
+	}
+	smtl_log("%s", line);
+}
 
 static unsigned
 mem_slot(VkDeviceMemory m)
@@ -50,6 +111,9 @@ mem_count_alloc(VkDevice dev, const VkMemoryAllocateInfo *ai, const VkAllocation
 		if (mem_fail_logs++ < 40 || mem_fail_logs % 1000 == 0) {
 			smtl_log("%s: device memory refused for %llu bytes: %u objects, %llu MiB held", SWEET_VK_TAG,
 			    (unsigned long long)ai->allocationSize, mem_live, mem_bytes >> 20);
+			if (mem_fail_logs <= 3) {
+				mem_report("at refusal");
+			}
 		}
 		return r;
 	}
@@ -60,10 +124,22 @@ mem_count_alloc(VkDevice dev, const VkMemoryAllocateInfo *ai, const VkAllocation
 	}
 	for (unsigned i = 0, k = mem_slot(*out); i < MEM_HASH; i++, k = (k + 1) & (MEM_HASH - 1)) {
 		if (mem_tab[k].mem == VK_NULL_HANDLE) {
+			const VkBaseInStructure *pn = ai->pNext;
+
 			mem_tab[k].mem = *out;
 			mem_tab[k].size = ai->allocationSize;
+			mem_tab[k].imported = 0;
+			for (; pn != NULL; pn = pn->pNext) {
+				if (pn->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+					mem_tab[k].imported = 1;
+				}
+			}
 			break;
 		}
+	}
+	if (mem_bytes >= mem_next_report) {
+		mem_report("passed");
+		mem_next_report = (mem_bytes & ~((128ull << 20) - 1)) + (128ull << 20);
 	}
 	return r;
 }
