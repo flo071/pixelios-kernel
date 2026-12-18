@@ -2006,6 +2006,8 @@ smtl_texture_word(NSUInteger fmt)
 	h = height;
 	pixel_format = format;
 	bpp = smtl_format_bpp(format);
+	smtl_log("ONCE texture %lux%lu fmt %lu bpp %u (own memory)", (unsigned long)w, (unsigned long)h,
+	    (unsigned long)format, bpp);
 	if (bpp == 0) {
 		smtl_log("MTLTexture: format %lu has no known pixel size", (unsigned long)format);
 		[self release];
@@ -2037,6 +2039,8 @@ smtl_texture_word(NSUInteger fmt)
 	h = height;
 	pixel_format = format;
 	bpp = smtl_format_bpp(format);
+	smtl_log("ONCE texture %lux%lu fmt %lu bpp %u (IOSurface)", (unsigned long)w, (unsigned long)h,
+	    (unsigned long)format, bpp);
 	bpr = bytes_per_row ? bytes_per_row : width * bpp;
 	owns_pixels = 0;
 	gpu_attempted = gpu_ready = gpu_clean = 0;
@@ -2498,6 +2502,21 @@ smtl_texture_word(NSUInteger fmt)
 	SweetMTLTexture *ft = fragment_texture_count > 0 ? (SweetMTLTexture *)fragment_textures[0] : nil;
 
 	draws++;
+	{
+		/* one line per pipeline pair and target shape: where each of CA's passes draws, and whether on the GPU */
+		SweetMTLTexture *rt = (SweetMTLTexture *)command->render_texture;
+		int is_p = [p isKindOfClass:[SweetMTLRenderPipeline class]];
+
+		smtl_log("ONCE draw %s + %s%s -> %lux%lu fmt %lu, texture 0 %lux%lu fmt %lu",
+		    is_p && p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
+		    is_p && p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+		    is_p && p->vk_pipeline != VK_NULL_HANDLE ? (p->var != NULL ? " (var)" : " (M5)") : " (stub)",
+		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->w : 0,
+		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->h : 0,
+		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->pixel_format : 0,
+		    ft != nil ? (unsigned long)ft->w : 0, ft != nil ? (unsigned long)ft->h : 0,
+		    ft != nil ? (unsigned long)ft->pixel_format : 0);
+	}
 	smtl_log("M5: %s %lu%s%s (pipeline %s%s%s, viewport %.0fx%.0f at %.0f,%.0f, scissor %lux%lu, "
 	    "vertex buffers %u [%lu bytes%s], fragment textures %u [%lux%lu fmt %lu])",
 	    what, (unsigned long)(index_count ? index_count : count),

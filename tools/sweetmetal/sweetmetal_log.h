@@ -57,7 +57,31 @@ smtl_log(const char *fmt, ...)
 	int n;
 	unsigned long count = 1;
 
-	if (strncmp(fmt, "FCV", 3) != 0 && strncmp(fmt, "%s @", 4) != 0 && strstr(fmt, "no variant") == NULL) {
+	if (strncmp(fmt, "ONCE ", 5) == 0) {
+		/* one line per distinct message (texture shapes, pass targets, pipelines per target), never limited */
+		static uint64_t seen[4096];
+		uint64_t h = 1469598103934665603ull;
+		unsigned k;
+
+		va_start(ap, fmt);
+		vsnprintf(msg, sizeof(msg), fmt + 5, ap);
+		va_end(ap);
+		for (const char *c = msg; *c != 0; c++) {
+			h = (h ^ (unsigned char)*c) * 1099511628211ull;
+		}
+		h |= 1;
+		for (k = (unsigned)(h % 4096); seen[k] != 0 && seen[k] != h; k = (k + 1) % 4096) {
+		}
+		if (seen[k] == h) {
+			return;
+		}
+		seen[k] = h;
+		fmt = "%s";
+		smtl_log(fmt, msg);
+		return;
+	}
+	if (strncmp(fmt, "FCV", 3) != 0 && strncmp(fmt, "%s @", 4) != 0 && strstr(fmt, "no variant") == NULL &&
+	    strcmp(fmt, "%s") != 0) {
 		count = smtl_log_count(fmt);
 		if (count > SMTL_LOG_FIRST && count % SMTL_LOG_EVERY != 0) {
 			return;

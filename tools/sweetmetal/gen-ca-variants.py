@@ -209,6 +209,15 @@ def fields_of(meta):
 
 
 def translate(a, work, vd, vname, vvals, fname, fvals, fmt, base):
+    if a.no_dither and fvals.get('fc_has_noise_tex', ('', '0'))[1] == '1':
+        # CA's dither (a 32x32 noise texture times a noise scale) left out: the variant keeps its hash, so the
+        # draw runs the same pass without it (diagnosis of the checker pattern of run cycle-20261218T065428Z)
+        fvals = dict(fvals)
+        fvals['fc_has_noise_tex'] = (fvals['fc_has_noise_tex'][0], '0')
+        if 'fc_has_noise_scale' in fvals:
+            fvals['fc_has_noise_scale'] = (fvals['fc_has_noise_scale'][0], '0')
+        if 'fc_noise_width' in fvals:
+            fvals['fc_noise_width'] = (fvals['fc_noise_width'][0], '0')
     cmd = [a.metal2vulkan, a.metallib, base + '.spv', '--profile', a.profile, '--function', vname,
            '--fragment', fname, '--color-format', '0:' + fmt, '--vertex-descriptor', vd,
            '--emit-meta', base + '.json'] + args_of(vvals) + args_of(fvals)
@@ -300,6 +309,8 @@ def main():
     ap.add_argument('--profile')
     ap.add_argument('--out')
     ap.add_argument('--workdir')
+    ap.add_argument('--no-dither', action='store_true',
+                    help='translate the variants that sample the noise texture without it, under the same hash')
     a = ap.parse_args()
     if a.from_log:
         collect(a.from_log, a.variants)
