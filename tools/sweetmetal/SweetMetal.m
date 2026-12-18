@@ -513,6 +513,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int gpu_ready;
 	int gpu_attempted;
 	int gpu_clean;		/* the image holds the current `pixels` */
+	int cpu_stale;		/* `pixels` is older than the image (a pass wrote it, nobody read it back yet) */
 	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
 	unsigned surface_id;		/* M7: the IOSurface it wraps (0 = none), for the pass witness */
 	unsigned levels;		/* the descriptor's mipmapLevelCount (0 = 1) */
@@ -525,6 +526,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 - (struct sweet_vk_tex *)gpuTexture;
 - (int)syncToGpu;
 - (void)syncFromGpu;
+- (void)syncCpu;
 @end
 
 @interface SweetMTLRenderPipeline : SweetForward <MTLRenderPipelineState> {
@@ -1250,23 +1252,39 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		if (gpu_draws > 0) {
 			target->gpu_clean = 1;
 		}
-		[target syncFromGpu];
+		if (target->owns_pixels) {
+			/* a texture in our own memory is read on the CPU only through this class (getBytes, a blit,
+			 * replaceRegion): read it back when that happens. Every pass read its target back (11 MB for
+			 * a screen-sized offscreen), 0.4..1.2 s of every 2 s while animating (SMTL_PERF, run
+			 * cycle-20261218T161047Z). IOSurface- and buffer-backed targets are read by others (the display,
+			 * the app) and stay read back at once. */
+			if (gpu_draws > 0) {
+				target->cpu_stale = 1;
+			}
+		} else {
+			[target syncFromGpu];
+		}
 	}
 	if (gpu_draws > 0) {
 		smtl_perf_passes++;
 	}
-	if (gpu_draws > 0 && target->bpp == 4 && render_level == 0) {
+	if (gpu_draws > 0 && target->bpp == 4 && render_level == 0 && getenv("SMTL_CA_REDSCAN") != NULL) {
+		[target syncCpu];
 		smtl_redscan(target->pixels, target->bpr, (unsigned)target->w, (unsigned)target->h);
 	}
 	if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->app && target->pixels != NULL &&
 	    target->bpp == 4) {
 		/* M6 witness: how much of the target the app's draws covered (alpha != 0), and its centre row's
-		 * first covered pixel, read back from the CPU mirror after the GPU pass */
+		 * first covered pixel, read back from the CPU mirror after the GPU pass (the first 12 passes only:
+		 * scanning every pass cost a full read of the target) */
 		static int logged;
 		unsigned long covered = 0, any = 0;
 		uint32_t first = 0;
 
-		for (NSUInteger y = 0; y < target->h; y++) {
+		if (logged < 12) {
+			[target syncCpu];
+		}
+		for (NSUInteger y = 0; logged < 12 && y < target->h; y++) {
 			const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
 
 			for (NSUInteger x = 0; x < target->w; x++) {
@@ -1303,6 +1321,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		uint32_t centre;
 
 		if (passes < 40 || passes % 200 == 0) {
+			[target syncCpu];
 			for (NSUInteger y = 0; y < target->h; y += 8) {
 				const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
 
@@ -2051,10 +2070,13 @@ smtl_redscan(const uint8_t *pixels, size_t bpr, unsigned w, unsigned h)
 			    src->bpp, dst->bpp, (unsigned long)bytes);
 		}
 	}
+	[src syncCpu];
+	[dst syncCpu];
 	for (NSUInteger row = 0; row < rows; row++) {
 		memcpy(dst->pixels + (destination_origin.y + row) * dst->bpr + destination_origin.x * dst->bpp,
 		    src->pixels + (source_origin.y + row) * src->bpr + source_origin.x * src->bpp, bytes);
 	}
+	dst->gpu_clean = 0;	/* the copy went to the CPU mirror: the next GPU use uploads it */
 	smtl_log("MTLBlitEncoder: texture copy %lux%lu (format %lu -> %lu)", (unsigned long)source_size.width,
 	    (unsigned long)source_size.height, (unsigned long)src->pixel_format, (unsigned long)dst->pixel_format);
 }
@@ -2722,6 +2744,17 @@ smtl_texture_word(NSUInteger fmt)
 	}
 	if (sweet_vk_tex_download(vk, &gpu, pixels, (unsigned)bpr) != 0) {
 		smtl_log("MTLTexture: download of %lux%lu failed", (unsigned long)w, (unsigned long)h);
+		return;
+	}
+	cpu_stale = 0;
+}
+
+/* Before the CPU reads or partly writes `pixels`: fetch what the GPU drew since the last read-back. */
+- (void)syncCpu
+{
+	if (cpu_stale) {
+		[self syncFromGpu];
+		cpu_stale = 0;
 	}
 }
 - (NSUInteger)width { return w; }
@@ -2759,6 +2792,7 @@ smtl_texture_word(NSUInteger fmt)
 	    region.origin.y + region.size.height > h) {
 		return;
 	}
+	[self syncCpu];
 	for (NSUInteger row = 0; row < region.size.height; row++) {
 		memcpy((uint8_t *)bytes + row * bytes_per_row,
 		    pixels + (region.origin.y + row) * bpr + region.origin.x * bpp,
@@ -2780,6 +2814,7 @@ smtl_texture_word(NSUInteger fmt)
     withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytes_per_row
 {
 	(void)level;
+	[self syncCpu];	/* a partial write must land on the current pixels, not a stale mirror */
 	gpu_clean = 0;
 	if (bytes == NULL || region.origin.x + region.size.width > w ||
 	    region.origin.y + region.size.height > h) {
