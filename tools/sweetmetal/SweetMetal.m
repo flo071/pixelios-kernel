@@ -35,6 +35,8 @@
 #import <objc/runtime.h>
 
 #include <ctype.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <malloc/malloc.h>
@@ -2508,15 +2510,31 @@ smtl_texture_word(NSUInteger fmt)
 		SweetMTLTexture *rt = (SweetMTLTexture *)command->render_texture;
 		int is_p = [p isKindOfClass:[SweetMTLRenderPipeline class]];
 
-		smtl_log("ONCE draw %s + %s%s -> %lux%lu fmt %lu, texture 0 %lux%lu fmt %lu",
+		char texs[200] = "";
+		size_t tl = 0;
+
+		/* every bound fragment texture and sampler word: which variant reads what (dot pattern of run
+		 * cycle-20261218T070607Z under CA's translucent materials) */
+		for (unsigned i = 0; i < 16 && tl + 40 < sizeof(texs); i++) {
+			SweetMTLTexture *t = (SweetMTLTexture *)fragment_textures[i];
+			SweetMTLSamplerState *st = (SweetMTLSamplerState *)fragment_samplers[i];
+
+			if ([t isKindOfClass:[SweetMTLTexture class]]) {
+				tl += (size_t)snprintf(texs + tl, sizeof(texs) - tl, " t%u=fmt%lu", i, (unsigned long)t->pixel_format);
+			}
+			if ([st isKindOfClass:[SweetMTLSamplerState class]]) {
+				tl += (size_t)snprintf(texs + tl, sizeof(texs) - tl, " s%u=%#x", i, st->word);
+			}
+		}
+		smtl_log("ONCE draw %s %016llx + %s %016llx%s -> %lux%lu fmt %lu:%s",
 		    is_p && p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
+		    is_p && p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
 		    is_p && p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+		    is_p && p->var != NULL ? (unsigned long long)p->var->fhash : 0ull,
 		    is_p && p->vk_pipeline != VK_NULL_HANDLE ? (p->var != NULL ? " (var)" : " (M5)") : " (stub)",
 		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->w : 0,
 		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->h : 0,
-		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->pixel_format : 0,
-		    ft != nil ? (unsigned long)ft->w : 0, ft != nil ? (unsigned long)ft->h : 0,
-		    ft != nil ? (unsigned long)ft->pixel_format : 0);
+		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->pixel_format : 0, texs);
 	}
 	smtl_log("M5: %s %lu%s%s (pipeline %s%s%s, viewport %.0fx%.0f at %.0f,%.0f, scissor %lux%lu, "
 	    "vertex buffers %u [%lu bytes%s], fragment textures %u [%lux%lu fmt %lu])",
@@ -4600,10 +4618,59 @@ sweet_make_device_class(void)
 	return cls;
 }
 
+/*
+ * CA_PRINT_BACKDROPS / CA_PRINT_OFFSCREENS print to stdout/stderr, which launchd sends nowhere: when either is in
+ * the environment (sweetenv), the process's stdout and stderr go into a pipe whose lines are logged, each distinct
+ * line once and at most 400 (the USB log dies under floods). SweetMetal's own lines are skipped (they also go to
+ * stderr and would loop).
+ */
+static void *
+smtl_stdio_reader(void *arg)
+{
+	FILE *in = fdopen((int)(intptr_t)arg, "r");
+	char line[400];
+	unsigned n = 0;
+
+	while (in != NULL && fgets(line, sizeof(line), in) != NULL) {
+		line[strcspn(line, "\n")] = 0;
+		if (strncmp(line, SMTL_TAG, strlen(SMTL_TAG)) == 0 || line[0] == 0 || n >= 400) {
+			continue;
+		}
+		n++;
+		smtl_log("ONCE stdio: %s", line);
+	}
+	return NULL;
+}
+
+static void
+smtl_capture_stdio(void)
+{
+	int fd[2];
+	pthread_t t;
+
+	if (getenv("CA_PRINT_BACKDROPS") == NULL && getenv("CA_PRINT_OFFSCREENS") == NULL) {
+		return;
+	}
+	if (pipe(fd) != 0) {
+		return;
+	}
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	setvbuf(stderr, NULL, _IOLBF, 0);
+	dup2(fd[1], 1);
+	dup2(fd[1], 2);
+	close(fd[1]);
+	if (pthread_create(&t, NULL, smtl_stdio_reader, (void *)(intptr_t)fd[0]) == 0) {
+		pthread_detach(t);
+	}
+	smtl_log("stdout/stderr captured for CA_PRINT_*");
+}
+
 __attribute__((constructor)) static void
 sweet_metal_register(void)
 {
 	Class dev = sweet_make_device_class();
+
+	smtl_capture_stdio();
 
 	if (smtl_trace_wanted()) {
 		static const char *names[] = { "SweetMTLBuffer", "SweetMTLQueue", "SweetMTLCommandBuffer", "SweetMTLBlitEncoder",
