@@ -1498,7 +1498,7 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, cons
 	}
 }
 
-/* SMTL_CA_WATCH=x,y (diagnostic): after every CA draw into a screen-sized target whose scissor holds pixel x,y,
+/* SMTL_CA_WATCH=x:y (diagnostic): after every CA draw into a screen-sized target whose scissor holds pixel x,y,
  * read that texel back and log the draw when it changed it (pair, variant hashes, bound textures): which draw
  * paints the red corners above the Control Center sliders (run cycle-20261218T130416Z). First 400 changes. */
 static void
@@ -1515,7 +1515,8 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 	if (on < 0) {
 		const char *e = getenv("SMTL_CA_WATCH");
 
-		on = e != NULL && sscanf(e, "%u,%u", &wx, &wy) == 2;
+		/* any separator: sweetenv splits its value at commas, so the boot image passes x:y */
+		on = e != NULL && sscanf(e, "%u%*[^0-9]%u", &wx, &wy) == 2;
 		smtl_log("watch: %s (%u,%u)", on ? "on" : "off", wx, wy);
 	}
 	if (!on || count >= 400 || d->target == NULL || d->target->width < 1000 || d->target->height < 2000 ||
