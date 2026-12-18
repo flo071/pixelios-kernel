@@ -2510,23 +2510,26 @@ smtl_texture_word(NSUInteger fmt)
 		SweetMTLTexture *rt = (SweetMTLTexture *)command->render_texture;
 		int is_p = [p isKindOfClass:[SweetMTLRenderPipeline class]];
 
-		char texs[200] = "";
+		char texs[400] = "";
 		size_t tl = 0;
 
 		/* every bound fragment texture and sampler word: which variant reads what (dot pattern of run
 		 * cycle-20261218T070607Z under CA's translucent materials) */
-		for (unsigned i = 0; i < 16 && tl + 40 < sizeof(texs); i++) {
+		for (unsigned i = 0; i < 16 && tl + 60 < sizeof(texs); i++) {
 			SweetMTLTexture *t = (SweetMTLTexture *)fragment_textures[i];
 			SweetMTLSamplerState *st = (SweetMTLSamplerState *)fragment_samplers[i];
 
 			if ([t isKindOfClass:[SweetMTLTexture class]]) {
-				tl += (size_t)snprintf(texs + tl, sizeof(texs) - tl, " t%u=fmt%lu", i, (unsigned long)t->pixel_format);
+				/* size and IOSurface id too: which image CA reads as a backdrop (ca25: wallpaper left,
+				 * black right in the App Library with CA_DISABLE_INPLACE_SHADERS) */
+				tl += (size_t)snprintf(texs + tl, sizeof(texs) - tl, " t%u=%lux%lu/fmt%lu/s%u", i,
+				    (unsigned long)t->w, (unsigned long)t->h, (unsigned long)t->pixel_format, t->surface_id);
 			}
 			if ([st isKindOfClass:[SweetMTLSamplerState class]]) {
 				tl += (size_t)snprintf(texs + tl, sizeof(texs) - tl, " s%u=%#x", i, st->word);
 			}
 		}
-		smtl_log("ONCE draw %s %016llx + %s %016llx%s -> %lux%lu fmt %lu:%s",
+		smtl_log("ONCE draw %s %016llx + %s %016llx%s -> %lux%lu fmt %lu s%u:%s",
 		    is_p && p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
 		    is_p && p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
 		    is_p && p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
@@ -2534,7 +2537,8 @@ smtl_texture_word(NSUInteger fmt)
 		    is_p && p->vk_pipeline != VK_NULL_HANDLE ? (p->var != NULL ? " (var)" : " (M5)") : " (stub)",
 		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->w : 0,
 		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->h : 0,
-		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->pixel_format : 0, texs);
+		    [rt isKindOfClass:[SweetMTLTexture class]] ? (unsigned long)rt->pixel_format : 0,
+		    [rt isKindOfClass:[SweetMTLTexture class]] ? rt->surface_id : 0, texs);
 	}
 	smtl_log("M5: %s %lu%s%s (pipeline %s%s%s, viewport %.0fx%.0f at %.0f,%.0f, scissor %lux%lu, "
 	    "vertex buffers %u [%lu bytes%s], fragment textures %u [%lux%lu fmt %lu])",
