@@ -45,6 +45,7 @@
 
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
+static void smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx);
 #include "sweet_m3_spv.h"
 #include "sweet_m4_spv.h"
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
@@ -1187,6 +1188,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 				    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
 				break;
 			}
+			smtl_probe_draw(vk, &cd, i);
 			gpu_draws++;
 		}
 		if (target_tex != NULL) {
@@ -1384,6 +1386,49 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 }
 
 @end
+
+/* SMTL_CA_PROBE (diagnostic): after a CA draw into a mid-sized offscreen target, read back the target and its
+ * first textures and log the texel at two normalized points as stored bytes (BGRA8 images: b,g,r,a), to see
+ * which draw of a backdrop chain changes the colour order. First 40 such draws per process. */
+static void
+smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx)
+{
+	static int on = -1, count;
+	const float pts[2][2] = { { 0.5f, 0.3f }, { 0.85f, 0.15f } };
+	char line[512];
+	size_t n = 0;
+
+	if (on < 0) {
+		on = getenv("SMTL_CA_PROBE") != NULL;
+	}
+	if (!on || count >= 40 || d->target == NULL || d->target->bpp != 4 || d->target->width < 300 ||
+	    d->target->height < 100 || (d->target->width >= 1125 && d->target->height >= 2436)) {
+		return;
+	}
+	count++;
+	for (unsigned k = 0; k < 4 && n < sizeof(line) - 64; k++) {
+		struct sweet_vk_tex *t = k == 0 ? d->target : (k - 1 < d->tex_count ? d->tex[k - 1] : NULL);
+		uint8_t *px;
+
+		if (t == NULL || t->bpp != 4 || t->image == VK_NULL_HANDLE) {
+			continue;
+		}
+		px = malloc((size_t)t->width * t->height * 4);
+		if (px == NULL || sweet_vk_tex_download(vk, t, px, t->width * 4) != 0) {
+			free(px);
+			continue;
+		}
+		n += (size_t)snprintf(line + n, sizeof(line) - n, " %s%ux%u/vk%d", k == 0 ? "dst=" : "t=", t->width,
+		    t->height, t->vk_format);
+		for (unsigned q = 0; q < 2; q++) {
+			const uint8_t *c = px + ((size_t)(pts[q][1] * t->height) * t->width + (size_t)(pts[q][0] * t->width)) * 4;
+
+			n += (size_t)snprintf(line + n, sizeof(line) - n, " [%u,%u,%u,%u]", c[0], c[1], c[2], c[3]);
+		}
+		free(px);
+	}
+	smtl_log("probe draw %u:%s", idx, line);
+}
 
 @implementation SweetMTLBlitEncoder
 
