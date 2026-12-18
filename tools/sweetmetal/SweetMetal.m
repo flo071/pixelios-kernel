@@ -44,6 +44,7 @@
 #include "sweet_m4_spv.h"
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
 #include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
+#include "ca_var.h"		/* M7: CA's specialised uber-shader pairs (gen-ca-variants.py), empty unless CA_VAR_H was set */
 #include "app_spv.h"		/* M6: app/framework libraries (gen-app-spv.py), empty unless APP_METALLIBS was set */
 
 extern int sweet_drm_csf_heap_small;	/* sweet_drm_csf.c (Mesa CSF shim, linked into this bundle) */
@@ -428,9 +429,15 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	void *map;
 	NSUInteger length;
 	NSUInteger options;
+	/* M7: newBufferWithBytesNoCopy: the client's memory is the buffer's contents; the VkBuffer gets a copy of it
+	 * when a command buffer that uses it is replayed (syncClient). CA keeps its vertex data so. */
+	void *client;
+	void (^client_free)(void *, NSUInteger);
+	unsigned client_gen;		/* the commit generation of the last copy */
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v length:(NSUInteger)len
     options:(NSUInteger)opts bytes:(const void *)bytes;
+- (void)syncClient:(unsigned)gen;
 @end
 
 @interface SweetMTLQueue : SweetForward <MTLCommandQueue> {
@@ -454,6 +461,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	id dev;
 	VkSampler vk_sampler;
 	NSString *label;
+	uint32_t word;			/* M7: metal2vulkan's SamplerWord of the descriptor (RESOURCE-ID.md "The sampler word") */
 }
 - (id)initWithDevice:(id)d sampler:(VkSampler)s;
 @end
@@ -490,6 +498,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int gpu_attempted;
 	int gpu_clean;		/* the image holds the current `pixels` */
 	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
+	unsigned surface_id;		/* M7: the IOSurface it wraps (0 = none), for the pass witness */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
@@ -522,6 +531,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int app, src_alpha, dst_alpha;
 	const uint32_t *app_v, *app_f;
 	unsigned app_vsz, app_fsz;
+	const struct ca_var_entry *var;	/* M7: a specialised CA pair: push fields per metal2vulkan's identity domains */
 }
 - (id)initWithDevice:(id)d vertex:(NSString *)v fragment:(NSString *)f;
 - (void)setVk:(VkPipeline)p layout:(VkPipelineLayout)l pass:(VkRenderPass)rp;
@@ -534,6 +544,8 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	id dev;
 	NSString *name;
 	NSString *label;
+	uint64_t fc_hash;		/* M7: hash of the function-constant values it was specialised with */
+	int fc_set;
 }
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v name:(NSString *)n;
 @end
@@ -561,7 +573,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 @end
 
 /* M5: one recorded CA draw: the encoder's state at the draw call. */
-#define SMTL_MAX_DRAWS 64
+#define SMTL_MAX_DRAWS 512	/* M7: CA's compositor fills 64 in many passes (run cycle-20261217T234506Z) */
 struct smtl_draw {
 	id pipeline;
 	int type;
@@ -575,10 +587,17 @@ struct smtl_draw {
 	id vb[8];
 	NSUInteger vboff[8];
 	unsigned vb_count;
-	id tex[8];
+	id tex[16];
 	unsigned tex_count;
-	uint8_t push[64];
+	uint8_t push[128];
 	unsigned push_len;
+	/* M7: a specialised pair's samplers (element 1 + slot), its constexpr samplers (elements 31, 30) and whether
+	 * it reads color attachment 0 (framebuffer fetch: sampled-image element 30) */
+	VkSampler smp[16];
+	uint32_t cx[2];
+	unsigned cx_count;
+	int fetch;
+	int var;
 	/* M6: buffer arguments of an app pipeline: index b = vertex buffer b (0..7) / fragment buffer b-16 */
 	id sb[24];
 	NSUInteger sboff[24];
@@ -639,12 +658,14 @@ struct smtl_draw {
 	unsigned fragment_buffer_count;
 	id vertex_bytes_buf[8];		/* M6: setVertexBytes/setFragmentBytes of app pipelines as small buffers */
 	id fragment_bytes_buf[8];
-	id fragment_textures[8];
+	id fragment_textures[16];
 	unsigned fragment_texture_count;
 	id vertex_textures[4];
 	unsigned vertex_texture_count;
-	id fragment_samplers[8];
+	id fragment_samplers[16];
 	unsigned fragment_sampler_count;
+	uint64_t vertex_bytes_addr[8];	/* M7: device address of setVertexBytes/setFragmentBytes copies (0 = none) */
+	uint64_t fragment_bytes_addr[8];
 	uint8_t vertex_bytes[256];	/* setVertexBytes: Metal's push constants */
 	NSUInteger vertex_bytes_len;
 	uint8_t fragment_bytes[256];
@@ -699,13 +720,25 @@ struct smtl_draw {
 	if (vk != NULL) {
 		sweet_vk_buffer_destroy(vk, buf, mem);
 	}
+	if (client_free != nil) {
+		client_free(client, length);
+		[client_free release];
+	}
 	[label release];
 	[dev release];
 	[super dealloc];
 }
 
+- (void)syncClient:(unsigned)gen
+{
+	if (client != NULL && client_gen != gen) {
+		memcpy(map, client, length);
+		client_gen = gen;
+	}
+}
+
 - (NSUInteger)length { return length; }
-- (void *)contents { return map; }
+- (void *)contents { return client != NULL ? client : map; }
 - (id<MTLDevice>)device { return dev; }
 - (NSString *)label { return label; }
 - (void)setLabel:(NSString *)s { NSString *n = [s copy]; [label release]; label = n; }
@@ -714,6 +747,37 @@ struct smtl_draw {
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
 - (MTLResourceOptions)resourceOptions { return MTLResourceStorageModeShared; }
 - (void)didModifyRange:(NSRange)range { (void)range; }
+
+/* M7: a linear texture over the buffer's bytes (CA keeps layer images so: 600x600, 1380x900 ... "nil linear texture
+ * from buffer" in backboardd until now, run cycle-20261217T232816Z). The texture reads the contents in place; the
+ * buffer stays alive with it. */
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+    bytesPerRow:(NSUInteger)bytes_per_row
+{
+	SweetMTLTexture *t;
+
+	if (descriptor == nil || offset >= length || [descriptor height] == 0 ||
+	    offset + bytes_per_row * ([descriptor height] - 1) > length) {
+		smtl_log("M7: linear texture %lux%lu bpr %lu at %lu does not fit the buffer (%lu bytes)",
+		    (unsigned long)[descriptor width], (unsigned long)[descriptor height], (unsigned long)bytes_per_row,
+		    (unsigned long)offset, (unsigned long)length);
+		return nil;
+	}
+	t = [[SweetMTLTexture alloc] initWithDevice:dev width:[descriptor width] height:[descriptor height]
+	    format:[descriptor pixelFormat] base:(uint8_t *)[self contents] + offset bytesPerRow:bytes_per_row];
+	if (t != nil) {
+		objc_setAssociatedObject(t, (const void *)&smtl_buffer_quiet, self, OBJC_ASSOCIATION_RETAIN);
+	}
+	return t;
+}
+
+/* the private spelling CA uses (172 "unsupported" per boot, run cycle-20261217T234506Z) */
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+    bytesPerRow:(NSUInteger)bytes_per_row bytesPerImage:(NSUInteger)bytes_per_image
+{
+	(void)bytes_per_image;
+	return [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytes_per_row];
+}
 
 /* Metal on Apple GPUs exposes a buffer's GPU address (M5: CA's shaders read vertex data through it). */
 - (uint64_t)gpuAddress { return gpu_address; }
@@ -940,6 +1004,23 @@ struct smtl_draw {
 			[target syncToGpu];	/* keep what is already there */
 		}
 		target_tex = [target gpuTexture];
+		{
+			/* M7: buffers over client memory (newBufferWithBytesNoCopy) get their current contents, once per commit */
+			static unsigned gen;
+
+			gen++;
+			for (unsigned i = 0; i < draw_count; i++) {
+				struct smtl_draw *dr = &draws[i];
+
+				for (unsigned k = 0; k < dr->vb_count && k < 8; k++) {
+					if ([dr->vb[k] isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->vb[k] syncClient:gen];
+				}
+				for (unsigned k = 0; k < 24; k++) {
+					if ([dr->sb[k] isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->sb[k] syncClient:gen];
+				}
+				if ([dr->ibo isKindOfClass:[SweetMTLBuffer class]]) [(SweetMTLBuffer *)dr->ibo syncClient:gen];
+			}
+		}
 		for (unsigned i = 0; target_tex != NULL && i < draw_count; i++) {
 			struct smtl_draw *dr = &draws[i];
 			SweetMTLRenderPipeline *p = (SweetMTLRenderPipeline *)dr->pipeline;
@@ -1002,7 +1083,23 @@ struct smtl_draw {
 					cd.vbo_count++;
 				}
 			}
-			for (unsigned k = 0; k < dr->tex_count && k < 8; k++) {
+			if (dr->var) {
+				/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
+				cd.var = 1;
+				cd.fetch = dr->fetch;
+				cd.cx_count = dr->cx_count;
+				memcpy(cd.cx, dr->cx, sizeof(cd.cx));
+				memcpy(cd.smp, dr->smp, sizeof(cd.smp));
+				for (unsigned k = 0; k < dr->tex_count && k < 16; k++) {
+					SweetMTLTexture *t = (SweetMTLTexture *)dr->tex[k];
+
+					if ([t isKindOfClass:[SweetMTLTexture class]] && [t syncToGpu] == 0) {
+						cd.tex[k] = [t gpuTexture];
+					}
+				}
+				cd.tex_count = dr->tex_count;
+			}
+			for (unsigned k = 0; !dr->var && k < dr->tex_count && k < 8; k++) {
 				SweetMTLTexture *t = (SweetMTLTexture *)dr->tex[k];
 
 				if (![t isKindOfClass:[SweetMTLTexture class]] || [t syncToGpu] != 0) {
@@ -1109,6 +1206,32 @@ struct smtl_draw {
 				    (unsigned long)(target->w * target->h), first, (unsigned long long)(vi.phys_footprint >> 10),
 				    (unsigned long long)(vi.internal >> 10), (unsigned long)(ms.size_in_use >> 10), (unsigned long)(ms.size_allocated >> 10));
 			}
+		}
+		if (gpu_draws > 0 && ((SweetMTLRenderPipeline *)render_pipeline)->var != NULL && target->pixels != NULL &&
+		    target->bpp == 4) {
+			/* M7 witness: what CA's own compositor left in its target (every 8th pixel of every 8th row), the first
+			 * 40 passes and then every 200th */
+			static unsigned passes;
+			unsigned long any = 0, opaque = 0, n = 0;
+			uint32_t centre;
+
+			if (passes < 40 || passes % 200 == 0) {
+				for (NSUInteger y = 0; y < target->h; y += 8) {
+					const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
+
+					for (NSUInteger x = 0; x < target->w; x += 8, n++) {
+						any += (row[x] & 0xffffff) != 0;
+						opaque += (row[x] >> 24) == 0xff;
+					}
+				}
+				centre = *(const uint32_t *)(target->pixels + (target->h / 2) * target->bpr + (target->w / 2) * 4);
+				smtl_log("M7: CA pass %u: %u draw(s) -> %lux%lu target fmt %lu (load %d, %s %u): %lu/%lu sampled pixels coloured, "
+				    "%lu opaque, centre 0x%08x", passes, gpu_draws, (unsigned long)target->w, (unsigned long)target->h,
+				    (unsigned long)target->pixel_format, render_load, target->owns_pixels ? "own memory" :
+				    (target->surface_id ? "IOSurface" : "buffer"), target->surface_id,
+				    any, n, opaque, centre);
+			}
+			passes++;
 		}
 		if (gpu_draws > 0) {
 			static int logged;
@@ -1388,6 +1511,179 @@ struct smtl_draw {
 
 @end
 
+/*
+ * M7: the function-constant values a client specialises a function with (CA's fixed_* uber shaders: translated
+ * without them, the fragment module has no texture access at all). The key is the FNV-1a 64 hash of the canonical
+ * string gen-ca-variants.py builds too: the constants sorted by name, each "name=Type:value;" (Type the MTLDataType
+ * suffix, value without spaces), parsed from [MTLFunctionConstantValues description] ("name: N; type:
+ * MTLDataTypeT; value: (V)"). Each new (function, hash) is logged once per process as "FCV <hash> <function>
+ * n=<count> @<offset>: <entries>" in 200-character pieces; the first variant of a function lists every constant
+ * (the template gen-ca-variants.py takes names and types from), later ones only the non-zero values.
+ */
+static uint64_t
+smtl_fc_hash(NSString *fn, id values)
+{
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static NSMutableSet *seen;		/* "function hash" already logged (retained: MRC build) */
+	static NSMutableSet *templates;		/* functions whose full list was logged */
+	NSString *desc;
+	NSMutableArray *all, *nonzero;
+	const char *c;
+	uint64_t h = 0xcbf29ce484222325ull;
+
+	if (values == nil || fn == nil) {
+		return 0;
+	}
+	desc = [values description];
+	all = [NSMutableArray array];
+	nonzero = [NSMutableArray array];
+	for (c = [desc UTF8String]; c != NULL && (c = strstr(c, "name: ")) != NULL; ) {
+		const char *n = c + 6, *ne = strchr(n, ';');
+		const char *t = ne != NULL ? strstr(ne, "type: MTLDataType") : NULL;
+		const char *te = t != NULL ? strchr(t + 17, ';') : NULL;
+		const char *v = te != NULL ? strstr(te, "value: (") : NULL;
+		const char *ve = v != NULL ? strchr(v + 8, ')') : NULL;
+		NSMutableString *val;
+		int zero = 1;
+
+		if (ve == NULL) {
+			break;
+		}
+		val = [NSMutableString string];
+		for (const char *x = v + 8; x < ve; x++) {
+			if (*x != ' ') {
+				[val appendFormat:@"%c", *x];
+				if (*x != '0' && *x != ',') {
+					zero = 0;
+				}
+			}
+		}
+		NSString *e = [NSString stringWithFormat:@"%.*s=%.*s:%@;", (int)(ne - n), n, (int)(te - (t + 17)), t + 17, val];
+		[all addObject:e];
+		if (!zero) {
+			[nonzero addObject:e];
+		}
+		c = ve;
+	}
+	if ([all count] == 0) {
+		return 0;
+	}
+	[all sortUsingSelector:@selector(compare:)];
+	[nonzero sortUsingSelector:@selector(compare:)];
+	for (NSString *e in all) {
+		for (const char *x = [e UTF8String]; *x != '\0'; x++) {
+			h = (h ^ (uint8_t)*x) * 0x100000001b3ull;
+		}
+	}
+	NSString *key = [NSString stringWithFormat:@"%@ %016llx", fn, (unsigned long long)h];
+	BOOL fresh, full;
+	os_unfair_lock_lock(&lock);
+	if (seen == nil) {
+		seen = [[NSMutableSet alloc] init];
+		templates = [[NSMutableSet alloc] init];
+	}
+	fresh = ![seen containsObject:key] && [seen count] < 400;
+	full = fresh && ![templates containsObject:fn];
+	if (fresh) {
+		[seen addObject:key];
+	}
+	if (full) {
+		[templates addObject:fn];
+	}
+	os_unfair_lock_unlock(&lock);
+	if (fresh) {
+		NSString *text = [(full ? all : nonzero) componentsJoinedByString:@""];
+		NSUInteger o = 0;
+
+		do {
+			NSString *piece = [text substringWithRange:NSMakeRange(o, MIN((NSUInteger)200, [text length] - o))];
+			smtl_log("FCV %016llx %s n=%u%s @%u: %s", (unsigned long long)h, [fn UTF8String],
+			    (unsigned)[all count], full ? " full" : "", (unsigned)o, [piece UTF8String]);
+			o += 200;
+		} while (o < [text length]);
+	}
+	return h;
+}
+
+/* M7: a copy of setVertexBytes/setFragmentBytes data the GPU reaches by address (the translated modules read every
+ * buffer slot through its device address). One 8 MiB ring per process; the first 4 KiB stay zero and are the
+ * address of a slot with nothing bound. A command buffer's draws run at commit, long before the ring wraps. */
+#define SMTL_RING_SIZE (8u << 20)
+#define SMTL_RING_ZERO 4096u
+static id smtl_ring;
+static NSUInteger smtl_ring_off = SMTL_RING_ZERO;
+static os_unfair_lock smtl_ring_lock = OS_UNFAIR_LOCK_INIT;
+
+static uint64_t
+smtl_ring_base(id dev)
+{
+	if (smtl_ring == nil && dev != nil) {
+		smtl_buffer_quiet = 1;
+		smtl_ring = [dev newBufferWithLength:SMTL_RING_SIZE options:0];
+		smtl_buffer_quiet = 0;
+		if (smtl_ring != nil) {
+			memset(((SweetMTLBuffer *)smtl_ring)->map, 0, SMTL_RING_ZERO);
+			smtl_log("M7: bytes ring %u bytes at %#llx", SMTL_RING_SIZE,
+			    (unsigned long long)((SweetMTLBuffer *)smtl_ring)->gpu_address);
+		}
+	}
+	return smtl_ring != nil ? ((SweetMTLBuffer *)smtl_ring)->gpu_address : 0;
+}
+
+static uint64_t
+smtl_ring_copy(id dev, const void *bytes, NSUInteger length)
+{
+	uint64_t base, addr;
+
+	if (bytes == NULL || length == 0 || length > 65536) {
+		return 0;
+	}
+	os_unfair_lock_lock(&smtl_ring_lock);
+	base = smtl_ring_base(dev);
+	if (base == 0) {
+		os_unfair_lock_unlock(&smtl_ring_lock);
+		return 0;
+	}
+	if (smtl_ring_off + length > SMTL_RING_SIZE) {
+		smtl_ring_off = SMTL_RING_ZERO;
+	}
+	memcpy((uint8_t *)((SweetMTLBuffer *)smtl_ring)->map + smtl_ring_off, bytes, length);
+	addr = base + smtl_ring_off;
+	smtl_ring_off = (smtl_ring_off + length + 255) & ~(NSUInteger)255;
+	os_unfair_lock_unlock(&smtl_ring_lock);
+	return addr;
+}
+
+/* M7: metal2vulkan's TextureWord (RESOURCE-ID.md "The texture word") for an unswizzled colour format: the raw
+ * MTLPixelFormat in bits 16-31; border texels (bit 3c+b: channel c reads 1 for border colour b = 0 transparent
+ * black, 1 opaque black, 2 opaque white); bit 12 where the format has no alpha. */
+static uint32_t
+smtl_texture_word(NSUInteger fmt)
+{
+	int alpha = 1, red_only = 0;
+	uint32_t w;
+
+	switch (fmt) {
+	case 10: case 11: case 12: case 13: case 14: case 20: case 25: case 53: case 54: case 55:	/* R8/R16/R32 */
+		alpha = 0; red_only = 1; break;
+	case 554: case 555:	/* BGR10_XR(_sRGB) */
+		alpha = 0; break;
+	default:
+		break;
+	}
+	w = (uint32_t)(fmt & 0xffff) << 16;
+	w |= 1u << 2;					/* red reads 1 for opaque white */
+	if (!red_only) {
+		w |= (1u << 5) | (1u << 8);		/* green, blue for opaque white */
+	}
+	if (alpha) {
+		w |= (1u << 10) | (1u << 11);		/* alpha for opaque black and white */
+	} else {
+		w |= (1u << 9) | (1u << 10) | (1u << 11) | (1u << 12);
+	}
+	return w;
+}
+
 @implementation SweetMTLLibrary
 
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
@@ -1476,15 +1772,30 @@ struct smtl_draw {
 	}
 	smtl_log("M5: function descriptor \"%s\"%s", [[descriptor name] UTF8String],
 	    [descriptor specializedName] != nil ? " (specialized)" : "");
-	return [self newFunctionWithName:[descriptor name]];
+	{
+		SweetMTLFunction *f = (SweetMTLFunction *)[self newFunctionWithName:[descriptor name]];
+
+		if (f != nil && [descriptor constantValues] != nil) {
+			f->fc_hash = smtl_fc_hash([descriptor name], [descriptor constantValues]);
+			f->fc_set = f->fc_hash != 0;
+		}
+		return f;
+	}
 }
 
 - (id<MTLFunction>)newFunctionWithName:(NSString *)n constantValues:(id)values
     error:(NSError **)err
 {
-	(void)values;
 	(void)err;
-	return [self newFunctionWithName:n];
+	{
+		SweetMTLFunction *f = (SweetMTLFunction *)[self newFunctionWithName:n];
+
+		if (f != nil && values != nil) {
+			f->fc_hash = smtl_fc_hash(n, values);
+			f->fc_set = f->fc_hash != 0;
+		}
+		return f;
+	}
 }
 
 /* private variant MapKit's snapshot service uses (1991 calls, run cycle-20261217T144651Z); the archive is not consulted */
@@ -1870,7 +2181,7 @@ struct smtl_draw {
 
 	(void)push;
 	(void)len;
-	if (vk == NULL) {
+	if (vk == NULL || vk_pipeline == VK_NULL_HANDLE) {	/* a stub (no SPIR-V): never build a variant of it (vk format 0 asserted in PanVK, run cycle-20261217T224501Z) */
 		return VK_NULL_HANDLE;
 	}
 	if (topology == base_topology || topology < 0 || topology > 5) {
@@ -1880,7 +2191,10 @@ struct smtl_draw {
 	if (*slot != VK_NULL_HANDLE) {
 		return *slot;
 	}
-	if (app ? sweet_vk_ca_pipeline3(vk, vk_format, blend, src_factor, dst_factor, src_alpha, dst_alpha, 1,
+	if (var != NULL ? sweet_vk_ca_pipeline3(vk, vk_format, blend, src_factor, dst_factor, src_alpha, dst_alpha, 0,
+	    var->vw, var->vsz, var->fw, var->fsz, attr, attr_count, vb, vb_count, topology, slot, &vk_layout,
+	    &vk_pass) != 0 :
+	    app ? sweet_vk_ca_pipeline3(vk, vk_format, blend, src_factor, dst_factor, src_alpha, dst_alpha, 1,
 	    app_v, app_vsz, app_f, app_fsz, NULL, 0, NULL, 0, topology, slot, &vk_layout, &vk_pass) != 0 :
 	    sweet_vk_ca_pipeline2(vk, vk_format, blend, src_factor, dst_factor,
 	    ca_spv_vert_words(vertex_name), ca_spv_vert_size(vertex_name),
@@ -1933,11 +2247,13 @@ struct smtl_draw {
 {
 	for (unsigned i = 0; i < 8; i++) {
 		[vertex_buffers[i] release];
-		[fragment_textures[i] release];
 		[fragment_buffers[i] release];
-		[fragment_samplers[i] release];
 		[vertex_bytes_buf[i] release];
 		[fragment_bytes_buf[i] release];
+	}
+	for (unsigned i = 0; i < 16; i++) {
+		[fragment_textures[i] release];
+		[fragment_samplers[i] release];
 	}
 	for (unsigned i = 0; i < 4; i++) {
 		[vertex_textures[i] release];
@@ -1978,6 +2294,7 @@ struct smtl_draw {
 	vertex_offsets[index] = offset;
 	[vertex_bytes_buf[index] release];	/* the last binding of an index wins */
 	vertex_bytes_buf[index] = nil;
+	vertex_bytes_addr[index] = 0;
 	if (index + 1 > vertex_buffer_count) {
 		vertex_buffer_count = (unsigned)index + 1;
 	}
@@ -2017,6 +2334,9 @@ struct smtl_draw {
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
+	if (index < 8) {
+		vertex_bytes_addr[index] = smtl_ring_copy([self device], bytes, length);
+	}
 	[self appBytes:bytes length:length atIndex:index fragment:0];
 	if (index != 0 || bytes == NULL || length > sizeof(vertex_bytes)) {
 		return;
@@ -2027,6 +2347,9 @@ struct smtl_draw {
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
+	if (index < 8) {
+		fragment_bytes_addr[index] = smtl_ring_copy([self device], bytes, length);
+	}
 	[self appBytes:bytes length:length atIndex:index fragment:1];
 	if (index != 0 || bytes == NULL || length > sizeof(fragment_bytes)) {
 		return;
@@ -2060,6 +2383,7 @@ struct smtl_draw {
 	fragment_offsets[index] = offset;
 	[fragment_bytes_buf[index] release];
 	fragment_bytes_buf[index] = nil;
+	fragment_bytes_addr[index] = 0;
 	if (index + 1 > fragment_buffer_count) {
 		fragment_buffer_count = (unsigned)index + 1;
 	}
@@ -2079,7 +2403,7 @@ struct smtl_draw {
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
-	if (index >= 8) {
+	if (index >= 16) {
 		return;
 	}
 	[fragment_samplers[index] release];
@@ -2102,7 +2426,7 @@ struct smtl_draw {
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
-	if (index >= 8) {
+	if (index >= 16) {
 		return;
 	}
 	[fragment_textures[index] release];
@@ -2142,6 +2466,78 @@ struct smtl_draw {
 	}
 }
 
+/*
+ * M7: the push block of a specialised CA pair under metal2vulkan's identity domains (docs/API.md section 5 and
+ * RESOURCE-ID.md of the translator): a buffer slot pushes its device address (bound buffer + offset, the
+ * setBytes copy, or the ring's zero page) less 2^31; a texture slot k its resource ID, index 1 + k (set 1's
+ * sampled-image element the draw writes) | TextureWord << 32; a sampler slot k index 1 + k | SamplerWord << 32;
+ * a constexpr sampler the u32 index of the element holding it (31, then 30); a read of colour attachment 0 the
+ * u32 index 30 of the sampled-image element holding a copy of the target from before the draw.
+ */
+- (void)varPush:(struct smtl_draw *)d
+{
+	const struct ca_var_entry *v = ((SweetMTLRenderPipeline *)pipeline)->var;
+	uint64_t zero = smtl_ring_base([self device]);
+
+	memset(d->push, 0, sizeof(d->push));
+	d->push_len = 128;
+	d->var = 1;
+	for (unsigned f = 0; f < v->field_count; f++) {
+		const struct ca_var_field *fl = &v->fields[f];
+		uint64_t q = 0;
+
+		if (fl->offset + fl->size > sizeof(d->push)) {
+			continue;
+		}
+		if (fl->kind == 0 && fl->cls == 0) {		/* buffer slot */
+			unsigned k = fl->index;
+			uint64_t a = zero;
+
+			if (k < 8 && fl->stage == 0) {
+				SweetMTLBuffer *b = (SweetMTLBuffer *)vertex_buffers[k];
+
+				a = vertex_bytes_addr[k] ? vertex_bytes_addr[k] :
+				    [b isKindOfClass:[SweetMTLBuffer class]] && b->gpu_address ? b->gpu_address + vertex_offsets[k] : zero;
+				if (!vertex_bytes_addr[k] && [b isKindOfClass:[SweetMTLBuffer class]] && d->sb[k] == nil) {
+					d->sb[k] = [b retain];
+				}
+			} else if (k < 8) {
+				SweetMTLBuffer *b = (SweetMTLBuffer *)fragment_buffers[k];
+
+				a = fragment_bytes_addr[k] ? fragment_bytes_addr[k] :
+				    [b isKindOfClass:[SweetMTLBuffer class]] && b->gpu_address ? b->gpu_address + fragment_offsets[k] : zero;
+				if (!fragment_bytes_addr[k] && [b isKindOfClass:[SweetMTLBuffer class]] && d->sb[16 + k] == nil) {
+					d->sb[16 + k] = [b retain];
+				}
+			}
+			q = a - 0x80000000ull;
+		} else if (fl->kind == 0 && fl->cls == 1) {	/* texture slot */
+			SweetMTLTexture *t = fl->stage == 1 && fl->index < 16 ? (SweetMTLTexture *)fragment_textures[fl->index] : nil;
+
+			if ([t isKindOfClass:[SweetMTLTexture class]]) {
+				q = (uint64_t)(1 + fl->index) | (uint64_t)smtl_texture_word(t->pixel_format) << 32;
+			}
+		} else if (fl->kind == 0 && fl->cls == 2) {	/* sampler slot */
+			SweetMTLSamplerState *st = fl->stage == 1 && fl->index < 16 ?
+			    (SweetMTLSamplerState *)fragment_samplers[fl->index] : nil;
+
+			q = 1 + fl->index;
+			if ([st isKindOfClass:[SweetMTLSamplerState class]]) {
+				q |= (uint64_t)st->word << 32;
+				d->smp[fl->index] = st->vk_sampler;
+			}
+		} else if (fl->kind == 1) {			/* framebuffer fetch of colour attachment 0 */
+			q = 30;
+			d->fetch = 1;
+		} else if (fl->kind == 2 && d->cx_count < 2) {	/* constexpr sampler */
+			d->cx[d->cx_count] = fl->extra;
+			q = 31 - d->cx_count;
+			d->cx_count++;
+		}
+		memcpy(d->push + fl->offset, &q, fl->size < 8 ? fl->size : 8);
+	}
+}
+
 /* Snapshot the encoder state into the command buffer's draw list. */
 - (void)recordDraw:(const char *)what type:(MTLPrimitiveType)type vertexCount:(NSUInteger)count
     indexCount:(NSUInteger)index_count indexType:(MTLIndexType)index_type
@@ -2176,10 +2572,14 @@ struct smtl_draw {
 		d->vboff[i] = vertex_offsets[i];
 	}
 	d->vb_count = vertex_buffer_count > 8 ? 8 : vertex_buffer_count;
-	for (i = 0; i < fragment_texture_count && i < 8; i++) {
+	for (i = 0; i < fragment_texture_count && i < 16; i++) {
 		d->tex[i] = [fragment_textures[i] retain];
 	}
-	d->tex_count = fragment_texture_count > 8 ? 8 : fragment_texture_count;
+	d->tex_count = fragment_texture_count > 16 ? 16 : fragment_texture_count;
+	if ([pipeline isKindOfClass:[SweetMTLRenderPipeline class]] && ((SweetMTLRenderPipeline *)pipeline)->var != NULL) {
+		[self varPush:d];
+		return;
+	}
 	if ([pipeline isKindOfClass:[SweetMTLRenderPipeline class]] && ((SweetMTLRenderPipeline *)pipeline)->app) {
 		for (i = 0; i < 8; i++) {
 			id vb = vertex_bytes_buf[i] != nil ? vertex_bytes_buf[i] : vertex_buffers[i];
@@ -2986,9 +3386,15 @@ sweet_client_allowed(const char *name)
 	sp.mag_filter = [descriptor magFilter] == MTLSamplerMinMagFilterNearest ? 0 : 1;
 	sp.mip_filter = [descriptor mipFilter] == MTLSamplerMipFilterNearest ? 0 :
 	    ([descriptor mipFilter] == MTLSamplerMipFilterNotMipmapped ? 0 : 1);
-	sp.address_u = (int)[descriptor sAddressMode];
-	sp.address_v = (int)[descriptor tAddressMode];
-	sp.address_w = (int)[descriptor rAddressMode];
+	/* MTLSamplerAddressMode -> VkSamplerAddressMode (raw values differ: Metal's 0 is clamp-to-edge, Vulkan's 0
+	 * repeat; until 2026-12-17 they were passed through, so CA's clamped samplers repeated) */
+	{
+		static const int vk_mode[6] = { 2, 2, 0, 1, 3, 3 };	/* edge, mirror-clamp (no ext), repeat, mirror, zero, border */
+
+		sp.address_u = vk_mode[[descriptor sAddressMode] < 6 ? [descriptor sAddressMode] : 0];
+		sp.address_v = vk_mode[[descriptor tAddressMode] < 6 ? [descriptor tAddressMode] : 0];
+		sp.address_w = vk_mode[[descriptor rAddressMode] < 6 ? [descriptor rAddressMode] : 0];
+	}
 	sp.max_lod = (float)[descriptor lodMaxClamp];
 	sp.min_lod = (float)[descriptor lodMinClamp];
 	sp.lod_bias = 0.0f;
@@ -2999,7 +3405,33 @@ sweet_client_allowed(const char *name)
 		return nil;
 	}
 	/* new* returns +1 (Cocoa ownership rule): autoreleased, ARC callers over-released it (FitnessWidget SIGSEGV in objc_release under an autorelease pool pop, log cycle-20261217T135126Z) */
-	return [[SweetMTLSamplerState alloc] initWithDevice:self sampler:s];
+	{
+		SweetMTLSamplerState *st = [[SweetMTLSamplerState alloc] initWithDevice:self sampler:s];
+		uint32_t w = 0;
+
+		/* metal2vulkan's SamplerWord (RESOURCE-ID.md "The sampler word"): raw Metal values per field */
+		w |= [descriptor normalizedCoordinates] ? 0 : 1u;
+		w |= [descriptor minFilter] == MTLSamplerMinMagFilterLinear ? 1u << 1 : 0;
+		w |= [descriptor magFilter] == MTLSamplerMinMagFilterLinear ? 1u << 2 : 0;
+		w |= (uint32_t)([descriptor mipFilter] & 3) << 3;
+		w |= (uint32_t)([descriptor sAddressMode] & 7) << 5;
+		w |= (uint32_t)([descriptor tAddressMode] & 7) << 8;
+		w |= (uint32_t)([descriptor rAddressMode] & 7) << 11;
+		w |= (uint32_t)([descriptor borderColor] & 3) << 14;
+		w |= (uint32_t)([descriptor maxAnisotropy] > 1) << 21;
+		w |= (15u - 15u) << 26;	/* lodMaxClamp: level 15 (any clamp at or past 15 levels) */
+		{
+			float mx = [descriptor lodMaxClamp], mn = [descriptor lodMinClamp];
+			unsigned lmax = mx >= 15.0f ? 15 : (unsigned)(mx + 0.5f), lmin = mn <= 0.0f ? 0 : (mn >= 15.0f ? 15 : (unsigned)(mn + 0.5f));
+
+			w |= (lmin & 15u) << 22;
+			w |= ((15u - lmax) & 15u) << 26;
+		}
+		if (st != nil) {
+			st->word = w;
+		}
+		return st;
+	}
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { (void)count; return NO; }
@@ -3319,6 +3751,27 @@ smtl_log_capability(const char *what, NSUInteger v, int yes)
 	    options:options bytes:NULL];
 }
 
+/* M7: CA's vertex arena (162 calls per boot, run cycle-20261217T230120Z, all "unsupported" until now: every CA draw
+ * read vertex buffer 0 as nil). The client's pages stay the contents; replay copies them into the VkBuffer. */
+- (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(NSUInteger)options
+    deallocator:(void (^)(void *, NSUInteger))deallocator
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	SweetMTLBuffer *b;
+
+	if (vk == NULL || bytes == NULL) {
+		return nil;
+	}
+	smtl_buffer_quiet = 1;
+	b = [[SweetMTLBuffer alloc] initWithDevice:self vk:vk length:length options:options bytes:bytes];
+	smtl_buffer_quiet = 0;
+	if (b != nil) {
+		b->client = bytes;
+		b->client_free = [deallocator copy];
+	}
+	return b;
+}
+
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length
     options:(NSUInteger)options
 {
@@ -3531,8 +3984,15 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	    (unsigned)IOSurfaceGetID(iosurface), (unsigned long)width, (unsigned long)height, base,
 	    (unsigned long)bpr, (unsigned long)sfmt, (unsigned long)format);
 	IOSurfaceUnlock(iosurface, kIOSurfaceLockAvoidSync, NULL);
-	return [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
-	    format:format base:base bytesPerRow:bpr];
+	{
+		SweetMTLTexture *t = [[SweetMTLTexture alloc] initWithDevice:self width:width height:height
+		    format:format base:base bytesPerRow:bpr];
+
+		if (t != nil) {
+			t->surface_id = (unsigned)IOSurfaceGetID(iosurface);
+		}
+		return t;
+	}
 }
 
 - (void)setGPUPriority:(NSUInteger)priority
@@ -3584,6 +4044,66 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	return [SweetForward new];	/* +1, see newSamplerStateWithDescriptor */
 }
 
+/* M7: a specialised CA pair: CA's vertex layout with each Metal attribute at the location the translated module
+ * reads it (ca_var_entry.loc; attributes the module does not read are left out), blending as described. */
+- (id)newVarPipeline:(MTLRenderPipelineDescriptor *)descriptor var:(const struct ca_var_entry *)var format:(int)vfmt
+{
+	struct sweet_vk *vk = sweet_device_vk(self);
+	MTLRenderPipelineColorAttachmentDescriptor *att = descriptor.colorAttachments[0];
+	MTLVertexDescriptor *vd = descriptor.vertexDescriptor;
+	SweetMTLRenderPipeline *ret = [[SweetMTLRenderPipeline alloc] initWithDevice:self
+	    vertex:[[descriptor vertexFunction] name] fragment:[[descriptor fragmentFunction] name]];
+	VkPipeline p = VK_NULL_HANDLE;
+	VkPipelineLayout l = VK_NULL_HANDLE;
+	VkRenderPass rp = VK_NULL_HANDLE;
+	unsigned max_buffer = 0;
+
+	if (vd != nil) {
+		for (NSUInteger i = 0; i < 16 && ret->attr_count < 16; i++) {
+			NSInteger fmt = (NSInteger)[vd.attributes[i] format];
+			int vfmt_attr = fmt != 0 ? smtl_vertex_vk_format((NSUInteger)fmt) : 0;
+
+			if (vfmt_attr == 0 || var->loc[i] < 0) {
+				continue;
+			}
+			ret->attr[ret->attr_count].location = var->loc[i];
+			ret->attr[ret->attr_count].vk_format = vfmt_attr;
+			ret->attr[ret->attr_count].offset = (uint32_t)[vd.attributes[i] offset];
+			ret->attr[ret->attr_count].buffer = (uint32_t)[vd.attributes[i] bufferIndex];
+			if (ret->attr[ret->attr_count].buffer + 1 > max_buffer) {
+				max_buffer = ret->attr[ret->attr_count].buffer + 1;
+			}
+			ret->attr_count++;
+		}
+		for (unsigned b = 0; b < max_buffer && b < 8; b++) {
+			ret->vb[b].stride = (uint32_t)[vd.layouts[b] stride];
+			ret->vb[b].per_instance = [vd.layouts[b] stepFunction] == MTLVertexStepFunctionPerInstance;
+		}
+		ret->vb_count = max_buffer > 8 ? 8 : max_buffer;
+	}
+	ret->var = var;
+	ret->vk_format = vfmt;
+	ret->blend = (int)[att isBlendingEnabled];
+	ret->src_factor = ca_vk_blend([att sourceRGBBlendFactor]);
+	ret->dst_factor = ca_vk_blend([att destinationRGBBlendFactor]);
+	ret->src_alpha = ca_vk_blend([att sourceAlphaBlendFactor]);
+	ret->dst_alpha = ca_vk_blend([att destinationAlphaBlendFactor]);
+	if (sweet_vk_ca_pipeline3(vk, vfmt, ret->blend, ret->src_factor, ret->dst_factor, ret->src_alpha, ret->dst_alpha,
+	    0, var->vw, var->vsz, var->fw, var->fsz, ret->attr, ret->attr_count, ret->vb, ret->vb_count,
+	    4 /* TRIANGLE_STRIP: CA's quads */, &p, &l, &rp) != 0) {
+		smtl_log("M7: pipeline %s %016llx + %s %016llx failed", var->vname, (unsigned long long)var->vhash,
+		    var->fname, (unsigned long long)var->fhash);
+		[ret release];
+		return nil;
+	}
+	[ret setVk:p layout:l pass:rp];
+	ret->base_topology = 4;
+	smtl_log("M7: pipeline %s %016llx + %s %016llx -> VkPipeline %p (%u attributes, %u fields, blend %d %d/%d)",
+	    var->vname, (unsigned long long)var->vhash, var->fname, (unsigned long long)var->fhash, p, ret->attr_count,
+	    var->field_count, ret->blend, ret->src_factor, ret->dst_factor);
+	return ret;
+}
+
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:
     (MTLRenderPipelineDescriptor *)descriptor error:(NSError **)err
 {
@@ -3612,6 +4132,34 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 		    (int)[att isBlendingEnabled], (unsigned long)[att sourceRGBBlendFactor],
 		    (unsigned long)[att destinationRGBBlendFactor], (unsigned long)[att rgbBlendOperation]);
 		smtl_log("M5: lookup v=%d f=%d count=%u vfmt=%d", ve != NULL, fe != NULL, ca_spv_count, vfmt);
+		{
+			SweetMTLFunction *vf = (SweetMTLFunction *)vertex, *ff = (SweetMTLFunction *)fragment;
+			const struct ca_var_entry *var = NULL;
+
+			if ([vf isKindOfClass:[SweetMTLFunction class]] && [ff isKindOfClass:[SweetMTLFunction class]] &&
+			    vf->fc_set && ff->fc_set) {
+				for (unsigned i = 0; i < ca_var_count; i++) {
+					if (ca_var[i].vname != NULL && ca_var[i].vhash == vf->fc_hash &&
+					    ca_var[i].fhash == ff->fc_hash && strcmp(ca_var[i].vname, [[vertex name] UTF8String]) == 0 &&
+					    strcmp(ca_var[i].fname, [[fragment name] UTF8String]) == 0) {
+						var = &ca_var[i];
+						break;
+					}
+				}
+				if (var == NULL) {
+					smtl_log("M7: no variant for %s %016llx + %s %016llx", [[vertex name] UTF8String],
+					    (unsigned long long)vf->fc_hash, [[fragment name] UTF8String],
+					    (unsigned long long)ff->fc_hash);
+				}
+			}
+			if (var != NULL && vfmt != 0) {
+				id r = [self newVarPipeline:descriptor var:var format:vfmt];
+
+				if (r != nil) {
+					return r;
+				}
+			}
+		}
 		if (ve != NULL && fe != NULL && vfmt != 0) {	/* M5: CA's own pipeline */
 			VkPipeline p = VK_NULL_HANDLE;
 			VkPipelineLayout l = VK_NULL_HANDLE;

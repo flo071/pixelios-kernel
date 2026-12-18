@@ -79,6 +79,7 @@ struct sweet_vk {
 	PFN_vkCreateSampler CreateSampler;
 	PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 	PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer;
+	PFN_vkCmdCopyImage CmdCopyImage;
 	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
 	PFN_vkResetCommandPool ResetCommandPool;
 	PFN_vkCmdClearColorImage CmdClearColorImage;
@@ -190,8 +191,17 @@ struct ca_draw {
 	int index_type;			/* VkIndexType */
 	uint32_t vertex_count;
 	int topology;			/* VkPrimitiveTopology */
-	struct sweet_vk_tex *tex[8];
+	struct sweet_vk_tex *tex[16];
 	unsigned tex_count;
+	/* M7: a specialised CA pair (gen-ca-variants.py): texture slot k at sampled-image element 1 + k, sampler slot
+	 * k (smp[k], VK_NULL_HANDLE = the default) at sampler element 1 + k, constexpr samplers cx[] (metal2vulkan's
+	 * constexpr word, low 32 bits) at elements 31 and 30, and with fetch a copy of the target from before the
+	 * draw at sampled-image element 30 */
+	int var;
+	VkSampler smp[16];
+	uint32_t cx[2];
+	unsigned cx_count;
+	int fetch;
 	/* M6: app modules (buffer arguments as storage buffers in set 0): binding b = vertex buffer b (0..7) or
 	 * fragment buffer b-16 (16..23); sbuf_mask has bit b set when sbuf[b] is bound */
 	int app;

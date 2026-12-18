@@ -89,6 +89,16 @@ else
 		'static const unsigned ca_spv_count = 0;' > "$O/ca_spv.h"
 fi
 
+# M7: CA's specialised uber-shader pairs (gen-ca-variants.py; generated from the user's root image and device logs).
+if [ -n "${CA_VAR_H:-}" ] && [ -s "$CA_VAR_H" ]; then
+	cp "$CA_VAR_H" "$O/ca_var.h"
+else
+	printf '%s\n' 'struct ca_var_field { uint8_t stage, kind, cls, index; uint16_t offset, size; uint32_t extra; };' \
+		'struct ca_var_entry { const char *vname; uint64_t vhash; const char *fname; uint64_t fhash; const uint32_t *vw; unsigned vsz; const uint32_t *fw; unsigned fsz; const struct ca_var_field *fields; unsigned field_count; unsigned push_end; signed char loc[16]; };' \
+		'static const struct ca_var_entry ca_var[] = { { 0 } };' \
+		'static const unsigned ca_var_count = 0;' > "$O/ca_var.h"
+fi
+
 # M6: SPIR-V of app/framework libraries whose binary pipeline archives (.pipelinelib) the plugin reads.
 # APP_METALLIBS="TAG=PATH ..." (TAG = the framework directory, e.g. ActivityRingsUI.framework); needs the crates.io
 # metal2vulkan 0.1.0 CLI (METAL2VULKAN_APP, default metal2vulkan) and llvm-dis 21 (LLVM_DIS, default llvm-dis-21).

@@ -260,6 +260,7 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	GET_DEV_AS(CreateFramebuffer2, PFN_vkCreateFramebuffer, "vkCreateFramebuffer");
 	GET_DEV(CreateSampler, "vkCreateSampler");
 	GET_DEV(CmdCopyImageToBuffer, "vkCmdCopyImageToBuffer");
+	GET_DEV(CmdCopyImage, "vkCmdCopyImage");
 	GET_DEV(CmdCopyBufferToImage, "vkCmdCopyBufferToImage");
 	GET_DEV(CmdPipelineBarrier, "vkCmdPipelineBarrier");
 	{
@@ -1144,7 +1145,7 @@ ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
 	layouts[1] = ca_set1;
 	pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	pc.offset = 0;
-	pc.size = 64;
+	pc.size = 128;	/* M7: the specialised pairs push up to 128 bytes (metal2vulkan's window on the runtime floor) */
 	plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	plci.setLayoutCount = 2;
 	plci.pSetLayouts = layouts;
@@ -1745,6 +1746,43 @@ out:
 
 #define CA_TEX_SLOTS 32
 static VkSampler ca_default_sampler;
+/* M7: constexpr samplers by their metal2vulkan word (sampler.rs: bits 0-2/3-5/6-8 address s/t/r, 0 clamp to zero
+ * or border, 1 edge, 2 repeat, 3 mirrored repeat; 9-10/11-12 mag/min filter, 1 linear) and the framebuffer-fetch copy */
+static struct { uint32_t word; VkSampler s; } ca_cx[8];
+static struct sweet_vk_tex ca_shadow;
+
+static VkSampler
+ca_constexpr_sampler(struct sweet_vk *vk, uint32_t w)
+{
+	static const int mode[4] = { 3, 2, 0, 1 };	/* -> VkSamplerAddressMode */
+	VkSamplerCreateInfo sci = { 0 };
+	unsigned i;
+
+	for (i = 0; i < 8 && ca_cx[i].s != VK_NULL_HANDLE; i++) {
+		if (ca_cx[i].word == w) {
+			return ca_cx[i].s;
+		}
+	}
+	if (i == 8 || vk->CreateSampler == NULL) {
+		return VK_NULL_HANDLE;
+	}
+	sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+	sci.magFilter = ((w >> 9) & 3) == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+	sci.minFilter = ((w >> 11) & 3) == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+	sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	sci.addressModeU = (VkSamplerAddressMode)mode[(w & 7) & 3];
+	sci.addressModeV = (VkSamplerAddressMode)mode[((w >> 3) & 7) & 3];
+	sci.addressModeW = (VkSamplerAddressMode)mode[((w >> 6) & 7) & 3];
+	sci.maxLod = VK_LOD_CLAMP_NONE;
+	if (vk->CreateSampler(vk->dev, &sci, NULL, &ca_cx[i].s) != VK_SUCCESS) {
+		ca_cx[i].s = VK_NULL_HANDLE;
+		return VK_NULL_HANDLE;
+	}
+	ca_cx[i].word = w;
+	smtl_log("%s: M7 constexpr sampler %#x (mag %d min %d address %d/%d)", SWEET_VK_TAG, w, sci.magFilter,
+	    sci.minFilter, sci.addressModeU, sci.addressModeV);
+	return ca_cx[i].s;
+}
 static VkDescriptorPool ca_desc_pool;
 
 static VkSampler
@@ -1858,17 +1896,61 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	memset(images, 0, sizeof(images));
 	memset(samplers, 0, sizeof(samplers));
 	{
-		VkImageView filler = d->tex_count ? d->tex[0]->view : d->target->view;
+		VkImageView filler = d->target->view;	/* M7: a var draw may leave slots (tex[0] too) NULL */
+
+		for (unsigned i = d->tex_count; i-- > 0; ) {
+			if (d->tex[i] != NULL && d->tex[i]->view != VK_NULL_HANDLE && d->tex[i] != d->target) {
+				filler = d->tex[i]->view;
+			}
+		}
 		VkSampler smp = ca_sampler(vk);
 
 		for (unsigned i = 0; i < CA_TEX_SLOTS; i++) {
-			VkImageView v = i < d->tex_count && d->tex[i] != NULL && d->tex[i]->view != VK_NULL_HANDLE ?
+			VkImageView v = !d->var && i < d->tex_count && d->tex[i] != NULL && d->tex[i]->view != VK_NULL_HANDLE ?
 			    d->tex[i]->view : filler;
 
 			images[i].sampler = smp;
 			images[i].imageView = v;
 			images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 			samplers[i].sampler = smp;
+		}
+	}
+	if (d->var) {
+		/* M7: element 0 is nil (no null descriptor here: the filler), texture slot k is element 1 + k */
+		VkSampler smp = ca_sampler(vk);
+
+		if (d->fetch) {
+			if (ca_shadow.image != VK_NULL_HANDLE && (ca_shadow.width != d->target->width ||
+			    ca_shadow.height != d->target->height || ca_shadow.vk_format != d->target->vk_format)) {
+				sweet_vk_tex_destroy_unlocked(vk, &ca_shadow);
+				memset(&ca_shadow, 0, sizeof(ca_shadow));
+			}
+			if (ca_shadow.image == VK_NULL_HANDLE && sweet_vk_tex_create_unlocked(vk, d->target->vk_format,
+			    d->target->bpp, d->target->width, d->target->height, &ca_shadow) != 0) {
+				memset(&ca_shadow, 0, sizeof(ca_shadow));
+				goto out;
+			}
+		}
+		for (unsigned i = 0; i < CA_TEX_SLOTS; i++) {
+			struct sweet_vk_tex *t = i >= 1 && i <= 16 && i - 1 < d->tex_count ? d->tex[i - 1] : NULL;
+
+			if (i == 30 && d->fetch) {
+				t = &ca_shadow;
+			}
+			if (t != NULL && t->view != VK_NULL_HANDLE) {
+				images[i].imageView = t->view;
+			}
+			samplers[i].sampler = smp;
+			if (i >= 1 && i <= 16 && d->smp[i - 1] != VK_NULL_HANDLE) {
+				samplers[i].sampler = d->smp[i - 1];
+			}
+			if ((i == 31 || i == 30) && 31 - i < d->cx_count) {
+				VkSampler c = ca_constexpr_sampler(vk, d->cx[31 - i]);
+
+				if (c != VK_NULL_HANDLE) {
+					samplers[i].sampler = c;
+				}
+			}
 		}
 	}
 	if (d->app) {
@@ -1960,6 +2042,27 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	sc.offset.y = (int32_t)d->scissor_y;
 	sc.extent.width = d->scissor_w ? d->scissor_w : d->target->width;
 	sc.extent.height = d->scissor_h ? d->scissor_h : d->target->height;
+	if (d->var && d->fetch && vk->CmdCopyImage != NULL && ca_shadow.image != VK_NULL_HANDLE) {
+		/* M7: framebuffer fetch reads the target as it was before this draw (each draw is its own pass) */
+		VkImageCopy ic = { 0 };
+
+		sweet_vk_image_barrier(vk, cb, d->target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		sweet_vk_image_barrier(vk, cb, &ca_shadow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		ic.srcSubresource.layerCount = 1;
+		ic.dstSubresource = ic.srcSubresource;
+		ic.extent.width = d->target->width;
+		ic.extent.height = d->target->height;
+		ic.extent.depth = 1;
+		vk->CmdCopyImage(cb, d->target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca_shadow.image,
+		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+		sweet_vk_image_barrier(vk, cb, &ca_shadow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	}
+	for (unsigned i = 0; d->var && i < d->tex_count && i < 16; i++) {
+		if (d->tex[i] != NULL && d->tex[i] != d->target) {
+			sweet_vk_image_barrier(vk, cb, d->tex[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		}
+	}
 	sweet_vk_image_barrier(vk, cb, d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	if (d->clear) {
 		VkClearColorValue c = { { 0 } };
