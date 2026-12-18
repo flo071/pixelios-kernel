@@ -2081,13 +2081,23 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		VkSampler smp = ca_sampler(vk);
 
 		if (d->fetch) {
-			if (ca_shadow.image != VK_NULL_HANDLE && (ca_shadow.width != d->target->width ||
-			    ca_shadow.height != d->target->height || ca_shadow.vk_format != d->target->vk_format)) {
+			/* the translated modules read the copy at their own pixel (metal2vulkan API.md, FetchedColor), so one
+			 * copy as large as the largest target serves every pass: recreating it at each change of size ran
+			 * backboardd out of device memory once every pass had its own target (run cycle-20261218T110635Z:
+			 * 1000+ failed draws) */
+			uint32_t sw = d->target->width, sh = d->target->height;
+
+			if (ca_shadow.image != VK_NULL_HANDLE && (ca_shadow.width < d->target->width ||
+			    ca_shadow.height < d->target->height || ca_shadow.vk_format != d->target->vk_format)) {
+				if (ca_shadow.vk_format == d->target->vk_format) {
+					sw = ca_shadow.width > sw ? ca_shadow.width : sw;
+					sh = ca_shadow.height > sh ? ca_shadow.height : sh;
+				}
 				sweet_vk_tex_destroy_unlocked(vk, &ca_shadow);
 				memset(&ca_shadow, 0, sizeof(ca_shadow));
 			}
 			if (ca_shadow.image == VK_NULL_HANDLE && sweet_vk_tex_create_unlocked(vk, d->target->vk_format,
-			    d->target->bpp, d->target->width, d->target->height, &ca_shadow) != 0) {
+			    d->target->bpp, sw, sh, &ca_shadow) != 0) {
 				memset(&ca_shadow, 0, sizeof(ca_shadow));
 				goto out;
 			}
