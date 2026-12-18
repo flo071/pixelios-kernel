@@ -2205,7 +2205,11 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			h = h > th - y ? th - y : h;
 		}
 		if (w == 0 || h == 0) {
+			/* nothing of the target is drawn: the draw succeeds without a submit (returning an error here
+			 * made the encoder drop every later draw of the pass: frames flickered, run cycle-20261218T092049Z) */
 			vk->EndCommandBuffer(cb);
+			sweet_vk_cmd_free(vk, cb);
+			ret = 0;
 			goto out;
 		}
 		sc.offset.x = (int32_t)x;
