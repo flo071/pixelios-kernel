@@ -4621,7 +4621,7 @@ sweet_make_device_class(void)
 /*
  * CA_PRINT_BACKDROPS / CA_PRINT_OFFSCREENS print to stdout/stderr, which launchd sends nowhere: when either is in
  * the environment (sweetenv), the process's stdout and stderr go into a pipe whose lines are logged, each distinct
- * line once and at most 400 (the USB log dies under floods). SweetMetal's own lines are skipped (they also go to
+ * line once; at most 400 lines that name no backdrop/filter/blur/offscreen (the USB log dies under floods). SweetMetal's own lines are skipped (they also go to
  * stderr and would loop).
  */
 static void *
@@ -4633,10 +4633,13 @@ smtl_stdio_reader(void *arg)
 
 	while (in != NULL && fgets(line, sizeof(line), in) != NULL) {
 		line[strcspn(line, "\n")] = 0;
-		if (strncmp(line, SMTL_TAG, strlen(SMTL_TAG)) == 0 || line[0] == 0 || n >= 400) {
+		int keep = strcasestr(line, "backdrop") != NULL || strcasestr(line, "filter") != NULL ||
+		    strcasestr(line, "blur") != NULL || strcasestr(line, "offscreen") != NULL;
+
+		if (strncmp(line, SMTL_TAG, strlen(SMTL_TAG)) == 0 || line[0] == 0 || (!keep && n >= 400)) {
 			continue;
 		}
-		n++;
+		n += !keep;
 		smtl_log("ONCE stdio: %s", line);
 	}
 	return NULL;
@@ -4648,7 +4651,8 @@ smtl_capture_stdio(void)
 	int fd[2];
 	pthread_t t;
 
-	if (getenv("CA_PRINT_BACKDROPS") == NULL && getenv("CA_PRINT_OFFSCREENS") == NULL) {
+	if (getenv("CA_PRINT_BACKDROPS") == NULL && getenv("CA_PRINT_OFFSCREENS") == NULL &&
+	    getenv("CA_PRINT_TREE") == NULL) {
 		return;
 	}
 	if (pipe(fd) != 0) {
