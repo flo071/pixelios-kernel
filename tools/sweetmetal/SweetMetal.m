@@ -589,6 +589,8 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v;
 @end
 
+static unsigned long smtl_perf_passes;	/* SMTL_PERF: CA passes that drew (see smtl_perf_commit) */
+
 /* M5: one recorded CA draw: the encoder's state at the draw call. */
 #define SMTL_MAX_DRAWS 512	/* M7: CA's compositor fills 64 in many passes (run cycle-20261217T234506Z) */
 struct smtl_draw {
@@ -1250,6 +1252,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		}
 		[target syncFromGpu];
 	}
+	if (gpu_draws > 0) {
+		smtl_perf_passes++;
+	}
 	if (gpu_draws > 0 && target->bpp == 4 && render_level == 0) {
 		smtl_redscan(target->pixels, target->bpr, (unsigned)target->w, (unsigned)target->h);
 	}
@@ -1452,12 +1457,77 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 
 - (void)enqueue {}
 
+/*
+ * SMTL_PERF=1: every 2 s one line per process: commits, CA passes and draws, and where the time went (whole commits
+ * on this thread; inside them the Vulkan submits that wait for the GPU, draws, uploads and read-backs of CPU
+ * mirrors). For the slow-animation work (2026-12-18): which part of a frame costs what.
+ */
+static unsigned long smtl_perf_commits;
+static unsigned long long smtl_perf_commit_ns, smtl_perf_commit_max_ns, smtl_perf_t0;
+
+static uint64_t
+smtl_perf_now(void)
+{
+	return clock_gettime_nsec_np(CLOCK_MONOTONIC);
+}
+
+static int
+smtl_perf_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_PERF");
+
+		on = e != NULL && *e != '0';
+		smtl_log("perf: %s", on ? "on" : "off");
+	}
+	return on;
+}
+
+static void
+smtl_perf_commit(uint64_t ns)
+{
+	uint64_t now = smtl_perf_now();
+	struct sweet_vk_perf v;
+	char line[384];
+	double wall;
+
+	smtl_perf_commits++;
+	smtl_perf_commit_ns += ns;
+	if (ns > smtl_perf_commit_max_ns) {
+		smtl_perf_commit_max_ns = ns;
+	}
+	if (smtl_perf_t0 == 0) {
+		smtl_perf_t0 = now;
+		return;
+	}
+	if (now - smtl_perf_t0 < 2000000000ull) {
+		return;
+	}
+	wall = (double)(now - smtl_perf_t0) / 1e6;
+	sweet_vk_perf_take(&v);
+	snprintf(line, sizeof(line), "perf %.0f ms: %lu commits (%.1f/s, %.1f ms busy, max %.1f ms), %lu passes, "
+	    "%lu draws %.1f ms, %lu submits %.1f ms (max %.2f ms), %lu uploads %.1f ms %.1f MB, %lu downloads %.1f ms %.1f MB",
+	    wall, smtl_perf_commits, smtl_perf_commits * 1000.0 / wall, smtl_perf_commit_ns / 1e6,
+	    smtl_perf_commit_max_ns / 1e6, smtl_perf_passes, v.draws, v.draw_ns / 1e6, v.submits, v.submit_ns / 1e6,
+	    v.submit_max_ns / 1e6, v.uploads, v.upload_ns / 1e6, v.upload_bytes / 1048576.0, v.downloads,
+	    v.download_ns / 1e6, v.download_bytes / 1048576.0);
+	smtl_log("%s", line);
+	smtl_perf_commits = smtl_perf_passes = 0;
+	smtl_perf_commit_ns = smtl_perf_commit_max_ns = 0;
+	smtl_perf_t0 = now;
+}
+
 - (void)commit
 {
+	uint64_t perf_t0;
+
 	if (committed) {
 		return;
 	}
 	committed = 1;
+	perf_t0 = smtl_perf_on() ? smtl_perf_now() : 0;
 	smtl_memmark("commit enter");
 	sweet_vk_serialize(1);	/* the whole GPU part of a commit, against other threads' commits (see sweet_vk.c svk_lock) */
 	{
@@ -1545,6 +1615,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	(void)gpu_draws;
 	}
 	sweet_vk_serialize(0);
+	if (perf_t0 != 0) {
+		smtl_perf_commit(smtl_perf_now() - perf_t0);
+	}
 	smtl_memmark("commit GPU part done");
 	[self releaseDraws];
 	completed = 1;

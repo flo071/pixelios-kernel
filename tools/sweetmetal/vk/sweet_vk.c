@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <string.h>
+#include <time.h>
 
 #include "../sweetmetal_log.h"
 
@@ -639,10 +640,24 @@ sweet_vk_buffer_destroy_unlocked(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemo
 	}
 }
 
+/* SMTL_PERF counters (see sweet_vk_perf_take); written under the device lock */
+static struct sweet_vk_perf svk_perf;
+
+static uint64_t
+svk_now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static int
 sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
 	VkSubmitInfo submit = { 0 };
+	uint64_t t0 = svk_now_ns(), dt;
+	int r;
 
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.commandBufferCount = 1;
@@ -650,7 +665,14 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 	if (vk->QueueSubmit(vk->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
 		return -1;
 	}
-	return vk->QueueWaitIdle(vk->queue) == VK_SUCCESS ? 0 : -1;
+	r = vk->QueueWaitIdle(vk->queue) == VK_SUCCESS ? 0 : -1;
+	dt = svk_now_ns() - t0;
+	svk_perf.submits++;
+	svk_perf.submit_ns += dt;
+	if (dt > svk_perf.submit_max_ns) {
+		svk_perf.submit_max_ns = dt;
+	}
+	return r;
 }
 
 static VkCommandBuffer
@@ -2901,7 +2923,14 @@ int sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void 
 	int r;
 
 	svk_lock();
-	r = sweet_vk_tex_upload_unlocked(vk, t, pixels, bpr);
+	{
+		uint64_t t0 = svk_now_ns();
+
+		r = sweet_vk_tex_upload_unlocked(vk, t, pixels, bpr);
+		svk_perf.uploads++;
+		svk_perf.upload_ns += svk_now_ns() - t0;
+		svk_perf.upload_bytes += (unsigned long long)t->height * bpr;
+	}
 	svk_unlock();
 	return r;
 }
@@ -2921,7 +2950,14 @@ int sweet_vk_tex_download(struct sweet_vk *vk, struct sweet_vk_tex *t, void *pix
 	int r;
 
 	svk_lock();
-	r = sweet_vk_tex_download_unlocked(vk, t, pixels, bpr);
+	{
+		uint64_t t0 = svk_now_ns();
+
+		r = sweet_vk_tex_download_unlocked(vk, t, pixels, bpr);
+		svk_perf.downloads++;
+		svk_perf.download_ns += svk_now_ns() - t0;
+		svk_perf.download_bytes += (unsigned long long)t->height * t->width * t->bpp;
+	}
 	svk_unlock();
 	return r;
 }
@@ -2946,12 +2982,26 @@ int sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, 
 	return r;
 }
 
+void sweet_vk_perf_take(struct sweet_vk_perf *out)
+{
+	svk_lock();
+	*out = svk_perf;
+	memset(&svk_perf, 0, sizeof(svk_perf));
+	svk_unlock();
+}
+
 int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 {
 	int r;
 
 	svk_lock();
-	r = sweet_vk_ca_draw_unlocked(vk, d);
+	{
+		uint64_t t0 = svk_now_ns();
+
+		r = sweet_vk_ca_draw_unlocked(vk, d);
+		svk_perf.draws++;
+		svk_perf.draw_ns += svk_now_ns() - t0;
+	}
 	svk_unlock();
 	return r;
 }

@@ -176,6 +176,12 @@ int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp,
     uint32_t levels, struct sweet_vk_tex *t);
 /* fill levels 1.. of a mipmapped texture from level 0 (MTLBlitCommandEncoder generateMipmapsForTexture:) */
 int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t);
+/* SMTL_PERF: time spent in the Vulkan side, summed until sweet_vk_perf_take resets it (nanoseconds) */
+struct sweet_vk_perf {
+	unsigned long submits, draws, uploads, downloads;
+	unsigned long long submit_ns, submit_max_ns, draw_ns, upload_ns, download_ns, upload_bytes, download_bytes;
+};
+void sweet_vk_perf_take(struct sweet_vk_perf *out);
 /* one level-0 texel as stored (bpp bytes) into out (SMTL_CA_WATCH diagnostic) */
 int sweet_vk_tex_read_texel(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint8_t *out);
 int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
