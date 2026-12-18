@@ -139,3 +139,44 @@ addresses and the authors' e-mail addresses before publishing.
 - **Secrets in images.** A standard image built with Wi-Fi carries the network's passphrase (from the gitignored `.env`) in
   `shim/out/*.img`: never share an image.
 
+
+## Idle Wi-Fi is the standard (2026-12-14, user decision; local wip, unreviewed)
+
+- `tools/cheetah-standard-image` now builds idle Wi-Fi by default (xnu 0454/0455, `sweetwlanidle=1`, no credentials in the image):
+  no boot join; iOS lists networks, joins from Settings and auto-joins known networks after a reboot (runs cycle-20261214T121043Z,
+  T122903Z [observed]). `--wifi-bootjoin` builds the old boot-join variant.
+- Wrong passphrase: the kernel no longer hard-stops (no keep ioctl while one is unanswered, late completions consumed). In some runs the
+  Wi-Fi FIRMWARE traps ~3 s after the association / ~1 s after our M2 (THREADX TRAP 4, deliberate trap at pc 0x27489a, caller in the
+  host-tx frame path near the EAPOL ethertype check; firmware 20.101.91, FWID 01-68777be5) [observed, run cycle-20261214T135055Z]. The
+  keep loop detects the TRAP flag and tells iOS Wi-Fi is off until the next boot. When the AP deauths first, the firmware lives.
+- Later (user 2026-12-14): reverse engineering of that trap (no symbol map; the assert strings are in ROM) and a firmware reload path.
+
+## Stutter bench on the merged branch (2026-12-14, local wip/cheetah-merge)
+
+Unattended swipe bench: `sweetswipe=1 sweetswipems=500 sweetswipecount=160` (xnu 0471 scales the 0152 gestures to the 1440x3120
+panel, so the unlock works) with `SWEETGL_STALL=1,SWEETGL_FLUSHT=1`; frames counted between the first synthetic touch and
+`SWEET BENCH DONE` (SWEET FPS windows, STALL-ANIM gaps, PACE late frames). libsweetgl: wt-mesa-queues bf41033 + the SAMEQ change below.
+
+| run | change | swaps/s | distinct/s | stalls > 100 ms (mean) | late frames |
+|---|---|---|---|---|---|
+| `cycle-20261214T192420Z` | baseline (+ process sampler) | 49.9 | 47.5 | 37 (185 ms) | 17.8% |
+| `cycle-20261214T194154Z` | sweetfb_gate=1 + SWEETGL_REALFLUSH=1 | 49.8 | 47.9 | 36 (184 ms) | 16.9% |
+| `cycle-20261214T195734Z` | sweetfb_gate=1 + SWEETGL_REALFLUSH=2 (5650 real flushes) | 50.3 | 48.2 | 35 (181 ms) | 17.8% |
+
+- REALFLUSH=1 never engages on cheetah: CA's targets are not display surfaces (panel twin path); mode 2 engages and changes nothing.
+- SWEETGL_SAMEQ restricted to the same (group, queue) ring (userland wip/cheetah-sameq-cs 0b45eb7): +7% swaps in a 12-swipe script,
+  same hangs, and a CS fatal 0x40 loop (UI frozen) when the user scrolled the App Library (`cycle-20261214T185027Z`). Do not use.
+- Where the time goes: GL work 4-8 ms per frame; the kernel present (`sweetfb_copytime=1`) 2.3-2.5 ms; the long gaps are ~100%
+  "other". The process sampler (sweetsample, 5 s) finds backboardd's CA threads and SpringBoard's main thread blocked in mach_msg
+  (waiting, not computing) in almost every sample; backboardd sometimes waits in glFinish (st_glFinish -> drmSyncobjWait) or in
+  run_syncs before a submit. Page swipes alone run at 58-61 swaps/s with max gaps of ~30 ms; the bench's stalls (~180 ms) come once
+  per gesture cycle, on the first page swipe after the swipe-up gesture. Open: what both processes wait for in that gap.
+- Black bars (App Library search field while scrolling, above an opened folder's title) and missing App Library folder outlines
+  persist; rounding more pitches sheared CPU-filled content twice (0470 v1/v2), so 0470 is logging only.
+- Burst samples at the stall (xnu 0472, `sweetsampleburst=1`, run `cycle-20261214T201559Z`: 72 samples inside STALL-ANIM gaps):
+  backboardd's CA threads and SpringBoard's main thread sit in their run loops (mach_msg) inside the stalls as outside them; no
+  thread computes. The emulated vsync is clean during the bench (`sweetpace=1`, run `cycle-20261214T203122Z`: 60-61 callbacks per
+  second, max interval 17-18 ms in all 114 seconds). So the render server gets its ticks and has nothing new to draw: the ~180 ms
+  stall after the first page swipe that follows a swipe-up is on the client side (SpringBoard produces no commit; [guess] its
+  display link or the scroll view's paging animation does not start at once). Next: SpringBoard-side evidence (CADisplayLink /
+  UIScrollView paging), not the GPU, the present path or the vsync.

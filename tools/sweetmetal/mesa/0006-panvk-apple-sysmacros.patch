@@ -1,0 +1,18 @@
+PanVK on iOS (stage M1, docs/research/46): sys/sysmacros.h is Linux-only.
+
+panvk_vX_physical_device.c includes it for major()/minor(); Darwin declares both in sys/types.h, which
+the file already gets through its other headers. Guard the include instead of adding a Linux header.
+
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -9,7 +9,9 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifndef __APPLE__
+ #include <sys/sysmacros.h>
++#endif
+ 
+ #include "git_sha1.h"
+ 

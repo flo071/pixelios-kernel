@@ -1,0 +1,17 @@
+#version 450
+/*
+ * Stage-M3 gate shader (docs/research/46): one 64-invocation workgroup writes data[i] = i*3+7.
+ * Compiled to SPIR-V at build time and embedded in SweetMetal.bundle; this is the pre-translated
+ * half of M3 (the AIR -> SPIR-V translator is the next step).
+ */
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer B {
+	uint data[];
+};
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x;
+
+	data[i] = i * 3u + 7u;
+}

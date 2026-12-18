@@ -1,0 +1,34 @@
+PanVK on iOS (stage M1, docs/research/46): link the ICD with dynamic lookup on Darwin.
+
+The ICD is not behind a Vulkan loader on this port: the drm* shim lives in the embedding app, and the
+entrypoint table references WSI functions that are not compiled here. ld64 refuses both as undefined
+symbols; -undefined dynamic_lookup is the Darwin equivalent of a shared library that resolves at load
+time (0 for the entrypoints that stay unimplemented).
+
+diff --git a/src/panfrost/vulkan/meson.build b/src/panfrost/vulkan/meson.build
+--- a/src/panfrost/vulkan/meson.build
++++ b/src/panfrost/vulkan/meson.build
+@@ -203,6 +203,14 @@ if with_platform_android
+   libpanvk_files += files('panvk_android.c')
+ endif
+ 
++panvk_link_args = [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id]
++if host_machine.system() == 'darwin'
++  # PixOS/iOS: the embedding app provides the drm* shim (tools/sweetmetal/vk/panvk_drm_devices.c and
++  # sweet_drm_csf.c) and the ICD has no Vulkan loader in front of it, so unresolved entrypoints are
++  # looked up dynamically and resolve to 0 when absent (the WSI ones we do not use).
++  panvk_link_args += ['-Wl,-undefined,dynamic_lookup']
++endif
++
+ libvulkan_panfrost = shared_library(
+   'vulkan_panfrost',
+   [libpanvk_files, panvk_entrypoints, panvk_tracepoints, panvk_drirc],
+@@ -234,7 +242,7 @@ libvulkan_panfrost = shared_library(
+     idep_mesautil,
+   ],
+   c_args : [no_override_init_args, panvk_flags, soong_compat_c_args],
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
++  link_args : panvk_link_args,
+   link_depends: vulkan_icd_link_depends,
+   gnu_symbol_visibility : 'hidden',
+   install : true,
