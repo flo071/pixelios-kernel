@@ -352,19 +352,55 @@ smtl_trace_wanted(void)
 }
 
 @interface SweetForward : NSObject
+- (NSMethodSignature *)smtlProtocolSignature:(SEL)sel;
 @end
 
 static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffers */
 
 @implementation SweetForward
 
+/*
+ * Selectors CA calls on every command buffer and encoder that we had no method for: each went through
+ * methodSignatureForSelector's walk over every protocol of the process and an NSInvocation. The kernel PC sampler
+ * (run cycle-20261218T173656Z, sweetpcsamp=2) put ~75% of backboardd's render thread in objc protocol lookups
+ * (DenseMap<const char *, Protocol *>, StringHashTable::tryGetIndex, protocol_getMethod) while the user swiped;
+ * "unsupported protectionOptions on SweetMTLCommandBuffer" reached its 1000th log line. Answered here with the
+ * value forwarding returned (0 / nothing).
+ */
+- (NSUInteger)protectionOptions { return 0; }
+- (void)setProtectionOptions:(NSUInteger)options { (void)options; }
+- (void)setLabel:(NSString *)l { (void)l; }
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)sel
 {
 	Method method = class_getInstanceMethod(object_getClass(self), sel);
+	/* the protocol walk below, once per selector: its answer does not change */
+	static NSMutableDictionary *cache;
+	static os_unfair_lock cache_lock = OS_UNFAIR_LOCK_INIT;
+	NSValue *key = [NSValue valueWithPointer:sel];
+	NSMethodSignature *hit;
 
 	if (method != NULL) {
 		return [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(method)];
 	}
+	os_unfair_lock_lock(&cache_lock);
+	hit = [[cache objectForKey:key] retain];
+	os_unfair_lock_unlock(&cache_lock);
+	if (hit != nil) {
+		return [hit autorelease];
+	}
+	hit = [self smtlProtocolSignature:sel];
+	os_unfair_lock_lock(&cache_lock);
+	if (cache == nil) {
+		cache = [[NSMutableDictionary alloc] init];
+	}
+	[cache setObject:hit forKey:key];
+	os_unfair_lock_unlock(&cache_lock);
+	return hit;
+}
+
+- (NSMethodSignature *)smtlProtocolSignature:(SEL)sel
+{
 	{
 		unsigned count = 0;
 		Protocol *__unsafe_unretained *protocols = objc_copyProtocolList(&count);
