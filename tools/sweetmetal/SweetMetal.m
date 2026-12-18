@@ -45,7 +45,7 @@
 
 #include "sweetmetal_log.h"
 #include "vk/sweet_vk.h"
-static void smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx);
+static void smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, const char *fname);
 #include "sweet_m3_spv.h"
 #include "sweet_m4_spv.h"
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
@@ -1064,7 +1064,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
 			break;
 		}
-		smtl_probe_draw(vk, &cd, i);
+		smtl_probe_draw(vk, &cd, i, p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
 		gpu_draws++;
 	}
 	if (target_tex != NULL) {
@@ -1423,26 +1423,36 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 
 /* SMTL_CA_PROBE (diagnostic): after a CA draw into a mid-sized offscreen target, read back the target and its
  * first textures and log the texel at two normalized points as stored bytes (BGRA8 images: b,g,r,a), to see
- * which draw of a backdrop chain changes the colour order. First 40 such draws per process. */
+ * which draw of a backdrop chain changes the colour order. First 40 such draws per process. With a value other
+ * than 1 (SMTL_CA_PROBE=variable_blur_frag) only draws whose fragment function name contains it are probed, at
+ * any target size, with every bound texture (the black header of the App Library, run cycle-20261218T122102Z). */
 static void
-smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx)
+smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, const char *fname)
 {
 	static int on = -1, count;
+	static const char *only;
 	const float pts[2][2] = { { 0.5f, 0.3f }, { 0.85f, 0.15f } };
-	char line[512];
+	char line[1024];
 	size_t n = 0;
 
 	if (on < 0) {
-		on = getenv("SMTL_CA_PROBE") != NULL;
+		only = getenv("SMTL_CA_PROBE");
+		on = only != NULL;
+		if (only != NULL && (only[0] == 0 || strcmp(only, "1") == 0)) {
+			only = NULL;
+		}
 		smtl_log("probe: %s (first draw target %ux%u bpp %u)", on ? "on" : "off", d->target ? d->target->width : 0,
 		    d->target ? d->target->height : 0, d->target ? d->target->bpp : 0);
 	}
-	if (!on || count >= 40 || d->target == NULL || d->target->width < 300 ||
+	if (!on || count >= 40 || d->target == NULL) {
+		return;
+	}
+	if (only != NULL ? fname == NULL || strstr(fname, only) == NULL : d->target->width < 300 ||
 	    d->target->height < 100 || (d->target->width >= 1125 && d->target->height >= 2436)) {
 		return;
 	}
 	count++;
-	for (unsigned k = 0; k < 4 && n < sizeof(line) - 64; k++) {
+	for (unsigned k = 0; k < (only != NULL ? 17u : 4u) && n < sizeof(line) - 96; k++) {
 		struct sweet_vk_tex *t = k == 0 ? d->target : (k - 1 < d->tex_count ? d->tex[k - 1] : NULL);
 		uint8_t *px;
 
@@ -1454,8 +1464,8 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx)
 			free(px);
 			continue;
 		}
-		n += (size_t)snprintf(line + n, sizeof(line) - n, " %s%ux%u/vk%d", k == 0 ? "dst=" : "t=", t->width,
-		    t->height, t->vk_format);
+		n += (size_t)snprintf(line + n, sizeof(line) - n, " %s%u=%ux%u/vk%d", k == 0 ? "dst" : "t", k == 0 ? 0 : k - 1,
+		    t->width, t->height, t->vk_format);
 		for (unsigned q = 0; q < 2; q++) {
 			const uint8_t *c = px + ((size_t)(pts[q][1] * t->height) * t->width + (size_t)(pts[q][0] * t->width)) * 4;
 
@@ -1464,6 +1474,19 @@ smtl_probe_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx)
 		free(px);
 	}
 	smtl_log("probe draw %u:%s", idx, line);
+	if (only != NULL && d->push != NULL) {
+		/* the pushed words of a filtered draw, 8 bytes a group, to check the pair's fields against its meta */
+		const uint8_t *b = d->push;
+
+		n = 0;
+		for (unsigned o = 0; o + 8 <= d->push_len && n < sizeof(line) - 24; o += 8) {
+			uint64_t q;
+
+			memcpy(&q, b + o, 8);
+			n += (size_t)snprintf(line + n, sizeof(line) - n, " %u:%llx", o, (unsigned long long)q);
+		}
+		smtl_log("probe push %u (%u bytes, cx %u):%s", idx, d->push_len, d->cx_count, line);
+	}
 }
 
 @implementation SweetMTLBlitEncoder
