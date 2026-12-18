@@ -181,6 +181,8 @@ int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t);
 struct sweet_vk_perf {
 	unsigned long submits, draws, uploads, downloads;
 	unsigned long long submit_ns, submit_max_ns, draw_ns, upload_ns, download_ns, upload_bytes, download_bytes;
+	unsigned long flush[6];	/* batch submits by cause: other entry point, cmd_begin, framebuffer, descriptor pool, fetch copy, pass end */
+	unsigned long batched;	/* draws that went out in those batches */
 };
 void sweet_vk_perf_take(struct sweet_vk_perf *out);
 /* submit the CA draws recorded so far (sweet_vk_ca_draw batches them) and wait for them; 0 on success */

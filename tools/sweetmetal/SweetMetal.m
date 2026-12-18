@@ -1538,6 +1538,9 @@ smtl_perf_commit(uint64_t ns)
 	    v.submit_max_ns / 1e6, v.uploads, v.upload_ns / 1e6, v.upload_bytes / 1048576.0, v.downloads,
 	    v.download_ns / 1e6, v.download_bytes / 1048576.0);
 	smtl_log("%s", line);
+	smtl_log("perf batches: %lu draws in %lu submits; cause: entry %lu, begin %lu, framebuffer %lu, pool %lu, "
+	    "fetch copy %lu, pass end %lu", v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
+	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
 	smtl_perf_commits = smtl_perf_passes = 0;
 	smtl_perf_commit_ns = smtl_perf_commit_max_ns = 0;
 	smtl_perf_t0 = now;

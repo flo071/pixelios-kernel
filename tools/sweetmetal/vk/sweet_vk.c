@@ -690,7 +690,7 @@ static VkCommandBuffer svk_batch_cb = VK_NULL_HANDLE;
 static unsigned svk_batch_draws;
 
 static int
-svk_batch_flush_unlocked(void)
+svk_batch_flush_unlocked_why(unsigned why)
 {
 	VkCommandBuffer cb = svk_batch_cb;
 	struct sweet_vk *vk = svk_batch_vk;
@@ -701,11 +701,55 @@ svk_batch_flush_unlocked(void)
 	}
 	svk_batch_cb = VK_NULL_HANDLE;
 	svk_batch_draws = 0;
+	svk_perf.flush[why < 6 ? why : 0]++;
+	svk_perf.batched += n;
 	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit_unlocked(vk, cb) != 0) {
 		smtl_log("%s: batch of %u draw(s) failed to submit", SWEET_VK_TAG, n);
 		return -1;
 	}
 	return 0;
+}
+
+/*
+ * The colour format of each render pass a pipeline was created with. Every pipeline has its own VkRenderPass, so a
+ * target drawn by two pipelines saw its framebuffer recreated (and the draw batch flushed) at each change of
+ * pipeline: ca59 still made 0.8 submits per draw (SMTL_PERF, run cycle-20261218T163131Z). A framebuffer may be used
+ * with any render pass compatible with the one it was made for (Vulkan spec, "Render Pass Compatibility": same
+ * attachment count, formats and sample counts; load/store ops and layouts do not count). All of ours have one
+ * single-sampled colour attachment, so equal formats are compatible.
+ */
+#define SVK_PASS_FORMATS 1024
+static struct { VkRenderPass pass; int format; } svk_pass_format[SVK_PASS_FORMATS];
+static unsigned svk_pass_formats;
+
+static void
+svk_pass_note(VkRenderPass pass, int format)
+{
+	if (svk_pass_formats < SVK_PASS_FORMATS) {
+		svk_pass_format[svk_pass_formats].pass = pass;
+		svk_pass_format[svk_pass_formats].format = format;
+		svk_pass_formats++;
+	}
+}
+
+/* 1 when a framebuffer made for pass a also serves pass b */
+static int
+svk_pass_compatible(VkRenderPass a, VkRenderPass b)
+{
+	int fa = -1, fb = -1;
+
+	if (a == b) {
+		return 1;
+	}
+	for (unsigned i = svk_pass_formats; i-- > 0 && (fa < 0 || fb < 0); ) {
+		if (fa < 0 && svk_pass_format[i].pass == a) {
+			fa = svk_pass_format[i].format;
+		}
+		if (fb < 0 && svk_pass_format[i].pass == b) {
+			fb = svk_pass_format[i].format;
+		}
+	}
+	return fa >= 0 && fa == fb;
 }
 
 static VkCommandBuffer
@@ -715,7 +759,7 @@ sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk)
 	VkCommandBuffer cb;
 
 	if (svk_batch_cb != VK_NULL_HANDLE) {
-		(void)svk_batch_flush_unlocked();	/* the pool reset below would discard the batch */
+		(void)svk_batch_flush_unlocked_why(1);	/* the pool reset below would discard the batch */
 	}
 	cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
 
@@ -1545,6 +1589,7 @@ sweet_vk_ca_pipeline_unlocked(struct sweet_vk *vk, int vk_format, int blend_enab
 	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
 		return -1;
 	}
+	svk_pass_note(*pass, vk_format);
 	smtl_log("SWEET VK: ca_pipeline rp %p (sm)", *pass);
 	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	smci.codeSize = vert_bytes;
@@ -2223,6 +2268,7 @@ sweet_vk_ca_pipeline3_unlocked(struct sweet_vk *vk, int vk_format, int blend_ena
 	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
 		return -1;
 	}
+	svk_pass_note(*pass, vk_format);
 	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	smci.codeSize = vert_bytes;
 	smci.pCode = vert;
@@ -2448,12 +2494,12 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 				return -1;
 			}
 		}
-		if (tt->lfb[lvl] == VK_NULL_HANDLE || tt->lfb_pass[lvl] != d->pass) {
+		if (tt->lfb[lvl] == VK_NULL_HANDLE || !svk_pass_compatible(tt->lfb_pass[lvl], d->pass)) {
 			if (tt->lfb[lvl] != VK_NULL_HANDLE) {
 				PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
 				    vk->instance, "vkDestroyFramebuffer");
 
-				(void)svk_batch_flush_unlocked();	/* recorded draws may still use it */
+				(void)svk_batch_flush_unlocked_why(2);	/* recorded draws may still use it */
 				if (df != NULL) df(vk->dev, tt->lfb[lvl], NULL);
 				tt->lfb[lvl] = VK_NULL_HANDLE;
 			}
@@ -2470,12 +2516,12 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			}
 			tt->lfb_pass[lvl] = d->pass;
 		}
-	} else if (d->target->fb == VK_NULL_HANDLE || d->target->fb_pass != d->pass) {
+	} else if (d->target->fb == VK_NULL_HANDLE || !svk_pass_compatible(d->target->fb_pass, d->pass)) {
 		if (d->target->fb != VK_NULL_HANDLE) {
 			PFN_vkDestroyFramebuffer df = (PFN_vkDestroyFramebuffer)vk_get(vk->gipa,
 			    vk->instance, "vkDestroyFramebuffer");
 
-			(void)svk_batch_flush_unlocked();	/* recorded draws may still use it */
+			(void)svk_batch_flush_unlocked_why(2);	/* recorded draws may still use it */
 			if (df != NULL) df(vk->dev, d->target->fb, NULL);
 			d->target->fb = VK_NULL_HANDLE;
 		}
@@ -2518,7 +2564,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		PFN_vkResetDescriptorPool rp = (PFN_vkResetDescriptorPool)vk_get(vk->gipa, vk->instance,
 		    "vkResetDescriptorPool");
 
-		(void)svk_batch_flush_unlocked();	/* the reset frees the sets recorded draws use */
+		(void)svk_batch_flush_unlocked_why(3);	/* the reset frees the sets recorded draws use */
 		if (rp == NULL || rp(vk->dev, ca_desc_pool, 0) != VK_SUCCESS ||
 		    vk->AllocateDescriptorSets(vk->dev, &ai, &set) != VK_SUCCESS) {
 			goto out;
@@ -2563,7 +2609,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 					sw = ca_shadow.width > sw ? ca_shadow.width : sw;
 					sh = ca_shadow.height > sh ? ca_shadow.height : sh;
 				}
-				(void)svk_batch_flush_unlocked();
+				(void)svk_batch_flush_unlocked_why(4);
 				sweet_vk_tex_destroy_unlocked(vk, &ca_shadow);
 				memset(&ca_shadow, 0, sizeof(ca_shadow));
 			}
@@ -2800,7 +2846,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 
 			nobatch = e != NULL && *e != '0';
 		}
-		if (nobatch && svk_batch_flush_unlocked() != 0) {
+		if (nobatch && svk_batch_flush_unlocked_why(5) != 0) {
 			goto out;
 		}
 	}
@@ -2885,7 +2931,7 @@ svk_lock(void)
 {
 	svk_lock_keep();
 	if (svk_batch_cb != VK_NULL_HANDLE) {
-		(void)svk_batch_flush_unlocked();
+		(void)svk_batch_flush_unlocked_why(0);
 	}
 }
 
@@ -3159,7 +3205,7 @@ int sweet_vk_flush(struct sweet_vk *vk)
 
 	(void)vk;
 	svk_lock_keep();
-	r = svk_batch_flush_unlocked();
+	r = svk_batch_flush_unlocked_why(5);
 	svk_unlock();
 	return r;
 }
