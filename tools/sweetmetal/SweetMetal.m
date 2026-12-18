@@ -557,6 +557,8 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
 	unsigned surface_id;		/* M7: the IOSurface it wraps (0 = none), for the pass witness */
 	unsigned levels;		/* the descriptor's mipmapLevelCount (0 = 1) */
+	unsigned purge_state;		/* MTLPurgeableState last set: 2 non-volatile, 3 volatile, 4 empty */
+	int in_volatile;		/* listed in smtl_volatile (see smtl_purge_volatile) */
 }
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
     format:(NSUInteger)format;
@@ -634,6 +636,8 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 @end
 
 static unsigned long smtl_perf_passes;	/* SMTL_PERF: CA passes that drew (see smtl_perf_commit) */
+static unsigned smtl_volatile_n;	/* purgeable textures, see smtl_purge_volatile */
+static unsigned long smtl_purge_calls[5], smtl_purged, smtl_purged_mib;
 static uint64_t smtl_perf_now(void);
 static int smtl_perf_draws_on(void);
 static void smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
@@ -1756,6 +1760,9 @@ smtl_perf_commit(uint64_t ns)
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
 	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
+	smtl_log("perf memory: %llu MiB held; purgeable calls: query %lu, non-volatile %lu, volatile %lu, empty %lu; "
+	    "%u volatile listed; purged %lu textures %lu MiB", sweet_vk_mem_held() >> 20, smtl_purge_calls[1],
+	    smtl_purge_calls[2], smtl_purge_calls[3], smtl_purge_calls[4], smtl_volatile_n, smtl_purged, smtl_purged_mib);
 	smtl_perf_commits = smtl_perf_passes = 0;
 	smtl_perf_flushes = 0;
 	smtl_perf_flush_ns = 0;
@@ -2837,6 +2844,85 @@ smtl_texture_word(NSUInteger fmt)
 
 @end
 
+/*
+ * Purgeable textures. CA keeps released render targets in a cache and marks them volatile, counting on the
+ * system to take that memory back under pressure. Nothing did here: backboardd's device memory grew to the
+ * kernel's 1 GiB cap (run cycle-20261218T185406Z: 33 screen-sized 1127x2438 targets held, 997 MiB), after
+ * which new textures failed and widgets showed stale memory. Volatile textures with a GPU image are listed;
+ * when an allocation fails, or the held total passes SMTL_PURGE_MIB (default 640), their images are freed
+ * and they report MTLPurgeableStateEmpty, as Metal does, so CA redraws them before use.
+ */
+#define SMTL_VOLATILE_MAX 2048
+static SweetMTLTexture *smtl_volatile[SMTL_VOLATILE_MAX];
+static os_unfair_lock smtl_volatile_lock = OS_UNFAIR_LOCK_INIT;
+
+static void
+smtl_volatile_add(SweetMTLTexture *t)
+{
+	os_unfair_lock_lock(&smtl_volatile_lock);
+	if (!t->in_volatile && smtl_volatile_n < SMTL_VOLATILE_MAX) {
+		smtl_volatile[smtl_volatile_n++] = t;
+		t->in_volatile = 1;
+	}
+	os_unfair_lock_unlock(&smtl_volatile_lock);
+}
+
+static void
+smtl_volatile_remove(SweetMTLTexture *t)
+{
+	os_unfair_lock_lock(&smtl_volatile_lock);
+	if (t->in_volatile) {
+		for (unsigned i = 0; i < smtl_volatile_n; i++) {
+			if (smtl_volatile[i] == t) {
+				smtl_volatile[i] = smtl_volatile[--smtl_volatile_n];
+				break;
+			}
+		}
+		t->in_volatile = 0;
+	}
+	os_unfair_lock_unlock(&smtl_volatile_lock);
+}
+
+/* free the GPU images of volatile textures, largest first, until `want` bytes are free (0: all); returns bytes */
+static unsigned long long
+smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
+{
+	unsigned long long freed = 0;
+
+	if (vk == NULL) {
+		return 0;
+	}
+	(void)sweet_vk_flush(vk);
+	os_unfair_lock_lock(&smtl_volatile_lock);
+	while (smtl_volatile_n > 0 && (want == 0 || freed < want)) {
+		unsigned best = 0;
+		SweetMTLTexture *t;
+		unsigned long long sz;
+
+		for (unsigned i = 1; i < smtl_volatile_n; i++) {
+			if (smtl_volatile[i]->w * smtl_volatile[i]->h * smtl_volatile[i]->bpp >
+			    smtl_volatile[best]->w * smtl_volatile[best]->h * smtl_volatile[best]->bpp) {
+				best = i;
+			}
+		}
+		t = smtl_volatile[best];
+		smtl_volatile[best] = smtl_volatile[--smtl_volatile_n];
+		t->in_volatile = 0;
+		sz = (unsigned long long)t->w * t->h * t->bpp;
+		if (t->gpu_ready && !t->gpu_direct) {
+			sweet_vk_tex_destroy(vk, &t->gpu);
+			memset(&t->gpu, 0, sizeof(t->gpu));
+			t->gpu_ready = t->gpu_attempted = t->gpu_clean = t->cpu_stale = 0;
+			t->purge_state = 4;
+			freed += sz;
+			smtl_purged++;
+			smtl_purged_mib += sz >> 20;
+		}
+	}
+	os_unfair_lock_unlock(&smtl_volatile_lock);
+	return freed;
+}
+
 @implementation SweetMTLTexture
 
 - (id)initWithDevice:(id)d width:(NSUInteger)width height:(NSUInteger)height
@@ -2903,6 +2989,7 @@ smtl_texture_word(NSUInteger fmt)
 {
 	struct sweet_vk *vk = sweet_device_vk(dev);
 
+	smtl_volatile_remove(self);
 	if (gpu_ready && vk != NULL) {
 		sweet_vk_tex_destroy(vk, &gpu);
 	}
@@ -2939,8 +3026,27 @@ smtl_texture_word(NSUInteger fmt)
 		gpu_clean = 0;	/* syncToGpu writes back what the CPU cache holds of the surface */
 		return &gpu;
 	}
+	{
+		static unsigned long long limit;
+		unsigned long long need = (unsigned long long)w * h * bpp;
+
+		if (limit == 0) {
+			const char *e = getenv("SMTL_PURGE_MIB");
+
+			limit = (unsigned long long)(e != NULL && atoi(e) > 0 ? atoi(e) : 640) << 20;
+		}
+		if (sweet_vk_mem_held() + need > limit) {
+			(void)smtl_purge_volatile(vk, sweet_vk_mem_held() + need - limit);
+		}
+	}
+	if (purge_state == 4) {
+		purge_state = 2;	/* a purged texture used again: it is in use, its contents start empty */
+	}
 	if (sweet_vk_tex_create_levels(vk, vk_format | (pixel_format == 1 ? SWEET_VK_ALPHA_IN_RED : 0), bpp, (uint32_t)w,
-	    (uint32_t)h, levels ? levels : 1, &gpu) != 0) {
+	    (uint32_t)h, levels ? levels : 1, &gpu) != 0 &&
+	    (smtl_purge_volatile(vk, 0) == 0 ||
+	    sweet_vk_tex_create_levels(vk, vk_format | (pixel_format == 1 ? SWEET_VK_ALPHA_IN_RED : 0), bpp, (uint32_t)w,
+	    (uint32_t)h, levels ? levels : 1, &gpu) != 0)) {
 		smtl_log("MTLTexture: no GPU texture for %lux%lu format %lu", (unsigned long)w,
 		    (unsigned long)h, (unsigned long)pixel_format);
 		return NULL;
@@ -3038,8 +3144,38 @@ smtl_texture_word(NSUInteger fmt)
 - (NSUInteger)sampleCount { return 1; }
 - (NSUInteger)pixelFormat { return pixel_format; }
 - (NSUInteger)storageMode { return storage_mode; }
-/* nothing is purgeable here: report the state as non-volatile and keep the contents (MTLPurgeableStateNonVolatile = 2) */
-- (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
+/* MTLPurgeableState: 1 keep current (query), 2 non-volatile, 3 volatile, 4 empty; returns the previous state */
+- (NSUInteger)setPurgeableState:(NSUInteger)state
+{
+	unsigned prev = purge_state ? purge_state : 2;
+
+	if (state < 5) {
+		smtl_purge_calls[state]++;
+	}
+	if (state <= 1 || state > 4 || !owns_pixels) {
+		return prev;	/* IOSurface textures: their memory is the surface's, nothing to give back */
+	}
+	if (state == 3) {
+		purge_state = 3;
+		if (gpu_ready) {
+			smtl_volatile_add(self);
+		}
+		return prev;
+	}
+	smtl_volatile_remove(self);
+	if (state == 4 && gpu_ready) {
+		struct sweet_vk *vk = sweet_device_vk(dev);
+
+		if (vk != NULL) {
+			(void)sweet_vk_flush(vk);
+			sweet_vk_tex_destroy(vk, &gpu);
+			memset(&gpu, 0, sizeof(gpu));
+		}
+		gpu_ready = gpu_attempted = gpu_clean = cpu_stale = 0;
+	}
+	purge_state = state == 4 ? 4 : 2;
+	return prev;
+}
 - (NSUInteger)cpuCacheMode { return 0; }	/* MTLCPUCacheModeDefaultCache */
 - (NSUInteger)hazardTrackingMode { return 2; }	/* MTLHazardTrackingModeTracked: we finish every pass before returning */
 - (unsigned)bytesPerPixel { return bpp; }

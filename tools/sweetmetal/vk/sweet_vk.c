@@ -36,6 +36,13 @@ static unsigned long long mem_bytes;
 static unsigned mem_fail_logs;
 static unsigned long long mem_next_report = 256ull << 20;
 
+/* device memory this process holds now (all sweet_vk allocations, imported surfaces included) */
+unsigned long long
+sweet_vk_mem_held(void)
+{
+	return mem_bytes;
+}
+
 /*
  * What the held device memory is made of: object count and MiB per allocation size (the 8 largest
  * shares), imported IOSurface memory apart. Logged each time the total passes another 128 MiB and on
