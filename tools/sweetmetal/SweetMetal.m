@@ -1957,6 +1957,19 @@ smtl_perf_commit(uint64_t ns)
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
 	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
+	{
+		char by[640];
+		size_t o = 0;
+
+		by[0] = 0;
+		for (unsigned i = 0; i < 12 && v.by_fn[i] != NULL && o < sizeof(by) - 1; i++) {
+			int k = snprintf(by + o, sizeof(by) - o, "%s%s %lu %.1f ms", i ? ", " : "", v.by_fn[i], v.by_n[i],
+			    v.by_ns[i] / 1e6);
+
+			o += k > 0 ? (size_t)k : 0;
+		}
+		smtl_log("perf submits by entry: %s", by);
+	}
 	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more), command buffers alive %d; panel twin blits %lu "
 	    "%.1f ms", smtl_tex_live, smtl_tex_big_live, smtl_cb_live, smtl_twin_blits, smtl_twin_blit_ns / 1e6);
 	smtl_twin_blits = smtl_twin_blit_ns = 0;

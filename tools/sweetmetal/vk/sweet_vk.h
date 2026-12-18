@@ -188,6 +188,11 @@ struct sweet_vk_perf {
 	unsigned long long submit_ns, submit_max_ns, draw_ns, upload_ns, download_ns, upload_bytes, download_bytes;
 	unsigned long flush[6];	/* batch submits by cause: other entry point, cmd_begin, framebuffer, descriptor pool, fetch copy, pass end */
 	unsigned long batched;	/* draws that went out in those batches */
+	/* submits by the entry point that caused them (a batch flushed by svk_lock counts for the entry point taking
+	 * the lock); names are static strings, NULL = unused slot */
+	const char *by_fn[12];
+	unsigned long by_n[12];
+	unsigned long long by_ns[12];
 };
 void sweet_vk_perf_take(struct sweet_vk_perf *out);
 /* submit the CA draws recorded so far (sweet_vk_ca_draw batches them) and wait for them; 0 on success */

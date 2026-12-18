@@ -764,6 +764,28 @@ svk_now_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static const char *svk_entry_fn;	/* the locked entry point now running (svk_lock_from), for SMTL_PERF */
+
+static void
+svk_perf_by(const char *fn, uint64_t dt)
+{
+	unsigned i;
+
+	if (fn == NULL) {
+		fn = "?";
+	}
+	for (i = 0; i < 12 && svk_perf.by_fn[i] != NULL && svk_perf.by_fn[i] != fn; i++) {
+	}
+	if (i == 12) {
+		i = 11;
+		svk_perf.by_fn[i] = "(other)";
+	} else {
+		svk_perf.by_fn[i] = fn;
+	}
+	svk_perf.by_n[i]++;
+	svk_perf.by_ns[i] += dt;
+}
+
 static int
 sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
@@ -781,6 +803,7 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 	dt = svk_now_ns() - t0;
 	svk_perf.submits++;
 	svk_perf.submit_ns += dt;
+	svk_perf_by(svk_entry_fn, dt);
 	if (dt > svk_perf.submit_max_ns) {
 		svk_perf.submit_max_ns = dt;
 	}
@@ -3125,13 +3148,15 @@ svk_lock_keep(void)
 /* take the lock and submit the open batch first: every other entry point uses the queue, the pool or objects
  * the batch records */
 static void
-svk_lock(void)
+svk_lock_from(const char *fn)
 {
 	svk_lock_keep();
+	svk_entry_fn = fn;
 	if (svk_batch_cb != VK_NULL_HANDLE) {
 		(void)svk_batch_flush_unlocked_why(0);
 	}
 }
+#define svk_lock() svk_lock_from(__func__)
 
 static void
 svk_unlock(void)
@@ -3527,6 +3552,7 @@ int sweet_vk_flush(struct sweet_vk *vk)
 
 	(void)vk;
 	svk_lock_keep();
+	svk_entry_fn = __func__;
 	r = svk_batch_flush_unlocked_why(5);
 	svk_unlock();
 	return r;
@@ -3545,6 +3571,7 @@ int sweet_vk_ca_draw(struct sweet_vk *vk, const struct ca_draw *d)
 	int r;
 
 	svk_lock_keep();
+	svk_entry_fn = __func__;
 	{
 		uint64_t t0 = svk_now_ns();
 
