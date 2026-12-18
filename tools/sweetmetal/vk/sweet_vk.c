@@ -3627,8 +3627,15 @@ int sweet_vk_copy(struct sweet_vk *vk, VkBuffer src, VkDeviceSize src_off, VkBuf
 void
 sweet_vk_serialize(int on)
 {
-	if (on)
-		svk_lock();
-	else
+	/*
+	 * the commit's own lock keeps the batch open: taking it (once per commit and again per render pass) submitted
+	 * the batch each time, 420 of ~700 submits per 2 s (SMTL_PERF submits by entry, run cycle-20261218T234118Z).
+	 * Only the commit's thread can add to the batch while it holds the lock; the commit submits it at its end.
+	 */
+	if (on) {
+		svk_lock_keep();
+		svk_entry_fn = __func__;
+	} else {
 		svk_unlock();
+	}
 }

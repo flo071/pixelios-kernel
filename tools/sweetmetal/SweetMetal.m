@@ -1422,7 +1422,19 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	 * each, 110..135 per 2 s (SMTL_PERF, run cycle-20261218T163948Z). An IOSurface or buffer target is read by
 	 * others (the display, the app): its pass goes out now.
 	 */
-	if (gpu_draws > 0 && (target_tex == NULL || !target->owns_pixels) && sweet_vk_flush(vk) != 0) {
+	/*
+	 * ... but a target read by others is only read after the commit: the display after CA's swap and other
+	 * processes after CA's commit reply, both after commit's own submit (each pass going out alone was 210
+	 * submits per 2 s, ~1 s of waiting, run cycle-20261218T234118Z). SMTL_PASS_FLUSH=1 submits per pass again.
+	 */
+	static int pass_flush = -1;
+
+	if (pass_flush < 0) {
+		const char *pf = getenv("SMTL_PASS_FLUSH");
+
+		pass_flush = pf != NULL && pf[0] == '1';
+	}
+	if (gpu_draws > 0 && (target_tex == NULL || (pass_flush && !target->owns_pixels)) && sweet_vk_flush(vk) != 0) {
 		smtl_log("MTLCommandBuffer: CA pass of %u draw(s) failed on the GPU", gpu_draws);
 	}
 	if (target_tex != NULL) {
