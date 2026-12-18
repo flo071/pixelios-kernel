@@ -392,6 +392,9 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
  * USB log drowned in the errors). A buffer of at most 256 KiB takes a slot of its power-of-two class (16 KiB up)
  * in a chunk of 64 slots; the chunk's memory is mapped once and never freed. Its VkDeviceMemory handle is not
  * handed out (mem stays VK_NULL_HANDLE): the slot is found again by the VkBuffer when it is destroyed.
+ * Small textures (at most 256 KiB) take slots too, in chunks of their own memory type that are not mapped:
+ * backboardd held 973 objects (381 MiB) after the App Library and the clock widget and every later texture
+ * failed (run cycle-20261218T122921Z, the screen froze); most of them were small layer textures.
  */
 #define SLAB_CLASSES 5		/* 16, 32, 64, 128, 256 KiB */
 #define SLAB_MIN_SHIFT 14
@@ -404,18 +407,19 @@ struct slab_chunk {
 	uint8_t *map;
 	uint64_t used;
 };
-static struct slab_chunk slab_chunk[SLAB_CLASSES][SLAB_CHUNKS];
-static unsigned slab_chunks[SLAB_CLASSES];
+/* kind 0: buffers (host-visible, mapped); kind 1: images (device-local, one memory type, not mapped) */
+static struct slab_chunk slab_chunk[2][SLAB_CLASSES][SLAB_CHUNKS];
+static unsigned slab_chunks[2][SLAB_CLASSES];
+static uint32_t slab_image_type = UINT32_MAX;
 static struct {
-	VkBuffer buf;		/* VK_NULL_HANDLE: empty; (VkBuffer)1: deleted */
-	uint16_t cls, chunk, slot;
+	uint64_t key;		/* the VkBuffer or VkImage; 0: empty; 1: deleted */
+	uint16_t kind, cls, chunk, slot;
 } slab_live[SLAB_HASH];
 static unsigned slab_live_count;
 
 static unsigned
-slab_hash(VkBuffer b)
+slab_hash(uint64_t x)
 {
-	uint64_t x = (uint64_t)(uintptr_t)b;
 
 	x ^= x >> 29;
 	x *= 0xbf58476d1ce4e5b9ull;
@@ -424,7 +428,7 @@ slab_hash(VkBuffer b)
 }
 
 static int
-slab_alloc_chunk(struct sweet_vk *vk, unsigned cls, uint32_t type, struct slab_chunk *c)
+slab_alloc_chunk(struct sweet_vk *vk, unsigned kind, unsigned cls, uint32_t type, struct slab_chunk *c)
 {
 	VkMemoryAllocateInfo mai = { 0 };
 	VkMemoryAllocateFlagsInfo flags = { 0 };
@@ -433,7 +437,7 @@ slab_alloc_chunk(struct sweet_vk *vk, unsigned cls, uint32_t type, struct slab_c
 	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	mai.allocationSize = (VkDeviceSize)SLAB_SLOTS << (SLAB_MIN_SHIFT + cls);
 	mai.memoryTypeIndex = type;
-	if (vk->bda) {
+	if (vk->bda && kind == 0) {
 		flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
 		flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 		mai.pNext = &flags;
@@ -441,6 +445,11 @@ slab_alloc_chunk(struct sweet_vk *vk, unsigned cls, uint32_t type, struct slab_c
 	if (vk->AllocateMemory(vk->dev, &mai, NULL, &c->mem) != VK_SUCCESS) {
 		c->mem = VK_NULL_HANDLE;
 		return -1;
+	}
+	if (kind == 1) {
+		c->map = NULL;
+		c->used = 0;
+		return 0;
 	}
 	if (vk->MapMemory(vk->dev, c->mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
 		vk->FreeMemory(vk->dev, c->mem, NULL);
@@ -452,45 +461,61 @@ slab_alloc_chunk(struct sweet_vk *vk, unsigned cls, uint32_t type, struct slab_c
 	return 0;
 }
 
-/* 0: *buf bound into a slab slot; 1: not a slab size (or no room): use a buffer object of its own */
+/* 0: the buffer (kind 0) or image (kind 1) is bound into a slab slot; 1: not a slab size (or no room): use an
+ * object of its own */
 static int
-slab_bind(struct sweet_vk *vk, VkBuffer buf, const VkMemoryRequirements *req, uint32_t type, void **out_map)
+slab_bind_kind(struct sweet_vk *vk, unsigned kind, uint64_t key, const VkMemoryRequirements *req, uint32_t type,
+    void **out_map)
 {
 	unsigned cls, k, ci, slot, h;
 	struct slab_chunk *c = NULL;
+	VkDeviceSize off;
+	VkResult r;
 
 	if (req->size > ((VkDeviceSize)1 << (SLAB_MIN_SHIFT + SLAB_CLASSES - 1)) ||
 	    req->alignment > ((VkDeviceSize)1 << SLAB_MIN_SHIFT) || slab_live_count >= SLAB_HASH / 2) {
 		return 1;
 	}
+	if (kind == 1) {	/* image chunks hold one memory type: the first image's */
+		if (slab_image_type == UINT32_MAX) {
+			slab_image_type = type;
+		}
+		if (type != slab_image_type) {
+			return 1;
+		}
+	}
 	for (cls = 0; ((VkDeviceSize)1 << (SLAB_MIN_SHIFT + cls)) < req->size; cls++) {
 	}
-	for (ci = 0; ci < slab_chunks[cls]; ci++) {
-		if (slab_chunk[cls][ci].used != ~0ull) {
-			c = &slab_chunk[cls][ci];
+	for (ci = 0; ci < slab_chunks[kind][cls]; ci++) {
+		if (slab_chunk[kind][cls][ci].used != ~0ull) {
+			c = &slab_chunk[kind][cls][ci];
 			break;
 		}
 	}
 	if (c == NULL) {
-		if (slab_chunks[cls] >= SLAB_CHUNKS) {
+		if (slab_chunks[kind][cls] >= SLAB_CHUNKS) {
 			return 1;
 		}
-		ci = slab_chunks[cls];
-		c = &slab_chunk[cls][ci];
-		if (slab_alloc_chunk(vk, cls, type, c) != 0) {
+		ci = slab_chunks[kind][cls];
+		c = &slab_chunk[kind][cls][ci];
+		if (slab_alloc_chunk(vk, kind, cls, type, c) != 0) {
 			return 1;
 		}
-		slab_chunks[cls]++;
+		slab_chunks[kind][cls]++;
 	}
 	for (slot = 0; slot < SLAB_SLOTS && (c->used & (1ull << slot)); slot++) {
 	}
-	if (vk->BindBufferMemory(vk->dev, buf, c->mem, (VkDeviceSize)slot << (SLAB_MIN_SHIFT + cls)) != VK_SUCCESS) {
+	off = (VkDeviceSize)slot << (SLAB_MIN_SHIFT + cls);
+	r = kind == 0 ? vk->BindBufferMemory(vk->dev, (VkBuffer)(uintptr_t)key, c->mem, off) :
+	    vk->BindImageMemory(vk->dev, (VkImage)(uintptr_t)key, c->mem, off);
+	if (r != VK_SUCCESS) {
 		return 1;
 	}
 	c->used |= 1ull << slot;
-	for (h = slab_hash(buf), k = 0; k < SLAB_HASH; k++, h = (h + 1) & (SLAB_HASH - 1)) {
-		if (slab_live[h].buf == VK_NULL_HANDLE || slab_live[h].buf == (VkBuffer)(uintptr_t)1) {
-			slab_live[h].buf = buf;
+	for (h = slab_hash(key), k = 0; k < SLAB_HASH; k++, h = (h + 1) & (SLAB_HASH - 1)) {
+		if (slab_live[h].key == 0 || slab_live[h].key == 1) {
+			slab_live[h].key = key;
+			slab_live[h].kind = (uint16_t)kind;
 			slab_live[h].cls = (uint16_t)cls;
 			slab_live[h].chunk = (uint16_t)ci;
 			slab_live[h].slot = (uint16_t)slot;
@@ -498,29 +523,44 @@ slab_bind(struct sweet_vk *vk, VkBuffer buf, const VkMemoryRequirements *req, ui
 			break;
 		}
 	}
-	*out_map = c->map + ((size_t)slot << (SLAB_MIN_SHIFT + cls));
+	if (out_map != NULL) {
+		*out_map = c->map != NULL ? c->map + (size_t)off : NULL;
+	}
 	return 0;
 }
 
-/* 1: buf was a slab buffer and its slot is free again */
 static int
-slab_release(VkBuffer buf)
+slab_bind(struct sweet_vk *vk, VkBuffer buf, const VkMemoryRequirements *req, uint32_t type, void **out_map)
+{
+	return slab_bind_kind(vk, 0, (uint64_t)(uintptr_t)buf, req, type, out_map);
+}
+
+/* 1: the buffer or image was in a slab and its slot is free again */
+static int
+slab_release_key(uint64_t key)
 {
 	unsigned h, k;
 
-	if (slab_live_count == 0) {
+	if (slab_live_count == 0 || key <= 1) {
 		return 0;
 	}
-	for (h = slab_hash(buf), k = 0; k < SLAB_HASH && slab_live[h].buf != VK_NULL_HANDLE;
+	for (h = slab_hash(key), k = 0; k < SLAB_HASH && slab_live[h].key != 0;
 	    k++, h = (h + 1) & (SLAB_HASH - 1)) {
-		if (slab_live[h].buf == buf) {
-			slab_chunk[slab_live[h].cls][slab_live[h].chunk].used &= ~(1ull << slab_live[h].slot);
-			slab_live[h].buf = (VkBuffer)(uintptr_t)1;
+		if (slab_live[h].key == key) {
+			slab_chunk[slab_live[h].kind][slab_live[h].cls][slab_live[h].chunk].used &=
+			    ~(1ull << slab_live[h].slot);
+			slab_live[h].key = 1;
 			slab_live_count--;
 			return 1;
 		}
 	}
 	return 0;
+}
+
+static int
+slab_release(VkBuffer buf)
+{
+	return slab_release_key((uint64_t)(uintptr_t)buf);
 }
 
 static int
@@ -1672,16 +1712,22 @@ sweet_vk_tex_create_unlocked(struct sweet_vk *vk, int vk_format, unsigned bpp, u
 	if (vk_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &type) != 0) {
 		return -1;
 	}
-	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	mai.allocationSize = req.size;
-	mai.memoryTypeIndex = type;
-	if (vk->AllocateMemory(vk->dev, &mai, NULL, &t->mem) != VK_SUCCESS) {
-		smtl_log("%s: tex_create allocate failed", SWEET_VK_TAG);
-		return -1;
-	}
-	smtl_log("%s: tex_create memory %p size %llu", SWEET_VK_TAG, t->mem, (unsigned long long)req.size);
-	if (vk->BindImageMemory(vk->dev, t->image, t->mem, 0) != VK_SUCCESS) {
-		return -1;
+	t->mem = VK_NULL_HANDLE;
+	if (slab_bind_kind(vk, 1, (uint64_t)(uintptr_t)t->image, &req, type, NULL) == 0) {
+		t->slab = 1;
+		smtl_log("%s: tex_create slab slot size %llu", SWEET_VK_TAG, (unsigned long long)req.size);
+	} else {
+		mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		mai.allocationSize = req.size;
+		mai.memoryTypeIndex = type;
+		if (vk->AllocateMemory(vk->dev, &mai, NULL, &t->mem) != VK_SUCCESS) {
+			smtl_log("%s: tex_create allocate failed", SWEET_VK_TAG);
+			return -1;
+		}
+		smtl_log("%s: tex_create memory %p size %llu", SWEET_VK_TAG, t->mem, (unsigned long long)req.size);
+		if (vk->BindImageMemory(vk->dev, t->image, t->mem, 0) != VK_SUCCESS) {
+			return -1;
+		}
 	}
 	vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	vci.image = t->image;
@@ -1766,6 +1812,7 @@ sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	if (t->view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->view, NULL);
 	if (t->sample_view != VK_NULL_HANDLE && dv != NULL) dv(vk->dev, t->sample_view, NULL);
 	if (t->image != VK_NULL_HANDLE && di != NULL) di(vk->dev, t->image, NULL);
+	if (t->slab && t->image != VK_NULL_HANDLE) (void)slab_release_key((uint64_t)(uintptr_t)t->image);
 	if (t->mem != VK_NULL_HANDLE) vk->FreeMemory(vk->dev, t->mem, NULL);
 	if (t->stage != VK_NULL_HANDLE) sweet_vk_buffer_destroy(vk, t->stage, t->stage_mem);
 	memset(t, 0, sizeof(*t));

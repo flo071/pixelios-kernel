@@ -143,7 +143,8 @@ int sweet_vk_clear_image(struct sweet_vk *vk, uint32_t width, uint32_t height, c
  */
 struct sweet_vk_tex {
 	VkImage image;
-	VkDeviceMemory mem;
+	VkDeviceMemory mem;		/* VK_NULL_HANDLE when slab is set: the image lies in a shared slab chunk */
+	int slab;
 	VkImageView view;
 	VkFramebuffer fb;		/* cached for the render pass it was made for */
 	VkRenderPass fb_pass;
