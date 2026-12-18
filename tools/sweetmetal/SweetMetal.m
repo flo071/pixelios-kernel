@@ -679,17 +679,22 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 {
 	static int on = -1;
 	static unsigned long long want;
-	static unsigned dumps;
+	static unsigned dumps, vw, vh;
 	char line[384];
 	size_t o;
 
 	if (on < 0) {
 		const char *e = getenv("SMTL_CA_VDUMP");
 
+		/* hash[:W:H]: W x H filters on the texture in slot 3 (default 207x459, the slider backdrop copy) */
 		on = e != NULL && sscanf(e, "%llx", &want) == 1;
-		smtl_log("vdump: %s %016llx", on ? "on" : "off", want);
+		if (on && sscanf(e, "%*llx%*[^0-9]%u%*[^0-9]%u", &vw, &vh) != 2) {
+			vw = 207;
+			vh = 459;
+		}
+		smtl_log("vdump: %s %016llx tex3 %ux%u", on ? "on" : "off", want, vw, vh);
 	}
-	if (!on || dumps >= 16 || p->var == NULL || (unsigned long long)p->var->fhash != want) {
+	if (!on || dumps >= 40 || p->var == NULL || (unsigned long long)p->var->fhash != want) {
 		return;
 	}
 	{
@@ -697,7 +702,7 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 		 * use the same pair and used up the dumps before the Control Center opened */
 		SweetMTLTexture *t3 = (SweetMTLTexture *)dr->tex[3];
 
-		if (![t3 isKindOfClass:[SweetMTLTexture class]] || t3->w != 207 || t3->h != 459) {
+		if (![t3 isKindOfClass:[SweetMTLTexture class]] || t3->w != vw || t3->h != vh) {
 			return;
 		}
 	}
@@ -1729,19 +1734,22 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 		}
 		if (ton && tcount < 400 && d->target != NULL && d->target->width == tw && d->target->height == th &&
 		    d->target->bpp == 4 && d->target_level == 0) {
-			uint8_t c[16] = { 0 }, m[16] = { 0 };
+			uint8_t c[16] = { 0 }, m[16] = { 0 }, top[16] = { 0 }, bot[16] = { 0 };
 			char line[384];
 
 			(void)sweet_vk_tex_read_texel(vk, d->target, 3, 3, c);
 			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, th / 2, m);
+			/* the red band of run cycle-20261218T145630Z spans the slider's width at one end */
+			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, 10, top);
+			(void)sweet_vk_tex_read_texel(vk, d->target, tw / 2, th - 10, bot);
 			tcount++;
 			snprintf(line, sizeof(line), "twatch draw %u: %s %016llx + %s %016llx -> %p corner bgra[%u,%u,%u,%u] centre "
-			    "bgra[%u,%u,%u,%u] scissor %u,%u %ux%u tex0 %ux%u blend %d %d/%d", idx,
+			    "bgra[%u,%u,%u,%u] top bgra[%u,%u,%u,%u] bottom bgra[%u,%u,%u,%u] scissor %u,%u %ux%u tex0 %ux%u blend %d %d/%d", idx,
 			    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
 			    p->var != NULL ? (unsigned long long)p->var->vhash : 0ull,
 			    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
 			    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, (void *)d->target, c[0], c[1], c[2], c[3],
-			    m[0], m[1], m[2], m[3], (unsigned)d->scissor_x, (unsigned)d->scissor_y, (unsigned)d->scissor_w,
+			    m[0], m[1], m[2], m[3], top[0], top[1], top[2], top[3], bot[0], bot[1], bot[2], bot[3], (unsigned)d->scissor_x, (unsigned)d->scissor_y, (unsigned)d->scissor_w,
 			    (unsigned)d->scissor_h, d->tex_count > 3 && d->tex[3] != NULL ? d->tex[3]->width : 0,
 			    d->tex_count > 3 && d->tex[3] != NULL ? d->tex[3]->height : 0, p->blend, p->src_factor, p->dst_factor);
 			smtl_log("%s", line);
