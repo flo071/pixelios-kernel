@@ -18,7 +18,8 @@
  * class is built at load time from the runtime object (objc_allocateClassPair), guarded
  * by the 528-byte instance size that iOS 16.7's _MTLDevice has. No Apple code is copied;
  * the runtime-subclass + forwarding technique is public in ios-fuxi (BSD-2-Clause-
- * Patent) and UniXNU NativeMetal (MIT), this file is a small independent implementation.
+ * Patent) and UniXNU NativeMetal (BSD-2-Clause-Patent, its LICENSE), this file is a small independent
+ * implementation.
  *
  * SAFETY: only processes named in /usr/local/etc/sweetmetal-clients may get a device
  * (default: "sweetmetaltest"). Everyone else, in particular backboardd, gets nil and
