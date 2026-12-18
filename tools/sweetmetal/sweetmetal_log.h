@@ -22,6 +22,31 @@
 
 static int smtl_log_fd = -1;
 
+/*
+ * Per call site (format string) the first SMTL_LOG_FIRST lines go out, then one in SMTL_LOG_EVERY with its count:
+ * CA's per-frame messages (draws, unsupported selectors, allocation failures) drowned the USB log within three
+ * minutes in run cycle-20261218T061058Z and the capture stopped. The constant-set lines (FCV, relogged with
+ * "%s @%u") and the missing-variant line are never limited: gen-ca-variants.py needs every one.
+ */
+#define SMTL_LOG_FIRST 40
+#define SMTL_LOG_EVERY 1000
+#define SMTL_LOG_SITES 512
+
+static unsigned long
+smtl_log_count(const char *fmt)
+{
+	static struct { const char *fmt; unsigned long n; } site[SMTL_LOG_SITES];
+	unsigned h = (unsigned)(((unsigned long)fmt >> 3) * 2654435761u) % SMTL_LOG_SITES;
+
+	for (unsigned k = 0; k < SMTL_LOG_SITES; k++, h = (h + 1) % SMTL_LOG_SITES) {
+		if (site[h].fmt == fmt || site[h].fmt == NULL) {
+			site[h].fmt = fmt;
+			return ++site[h].n;
+		}
+	}
+	return 1;	/* table full: no limit */
+}
+
 static void
 smtl_log(const char *fmt, ...)
 {
@@ -30,14 +55,26 @@ smtl_log(const char *fmt, ...)
 	const char *proc;
 	va_list ap;
 	int n;
+	unsigned long count = 1;
 
+	if (strncmp(fmt, "FCV", 3) != 0 && strncmp(fmt, "%s @", 4) != 0 && strstr(fmt, "no variant") == NULL) {
+		count = smtl_log_count(fmt);
+		if (count > SMTL_LOG_FIRST && count % SMTL_LOG_EVERY != 0) {
+			return;
+		}
+	}
 	va_start(ap, fmt);
 	vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
 
 	proc = getprogname();
-	n = snprintf(line, sizeof(line), SMTL_TAG ": [%d %s] %s\n", (int)getpid(),
-	    proc != NULL ? proc : "?", msg);
+	if (count > SMTL_LOG_FIRST) {
+		n = snprintf(line, sizeof(line), SMTL_TAG ": [%d %s] %s (line %lu of this kind)\n", (int)getpid(),
+		    proc != NULL ? proc : "?", msg, count);
+	} else {
+		n = snprintf(line, sizeof(line), SMTL_TAG ": [%d %s] %s\n", (int)getpid(),
+		    proc != NULL ? proc : "?", msg);
+	}
 	if (n <= 0) {
 		return;
 	}

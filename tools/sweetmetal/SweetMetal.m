@@ -156,8 +156,8 @@ smtl_memmark(const char *where)
 static unsigned
 smtl_format_bpp(NSUInteger fmt)
 {
-	if ((fmt >= 10 && fmt <= 14) || fmt == 253) {
-		return 1;			/* R8, Stencil8 */
+	if (fmt == 1 || (fmt >= 10 && fmt <= 14) || fmt == 253) {
+		return 1;			/* A8 (CA's glyph and mask images), R8, Stencil8 */
 	}
 	if (fmt == 250) {
 		return 2;			/* Depth16Unorm */
@@ -853,6 +853,8 @@ struct smtl_draw {
 
 @end
 
+static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) */
+
 @implementation SweetMTLCommandBuffer
 
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
@@ -993,9 +995,13 @@ struct smtl_draw {
 			    (unsigned long)threads.height, (unsigned long)threads.depth);
 		}
 	}
+	/* The M4 triangle below is for sweetmetaltest's own pipeline only: a command buffer whose first pipeline is a
+	 * stub (a CA pair not translated yet) still runs here, its stub draws skipped (run cycle-20261218T061058Z:
+	 * otherwise the test triangle was drawn over CA's frame and the buffer's real draws were dropped). */
 	if (has_render && render_pipeline != nil && render_texture != nil &&
 	    [render_pipeline isKindOfClass:[SweetMTLRenderPipeline class]] &&
-	    ((SweetMTLRenderPipeline *)render_pipeline)->vk_pipeline != VK_NULL_HANDLE) {
+	    (((SweetMTLRenderPipeline *)render_pipeline)->vk_pipeline != VK_NULL_HANDLE ||
+	    ![((SweetMTLRenderPipeline *)render_pipeline)->vertex_name isEqualToString:@"m4_vertex"])) {
 		/* M5: CA's own render pass, executed draw by draw. */
 		SweetMTLTexture *target = (SweetMTLTexture *)render_texture;
 		struct sweet_vk_tex *target_tex;
@@ -1047,7 +1053,7 @@ struct smtl_draw {
 			cd.layout = p->vk_layout;
 			cd.pass = p->vk_pass;
 			cd.target = target_tex;
-			cd.clear = (i == 0 && !render_load);
+			cd.clear = (gpu_draws == 0 && !render_load);	/* the first draw that runs (a stub draw 0 is skipped) */
 			cd.clear_color[0] = clear_color[0];
 			cd.clear_color[1] = clear_color[1];
 			cd.clear_color[2] = clear_color[2];
@@ -1080,6 +1086,12 @@ struct smtl_draw {
 				if ([b isKindOfClass:[SweetMTLBuffer class]]) {
 					cd.vbo[cd.vbo_count].buf = b->buf;
 					cd.vbo[cd.vbo_count].offset = dr->vboff[k];
+					cd.vbo_count++;
+				} else if (dr->var && smtl_ring != nil) {
+					/* M7: bindings are by slot; an empty slot reads the ring's zero page instead of
+					 * shifting the following buffers down one binding */
+					cd.vbo[cd.vbo_count].buf = ((SweetMTLBuffer *)smtl_ring)->buf;
+					cd.vbo[cd.vbo_count].offset = 0;
 					cd.vbo_count++;
 				}
 			}
@@ -1520,6 +1532,29 @@ struct smtl_draw {
  * n=<count> @<offset>: <entries>" in 200-character pieces; the first variant of a function lists every constant
  * (the template gen-ca-variants.py takes names and types from), later ones only the non-zero values.
  */
+NSMutableDictionary *smtl_fc_texts;	/* "function hash" -> @[head, text] (retained: MRC build) */
+
+/* (Re)log a constant set's FCV lines. Called again when no translated pair exists for it: the log transport
+ * sometimes interleaves two lines (run cycle-20261218T061058Z lost one set that way). */
+static void
+smtl_fc_relog(NSString *fn, uint64_t h)
+{
+	NSArray *e = [smtl_fc_texts objectForKey:[NSString stringWithFormat:@"%@ %016llx", fn, (unsigned long long)h]];
+	NSString *head, *text;
+	NSUInteger o = 0;
+
+	if (e == nil) {
+		return;
+	}
+	head = e[0];
+	text = e[1];
+	do {
+		NSString *piece = [text substringWithRange:NSMakeRange(o, MIN((NSUInteger)200, [text length] - o))];
+		smtl_log("%s @%u: %s", [head UTF8String], (unsigned)o, [piece UTF8String]);
+		o += 200;
+	} while (o < [text length]);
+}
+
 static uint64_t
 smtl_fc_hash(NSString *fn, id values)
 {
@@ -1593,14 +1628,16 @@ smtl_fc_hash(NSString *fn, id values)
 	os_unfair_lock_unlock(&lock);
 	if (fresh) {
 		NSString *text = [(full ? all : nonzero) componentsJoinedByString:@""];
-		NSUInteger o = 0;
+		NSString *head = [NSString stringWithFormat:@"FCV %016llx %@ n=%u%s", (unsigned long long)h, fn,
+		    (unsigned)[all count], full ? " full" : ""];
 
-		do {
-			NSString *piece = [text substringWithRange:NSMakeRange(o, MIN((NSUInteger)200, [text length] - o))];
-			smtl_log("FCV %016llx %s n=%u%s @%u: %s", (unsigned long long)h, [fn UTF8String],
-			    (unsigned)[all count], full ? " full" : "", (unsigned)o, [piece UTF8String]);
-			o += 200;
-		} while (o < [text length]);
+		os_unfair_lock_lock(&lock);
+		if (smtl_fc_texts == nil) {
+			smtl_fc_texts = [[NSMutableDictionary alloc] init];
+		}
+		[smtl_fc_texts setObject:@[head, text] forKey:key];
+		os_unfair_lock_unlock(&lock);
+		smtl_fc_relog(fn, h);
 	}
 	return h;
 }
@@ -1672,6 +1709,9 @@ smtl_texture_word(NSUInteger fmt)
 		break;
 	}
 	w = (uint32_t)(fmt & 0xffff) << 16;
+	if (fmt == 1) {					/* A8Unorm: alpha only, 1 for opaque black and white */
+		return w | (1u << 10) | (1u << 11);
+	}
 	w |= 1u << 2;					/* red reads 1 for opaque white */
 	if (!red_only) {
 		w |= (1u << 5) | (1u << 8);		/* green, blue for opaque white */
@@ -2336,6 +2376,14 @@ smtl_texture_word(NSUInteger fmt)
 {
 	if (index < 8) {
 		vertex_bytes_addr[index] = smtl_ring_copy([self device], bytes, length);
+		/* the last binding of an index wins: a buffer bound before must not stay the vertex data (M7: CA's
+		 * small quads came from the previous draw's arena, fans from the top-left corner on the panel) */
+		[vertex_buffers[index] release];
+		vertex_buffers[index] = nil;
+		vertex_offsets[index] = 0;
+		if (index + 1 > vertex_buffer_count) {
+			vertex_buffer_count = (unsigned)index + 1;
+		}
 	}
 	[self appBytes:bytes length:length atIndex:index fragment:0];
 	if (index != 0 || bytes == NULL || length > sizeof(vertex_bytes)) {
@@ -2570,6 +2618,11 @@ smtl_texture_word(NSUInteger fmt)
 	for (i = 0; i < vertex_buffer_count && i < 8; i++) {
 		d->vb[i] = [vertex_buffers[i] retain];
 		d->vboff[i] = vertex_offsets[i];
+		if (d->vb[i] == nil && vertex_bytes_addr[i] != 0 && smtl_ring != nil) {
+			/* setVertexBytes data as a vertex buffer: its copy in the bytes ring */
+			d->vb[i] = [smtl_ring retain];
+			d->vboff[i] = (NSUInteger)(vertex_bytes_addr[i] - ((SweetMTLBuffer *)smtl_ring)->gpu_address);
+		}
 	}
 	d->vb_count = vertex_buffer_count > 8 ? 8 : vertex_buffer_count;
 	for (i = 0; i < fragment_texture_count && i < 16; i++) {
@@ -2834,6 +2887,7 @@ static int
 smtl_pixel_vk_format(NSUInteger f)
 {
 	switch (f) {
+	case 1: return 9;	/* A8Unorm held as R8_UNORM: the translated modules read its alpha from red (RESOURCE-ID.md) */
 	case 10: return 9;	case 11: return 15;	case 12: return 10;	/* R8 */
 	case 13: return 13;	case 14: return 14;
 	case 20: return 70;	case 22: return 71;	case 23: return 74;	/* R16 */
@@ -4066,6 +4120,17 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 			if (vfmt_attr == 0 || var->loc[i] < 0) {
 				continue;
 			}
+			{
+				static unsigned vd_logged;
+
+				if (vd_logged < 24) {
+					vd_logged++;
+					smtl_log("M7: vertex attribute %lu -> location %d: format %ld offset %lu buffer %lu stride %lu",
+					    (unsigned long)i, var->loc[i], (long)fmt, (unsigned long)[vd.attributes[i] offset],
+					    (unsigned long)[vd.attributes[i] bufferIndex],
+					    (unsigned long)[vd.layouts[[vd.attributes[i] bufferIndex]] stride]);
+				}
+			}
 			ret->attr[ret->attr_count].location = var->loc[i];
 			ret->attr[ret->attr_count].vk_format = vfmt_attr;
 			ret->attr[ret->attr_count].offset = (uint32_t)[vd.attributes[i] offset];
@@ -4150,6 +4215,8 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 					smtl_log("M7: no variant for %s %016llx + %s %016llx", [[vertex name] UTF8String],
 					    (unsigned long long)vf->fc_hash, [[fragment name] UTF8String],
 					    (unsigned long long)ff->fc_hash);
+					smtl_fc_relog([vertex name], vf->fc_hash);
+					smtl_fc_relog([fragment name], ff->fc_hash);
 				}
 			}
 			if (var != NULL && vfmt != 0) {

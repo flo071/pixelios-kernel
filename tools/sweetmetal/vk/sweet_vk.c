@@ -304,6 +304,144 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	return 0;
 }
 
+/*
+ * Small buffers share memory: the kernel's Mali client holds at most SWEET_MALI_MAX_BOS (1024) buffer objects per
+ * process (xnu patch 0105), one per vkAllocateMemory, and CA keeps more small MTLBuffers alive than that (run
+ * cycle-20261218T061058Z: handle 1024 reached at ~790 MiB mapped in total, then every allocation failed and the
+ * USB log drowned in the errors). A buffer of at most 256 KiB takes a slot of its power-of-two class (16 KiB up)
+ * in a chunk of 64 slots; the chunk's memory is mapped once and never freed. Its VkDeviceMemory handle is not
+ * handed out (mem stays VK_NULL_HANDLE): the slot is found again by the VkBuffer when it is destroyed.
+ */
+#define SLAB_CLASSES 5		/* 16, 32, 64, 128, 256 KiB */
+#define SLAB_MIN_SHIFT 14
+#define SLAB_SLOTS 64
+#define SLAB_CHUNKS 64		/* per class */
+#define SLAB_HASH 32768		/* live slab buffers, open addressing by VkBuffer */
+
+struct slab_chunk {
+	VkDeviceMemory mem;
+	uint8_t *map;
+	uint64_t used;
+};
+static struct slab_chunk slab_chunk[SLAB_CLASSES][SLAB_CHUNKS];
+static unsigned slab_chunks[SLAB_CLASSES];
+static struct {
+	VkBuffer buf;		/* VK_NULL_HANDLE: empty; (VkBuffer)1: deleted */
+	uint16_t cls, chunk, slot;
+} slab_live[SLAB_HASH];
+static unsigned slab_live_count;
+
+static unsigned
+slab_hash(VkBuffer b)
+{
+	uint64_t x = (uint64_t)(uintptr_t)b;
+
+	x ^= x >> 29;
+	x *= 0xbf58476d1ce4e5b9ull;
+	x ^= x >> 32;
+	return (unsigned)(x & (SLAB_HASH - 1));
+}
+
+static int
+slab_alloc_chunk(struct sweet_vk *vk, unsigned cls, uint32_t type, struct slab_chunk *c)
+{
+	VkMemoryAllocateInfo mai = { 0 };
+	VkMemoryAllocateFlagsInfo flags = { 0 };
+	void *map = NULL;
+
+	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	mai.allocationSize = (VkDeviceSize)SLAB_SLOTS << (SLAB_MIN_SHIFT + cls);
+	mai.memoryTypeIndex = type;
+	if (vk->bda) {
+		flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+		flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+		mai.pNext = &flags;
+	}
+	if (vk->AllocateMemory(vk->dev, &mai, NULL, &c->mem) != VK_SUCCESS) {
+		c->mem = VK_NULL_HANDLE;
+		return -1;
+	}
+	if (vk->MapMemory(vk->dev, c->mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS) {
+		vk->FreeMemory(vk->dev, c->mem, NULL);
+		c->mem = VK_NULL_HANDLE;
+		return -1;
+	}
+	c->map = map;
+	c->used = 0;
+	return 0;
+}
+
+/* 0: *buf bound into a slab slot; 1: not a slab size (or no room): use a buffer object of its own */
+static int
+slab_bind(struct sweet_vk *vk, VkBuffer buf, const VkMemoryRequirements *req, uint32_t type, void **out_map)
+{
+	unsigned cls, k, ci, slot, h;
+	struct slab_chunk *c = NULL;
+
+	if (req->size > ((VkDeviceSize)1 << (SLAB_MIN_SHIFT + SLAB_CLASSES - 1)) ||
+	    req->alignment > ((VkDeviceSize)1 << SLAB_MIN_SHIFT) || slab_live_count >= SLAB_HASH / 2) {
+		return 1;
+	}
+	for (cls = 0; ((VkDeviceSize)1 << (SLAB_MIN_SHIFT + cls)) < req->size; cls++) {
+	}
+	for (ci = 0; ci < slab_chunks[cls]; ci++) {
+		if (slab_chunk[cls][ci].used != ~0ull) {
+			c = &slab_chunk[cls][ci];
+			break;
+		}
+	}
+	if (c == NULL) {
+		if (slab_chunks[cls] >= SLAB_CHUNKS) {
+			return 1;
+		}
+		ci = slab_chunks[cls];
+		c = &slab_chunk[cls][ci];
+		if (slab_alloc_chunk(vk, cls, type, c) != 0) {
+			return 1;
+		}
+		slab_chunks[cls]++;
+	}
+	for (slot = 0; slot < SLAB_SLOTS && (c->used & (1ull << slot)); slot++) {
+	}
+	if (vk->BindBufferMemory(vk->dev, buf, c->mem, (VkDeviceSize)slot << (SLAB_MIN_SHIFT + cls)) != VK_SUCCESS) {
+		return 1;
+	}
+	c->used |= 1ull << slot;
+	for (h = slab_hash(buf), k = 0; k < SLAB_HASH; k++, h = (h + 1) & (SLAB_HASH - 1)) {
+		if (slab_live[h].buf == VK_NULL_HANDLE || slab_live[h].buf == (VkBuffer)(uintptr_t)1) {
+			slab_live[h].buf = buf;
+			slab_live[h].cls = (uint16_t)cls;
+			slab_live[h].chunk = (uint16_t)ci;
+			slab_live[h].slot = (uint16_t)slot;
+			slab_live_count++;
+			break;
+		}
+	}
+	*out_map = c->map + ((size_t)slot << (SLAB_MIN_SHIFT + cls));
+	return 0;
+}
+
+/* 1: buf was a slab buffer and its slot is free again */
+static int
+slab_release(VkBuffer buf)
+{
+	unsigned h, k;
+
+	if (slab_live_count == 0) {
+		return 0;
+	}
+	for (h = slab_hash(buf), k = 0; k < SLAB_HASH && slab_live[h].buf != VK_NULL_HANDLE;
+	    k++, h = (h + 1) & (SLAB_HASH - 1)) {
+		if (slab_live[h].buf == buf) {
+			slab_chunk[slab_live[h].cls][slab_live[h].chunk].used &= ~(1ull << slab_live[h].slot);
+			slab_live[h].buf = (VkBuffer)(uintptr_t)1;
+			slab_live_count--;
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int
 sweet_vk_buffer_create_unlocked(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf,
     VkDeviceMemory *mem, void **out_map)
@@ -334,6 +472,10 @@ sweet_vk_buffer_create_unlocked(struct sweet_vk *vk, VkDeviceSize size, VkBuffer
 	    &type) != 0) {
 		smtl_log("%s: no host-visible coherent memory type", SWEET_VK_TAG);
 		return -1;
+	}
+	*mem = VK_NULL_HANDLE;
+	if (slab_bind(vk, *buf, &req, type, out_map) == 0) {
+		return 0;
 	}
 	mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	mai.allocationSize = req.size;
@@ -369,6 +511,7 @@ sweet_vk_buffer_destroy_unlocked(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemo
 {
 	if (buf != VK_NULL_HANDLE) {
 		vk->DestroyBuffer(vk->dev, buf, NULL);
+		(void)slab_release(buf);	/* a slab buffer's slot is free once the buffer is gone */
 	}
 	if (mem != VK_NULL_HANDLE) {
 		vk->FreeMemory(vk->dev, mem, NULL);
