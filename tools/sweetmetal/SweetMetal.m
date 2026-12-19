@@ -3949,6 +3949,8 @@ smtl_evict(struct sweet_vk *vk, unsigned long long want)
 	if (*slot != VK_NULL_HANDLE) {
 		return *slot;
 	}
+	snprintf(sweet_vk_pipe_tag, sizeof(sweet_vk_pipe_tag), "%s %016llx topo %d", [fragment_name UTF8String],
+	    var != NULL ? (unsigned long long)var->fhash : 0ull, topology);
 	if (var != NULL ? sweet_vk_ca_pipeline3(vk, vk_format, blend, src_factor, dst_factor, src_alpha, dst_alpha, 0,
 	    var->vw, var->vsz, var->fw, var->fsz, attr, attr_count, vb, vb_count, topology, slot, &vk_layout,
 	    &vk_pass) != 0 :
@@ -5964,6 +5966,7 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	ret->dst_factor = ca_vk_blend([att destinationRGBBlendFactor]);
 	ret->src_alpha = ca_vk_blend([att sourceAlphaBlendFactor]);
 	ret->dst_alpha = ca_vk_blend([att destinationAlphaBlendFactor]);
+	snprintf(sweet_vk_pipe_tag, sizeof(sweet_vk_pipe_tag), "%s %016llx", var->fname, (unsigned long long)var->fhash);
 	if (sweet_vk_ca_pipeline3(vk, vfmt, ret->blend, ret->src_factor, ret->dst_factor, ret->src_alpha, ret->dst_alpha,
 	    0, var->vw, var->vsz, var->fw, var->fsz, ret->attr, ret->attr_count, ret->vb, ret->vb_count,
 	    4 /* TRIANGLE_STRIP: CA's quads */, &p, &l, &rp) != 0) {

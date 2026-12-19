@@ -198,6 +198,8 @@ void sweet_vk_perf_take(struct sweet_vk_perf *out);
 /* submit the CA draws recorded so far (sweet_vk_ca_draw batches them) and wait for them; 0 on success */
 unsigned long long sweet_vk_mem_held(void);
 int sweet_vk_tex_imported(const struct sweet_vk_tex *t);
+/* SMTL_SHADER_STATS: names the pipeline being built in the Mesa statistics logged for it */
+extern char sweet_vk_pipe_tag[96];
 int sweet_vk_tex_blit_scaled(struct sweet_vk *vk, struct sweet_vk_tex *src, struct sweet_vk_tex *dst);
 int sweet_vk_flush(struct sweet_vk *vk);
 /* one level-0 texel as stored (bpp bytes) into out (SMTL_CA_WATCH diagnostic) */

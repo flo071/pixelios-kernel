@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include <stdio.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include "../sweetmetal_log.h"
@@ -37,6 +38,60 @@ static unsigned mem_fail_logs;
 static unsigned long long mem_next_report = 256ull << 20;
 
 static unsigned mem_slot(VkDeviceMemory m);
+
+/*
+ * SMTL_SHADER_STATS=1: Mesa's own per-shader statistics (BIFROST_MESA_DEBUG=shaderdb prints them to stderr, which
+ * backboardd's launchd job discards) go into this log, each tagged with the pipeline being built
+ * (sweet_vk_pipe_tag, set by the caller). stderr becomes a non-blocking pipe drained after each pipeline; a full
+ * pipe drops output instead of blocking the render thread.
+ */
+char sweet_vk_pipe_tag[96];
+static int svk_err_fd = -2;
+
+static void
+svk_stderr_drain(void)
+{
+	static char buf[8192];
+	static size_t have;
+	ssize_t n;
+
+	if (svk_err_fd == -2) {
+		const char *e = getenv("SMTL_SHADER_STATS");
+		int p[2];
+
+		svk_err_fd = -1;
+		if (e != NULL && e[0] == '1' && pipe(p) == 0) {
+			fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);
+			fcntl(p[1], F_SETFL, fcntl(p[1], F_GETFL) | O_NONBLOCK);
+			if (dup2(p[1], 2) == 2) {
+				svk_err_fd = p[0];
+				smtl_log("%s: shader stats: stderr goes to this log", SWEET_VK_TAG);
+			}
+			close(p[1]);
+		}
+	}
+	if (svk_err_fd < 0) {
+		return;
+	}
+	while ((n = read(svk_err_fd, buf + have, sizeof(buf) - 1 - have)) > 0) {
+		char *line = buf, *nl;
+
+		have += (size_t)n;
+		buf[have] = 0;
+		while ((nl = strchr(line, '\n')) != NULL) {
+			*nl = 0;
+			if (*line) {
+				smtl_log("shader stats [%s]: %.300s", sweet_vk_pipe_tag[0] ? sweet_vk_pipe_tag : "?", line);
+			}
+			line = nl + 1;
+		}
+		have = strlen(line);
+		memmove(buf, line, have);
+		if (have == sizeof(buf) - 1) {
+			have = 0;
+		}
+	}
+}
 
 /* 1 when t's image lies in imported (IOSurface) memory; SMTL_PERF_DRAWS only, no lock (a stale answer is harmless) */
 int
@@ -1826,7 +1881,11 @@ sweet_vk_ca_pipeline_unlocked(struct sweet_vk *vk, int vk_format, int blend_enab
 	gpci.layout = *layout;
 	gpci.renderPass = *pass;
 	{
-		VkResult pr = vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline);
+		VkResult pr;
+
+		svk_stderr_drain();	/* earlier output keeps its own tag */
+		pr = vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline);
+		svk_stderr_drain();
 
 		smtl_log("SWEET VK: ca_pipeline create -> %d (pipeline %p)", pr, *pipeline);
 		if (pr != VK_SUCCESS) {
@@ -2583,7 +2642,11 @@ sweet_vk_ca_pipeline3_unlocked(struct sweet_vk *vk, int vk_format, int blend_ena
 	gpci.layout = *layout;
 	gpci.renderPass = *pass;
 	{
-		VkResult pr = vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline);
+		VkResult pr;
+
+		svk_stderr_drain();	/* earlier output keeps its own tag */
+		pr = vk->CreateGraphicsPipelines(vk->dev, VK_NULL_HANDLE, 1, &gpci, NULL, pipeline);
+		svk_stderr_drain();
 
 		if (pr != VK_SUCCESS) {
 			smtl_log("%s: ca_pipeline2 create -> %d", SWEET_VK_TAG, pr);
