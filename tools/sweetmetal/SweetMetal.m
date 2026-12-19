@@ -3140,7 +3140,7 @@ smtl_texture_word(NSUInteger fmt)
  * system to take that memory back under pressure. Nothing did here: backboardd's device memory grew to the
  * kernel's 1 GiB cap (run cycle-20261218T185406Z: 33 screen-sized 1127x2438 targets held, 997 MiB), after
  * which new textures failed and widgets showed stale memory. Volatile textures with a GPU image are listed;
- * when an allocation fails, or the held total passes SMTL_PURGE_MIB (default 640), their images are freed
+ * when an allocation fails, or the held total passes SMTL_PURGE_MIB (default 896), their images are freed
  * and they report MTLPurgeableStateEmpty, as Metal does, so CA redraws them before use.
  */
 #define SMTL_VOLATILE_MAX 2048
@@ -3222,7 +3222,7 @@ smtl_purge_volatile(struct sweet_vk *vk, unsigned long long want)
  * IOSurface textures have the surface, so their GPU image can go (ca76, run cycle-20261218T195151Z: with only
  * own-memory ones evictable 995 MiB stayed held by surface textures, 220 MiB of it imported): the least recently used ones (none used in the last 250 ms) are read back if a
  * pass changed them, their image freed, and they upload again on their next use. Before an allocation would
- * pass SMTL_PURGE_MIB (default 640) of held memory, and after a refused one.
+ * pass SMTL_PURGE_MIB (default 896) of held memory, and after a refused one.
  */
 #define SMTL_RESIDENT_MAX 4096
 static SweetMTLTexture *smtl_resident[SMTL_RESIDENT_MAX];
@@ -3404,7 +3404,13 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 		if (limit == 0) {
 			const char *e = getenv("SMTL_PURGE_MIB");
 
-			limit = (unsigned long long)(e != NULL && atoi(e) > 0 ? atoi(e) : 640) << 20;
+			/*
+			 * 896: CA keeps 600..900 MiB in use while animating. At 640 the eviction read back ~870 textures in a
+			 * 15 min run, frames up to 226 ms, and the read-back pixels drove the system compressor (run
+			 * cycle-20261219T124752Z); at 896: 176 read back, no frame over 50 ms (cycle-20261219T131447Z).
+			 * The kernel refuses past 1 GiB per client (SweetMaliCSF.cpp CSF_MAX_WIRED).
+			 */
+			limit = (unsigned long long)(e != NULL && atoi(e) > 0 ? atoi(e) : 896) << 20;
 		}
 		if (sweet_vk_mem_held() + need > limit) {
 			(void)smtl_purge_volatile(vk, sweet_vk_mem_held() + need - limit);
