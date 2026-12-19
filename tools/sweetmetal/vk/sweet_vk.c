@@ -80,7 +80,7 @@ svk_stderr_drain(void)
 		buf[have] = 0;
 		while ((nl = strchr(line, '\n')) != NULL) {
 			*nl = 0;
-			if (*line) {
+			if (*line && strstr(line, "SWEET ") == NULL) {	/* smtl_log writes stderr too: not its own lines again */
 				smtl_log("shader stats [%s]: %.300s", sweet_vk_pipe_tag[0] ? sweet_vk_pipe_tag : "?", line);
 			}
 			line = nl + 1;
