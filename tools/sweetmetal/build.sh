@@ -18,7 +18,9 @@ VKINC=(-I"$M/src-ios-vk/include" -I"$M/src-ios-vk/src/panfrost/darwin_drm")
 SHIM=$M/dylib/sweet_drm_csf.o
 
 CC=${CC:-/usr/bin/clang-21}
-[ -x "$CC" ] || CC=$(command -v clang || true)
+if [ ! -x "$CC" ]; then
+	CC=$(command -v clang) || { echo "SWEETMETAL GAP: neither $CC nor a clang on PATH" >&2; exit 1; }
+fi
 for need in "$CC" "$TC/ld" "$TC/ldid" "$IOS/System/Library/Frameworks/Foundation.framework" "$M/src-ios-vk/include/vulkan/vulkan.h" "$SHIM"; do
 	if [ ! -e "$need" ]; then
 		echo "RESULT: FAIL missing $need (set PIXELIOS_ARTIFACTS or CC)" >&2

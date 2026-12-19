@@ -18,7 +18,9 @@ B=$M/build-ios-vk
 IOS=$A/localbuild/theos/sdks/iPhoneOS16.5.sdk
 TC=$A/localbuild/theos/toolchain/linux/iphone/bin
 CC=${CC:-/usr/bin/clang-21}
-[ -x "$CC" ] || CC=$(command -v clang || true)
+if [ ! -x "$CC" ]; then
+	CC=$(command -v clang) || { echo "SWEETMETAL GAP: neither $CC nor a clang on PATH" >&2; exit 1; }
+fi
 for need in "$CC" "$TC/ld" "$TC/ldid" "$IOS" "$SRC/src/panfrost/darwin_drm/xf86drm.h" "$M/dylib/sweet_drm_csf.o"; do
 	if [ ! -e "$need" ]; then
 		echo "RESULT: FAIL missing $need (build pixelios-userland tools/mesa-csf first)" >&2
