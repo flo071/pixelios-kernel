@@ -728,7 +728,6 @@ static unsigned long smtl_purge_calls[5], smtl_purged, smtl_purged_mib;
 static unsigned smtl_resident_n;	/* own-memory textures with a GPU image, see smtl_evict */
 static unsigned long smtl_evicted, smtl_evicted_mib, smtl_evict_readbacks;
 static uint64_t smtl_perf_now(void);
-static void smtl_ca_purge_async(unsigned long long held);
 static int smtl_perf_draws_on(void);
 static void smtl_twin_note(id target);
 static void smtl_twin_flush(struct sweet_vk *vk);
@@ -3407,7 +3406,6 @@ static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long wan
 
 			limit = (unsigned long long)(e != NULL && atoi(e) > 0 ? atoi(e) : 640) << 20;
 		}
-		smtl_ca_purge_async(sweet_vk_mem_held() + need);
 		if (sweet_vk_mem_held() + need > limit) {
 			(void)smtl_purge_volatile(vk, sweet_vk_mem_held() + need - limit);
 		}
@@ -6595,93 +6593,6 @@ smtl_ca_vthook(void)
 }
 
 /*
- * CA's memory warning. CA gives its cached render surfaces back only when the system reports memory pressure:
- * CA::Render::init_memory_warnings_ (QuartzCore 20H392 0x188370310) makes a DISPATCH_SOURCE_TYPE_MEMORYPRESSURE
- * source for DISPATCH_MEMORYPRESSURE_WARN whose handler, CA::Render::memory_warning (0x1883949bc), runs
- * CA::Render::collect(now, true) and posts CA's purge notification. This kernel never reaches WARN (no
- * CONFIG_JETSAM in MASTER.arm64.sweet; no pressure line in run cycle-20261219T103811Z), so backboardd kept 30 idle
- * screen-sized surfaces held once (by CA) and SweetMetal evicted and read back textures at its 640 MiB limit
- * instead (660 evicted, 319 read back, 13 min). When backboardd's held GPU memory passes SMTL_CA_PURGE_MIB
- * (default 512; 0 = off), the handler is called on a global queue as libdispatch would, at most every 20 s. It is
- * used only when its first 14 instructions match the 20H392 bytes (all PC-relative, so the cache slide keeps them).
- */
-#define SMTL_CA_MEMWARN_ADDR 0x1883949bcull
-static const uint32_t smtl_ca_memwarn_code[14] = {
-	0xa9bf7bfd, 0x910003fd, 0x9560e17a, 0x97fca92f, 0xf02cd308, 0xfd000900, 0x52800020, 0x97fcca4d,
-	0x52800580, 0xd2800001, 0xd2800002, 0x52800003, 0xa8c17bfd, 0x17fcade0,
-};
-static void (*smtl_ca_memwarn)(void *);
-static unsigned long long smtl_ca_purge_limit;
-static _Atomic uint64_t smtl_ca_purge_last;
-static unsigned long smtl_ca_purges;
-
-static void
-smtl_ca_memwarn_resolve(void)
-{
-	const char *e = getenv("SMTL_CA_PURGE_MIB");
-
-	if (strcmp(getprogname(), "backboardd") != 0) {
-		return;
-	}
-	smtl_ca_purge_limit = (unsigned long long)(e != NULL ? atoi(e) : 512) << 20;
-	if (smtl_ca_purge_limit == 0) {
-		smtl_log("CA purge: off (SMTL_CA_PURGE_MIB=0)");
-		return;
-	}
-	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-		const char *name = _dyld_get_image_name(i);
-
-		if (name != NULL && strstr(name, "/QuartzCore.framework/QuartzCore") != NULL) {
-			const uint32_t *fn = (const uint32_t *)(uintptr_t)(SMTL_CA_MEMWARN_ADDR +
-			    (uintptr_t)_dyld_get_image_vmaddr_slide(i));
-
-			if (memcmp(fn, smtl_ca_memwarn_code, sizeof(smtl_ca_memwarn_code)) != 0) {
-				smtl_log("CA purge: memory_warning code differs (other QuartzCore?), off");
-				return;
-			}
-			smtl_ca_memwarn = (void (*)(void *))(uintptr_t)fn;
-			smtl_log("CA purge: CA::Render::memory_warning at %p, called past %llu MiB held", (void *)fn,
-			    smtl_ca_purge_limit >> 20);
-			return;
-		}
-	}
-	smtl_log("CA purge: QuartzCore not loaded, off");
-}
-
-static void
-smtl_ca_memwarn_run(void *ctx)
-{
-	unsigned long long before = (unsigned long long)(uintptr_t)ctx;
-	uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-
-	smtl_ca_memwarn(NULL);
-	smtl_ca_purges++;
-	smtl_log("CA purge %lu: memory warning at %llu MiB held took %llu ms; %llu MiB held now", smtl_ca_purges,
-	    before >> 20, (unsigned long long)((clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0) / 1000000),
-	    sweet_vk_mem_held() >> 20);
-}
-
-static void
-smtl_ca_purge_async(unsigned long long held)
-{
-	uint64_t now, last;
-
-	if (smtl_ca_memwarn == NULL || held <= smtl_ca_purge_limit) {
-		return;
-	}
-	now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-	last = atomic_load(&smtl_ca_purge_last);
-	if (last != 0 && now - last < 20000000000ull) {
-		return;
-	}
-	if (!atomic_compare_exchange_strong(&smtl_ca_purge_last, &last, now)) {
-		return;
-	}
-	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), (void *)(uintptr_t)held,
-	    smtl_ca_memwarn_run);
-}
-
-/*
  * Uncaught Objective-C exceptions: AegirPoster aborts right after its Metal device is up (run
  * cycle-20261219T103811Z: 77 launches, each sig 6 from _objc_terminate in an FBSSerialQueue block), and the
  * reason only reaches the crash annotations, which nobody reads here. Name, reason and the first frames as
@@ -6729,7 +6640,6 @@ sweet_metal_register(void)
 
 	smtl_capture_stdio();
 	smtl_prev_uncaught = objc_setUncaughtExceptionHandler(smtl_uncaught);
-	smtl_ca_memwarn_resolve();
 	smtl_ca_vthook();
 
 	if (smtl_trace_wanted()) {
