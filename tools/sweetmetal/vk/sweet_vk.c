@@ -36,6 +36,26 @@ static unsigned long long mem_bytes;
 static unsigned mem_fail_logs;
 static unsigned long long mem_next_report = 256ull << 20;
 
+static unsigned mem_slot(VkDeviceMemory m);
+
+/* 1 when t's image lies in imported (IOSurface) memory; SMTL_PERF_DRAWS only, no lock (a stale answer is harmless) */
+int
+sweet_vk_tex_imported(const struct sweet_vk_tex *t)
+{
+	if (t == NULL || t->mem == VK_NULL_HANDLE) {
+		return 0;
+	}
+	for (unsigned i = 0, k = mem_slot(t->mem); i < MEM_HASH; i++, k = (k + 1) & (MEM_HASH - 1)) {
+		if (mem_tab[k].mem == t->mem) {
+			return mem_tab[k].imported;
+		}
+		if (mem_tab[k].mem == VK_NULL_HANDLE) {
+			return 0;
+		}
+	}
+	return 0;
+}
+
 /* device memory this process holds now (all sweet_vk allocations, imported surfaces included) */
 unsigned long long
 sweet_vk_mem_held(void)

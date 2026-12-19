@@ -732,7 +732,7 @@ static void smtl_twin_note(id target);
 static void smtl_twin_flush(struct sweet_vk *vk);
 static unsigned long smtl_twin_blits, smtl_twin_blit_ns;	/* SMTL_PERF: panel twin scaling (smtl_twin_flush) */
 static void smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
-    uint64_t ns, uint64_t area);
+    uint64_t ns, uint64_t area, const struct ca_draw *cd);
 
 /* M5: one recorded CA draw: the encoder's state at the draw call. */
 #define SMTL_MAX_DRAWS 512	/* M7: CA's compositor fills 64 in many passes (run cycle-20261217T234506Z) */
@@ -1399,7 +1399,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, cd.target_level, cd.target->width >> cd.target_level,
 			    cd.target->height >> cd.target_level, cd.fetch, smtl_perf_now() - pd_t0,
 			    (uint64_t)(cd.scissor_w ? cd.scissor_w : cd.target->width >> cd.target_level) *
-			    (cd.scissor_h ? cd.scissor_h : cd.target->height >> cd.target_level));
+			    (cd.scissor_h ? cd.scissor_h : cd.target->height >> cd.target_level), &cd);
 		}
 		smtl_probe_draw(vk, &cd, i, p->fragment_name != nil ? [p->fragment_name UTF8String] : "?");
 		smtl_watch_draw(vk, &cd, i, p);
@@ -1718,6 +1718,10 @@ static struct smtl_pd {
 	int fetch;
 	unsigned long n;
 	unsigned long long ns, max_ns, area;	/* area: scissor pixels summed */
+	/* why a draw costs what it does: vertices (or indices), input texture pixels (all levels' level 0), inputs that
+	 * are imported IOSurfaces (linear) or mipmapped, and draws that clear their target first */
+	unsigned long long verts, in_px;
+	unsigned long n_imported, n_mips, n_clear;
 } smtl_pd[SMTL_PD_KEYS];
 static unsigned smtl_pd_n;
 static uint64_t smtl_pd_t0;
@@ -1745,7 +1749,7 @@ smtl_pd_cmp(const void *a, const void *b)
 
 static void
 smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
-    uint64_t ns, uint64_t area)
+    uint64_t ns, uint64_t area, const struct ca_draw *cd)
 {
 	struct smtl_pd *k = NULL;
 	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -1771,6 +1775,24 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 		k->n++;
 		k->ns += ns;
 		k->area += area;
+		k->verts += cd->index_count ? cd->index_count : cd->vertex_count;
+		k->n_clear += cd->clear != 0;
+		{
+			int imp = 0, mips = 0;
+
+			for (unsigned i = 0; i < cd->tex_count && i < 16; i++) {
+				const struct sweet_vk_tex *t = cd->tex[i];
+
+				if (t == NULL) {
+					continue;
+				}
+				k->in_px += (unsigned long long)t->width * t->height;
+				imp |= sweet_vk_tex_imported(t);
+				mips |= t->levels > 1;
+			}
+			k->n_imported += imp;
+			k->n_mips += mips;
+		}
 		if (ns > k->max_ns) {
 			k->max_ns = ns;
 		}
@@ -1780,7 +1802,7 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 	}
 	if (now - smtl_pd_t0 >= 10000000000ull && smtl_pd_n > 0) {
 		unsigned long long total = 0;
-		char line[256];
+		char line[384];
 
 		qsort(smtl_pd, smtl_pd_n, sizeof(smtl_pd[0]), smtl_pd_cmp);
 		for (unsigned i = 0; i < smtl_pd_n; i++) {
@@ -1790,11 +1812,14 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 		    total / 1e6);
 		smtl_log("%s", line);
 		for (unsigned i = 0; i < smtl_pd_n && i < 16; i++) {
-			snprintf(line, sizeof(line), "perf draw %2u: %.1f ms %4.1f%% n %lu avg %.2f max %.2f ms scis %.2f Mpx  %s %016llx L%u %ux%u%s",
+			snprintf(line, sizeof(line), "perf draw %2u: %.1f ms %4.1f%% n %lu avg %.2f max %.2f ms scis %.2f Mpx  %s %016llx L%u %ux%u%s"
+			    " | verts %.0f in %.2f Mpx imp %lu mips %lu clear %lu",
 			    i, smtl_pd[i].ns / 1e6, 100.0 * smtl_pd[i].ns / (total ? total : 1), smtl_pd[i].n,
 			    smtl_pd[i].ns / 1e6 / smtl_pd[i].n, smtl_pd[i].max_ns / 1e6, smtl_pd[i].area / 1e6 / smtl_pd[i].n,
 			    smtl_pd[i].frag, smtl_pd[i].fhash,
-			    smtl_pd[i].level, smtl_pd[i].w, smtl_pd[i].h, smtl_pd[i].fetch ? " fetch" : "");
+			    smtl_pd[i].level, smtl_pd[i].w, smtl_pd[i].h, smtl_pd[i].fetch ? " fetch" : "",
+			    (double)smtl_pd[i].verts / smtl_pd[i].n, smtl_pd[i].in_px / 1e6 / smtl_pd[i].n, smtl_pd[i].n_imported,
+			    smtl_pd[i].n_mips, smtl_pd[i].n_clear);
 			smtl_log("%s", line);
 		}
 		smtl_pd_n = 0;
