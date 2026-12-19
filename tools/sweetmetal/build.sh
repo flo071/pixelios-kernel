@@ -105,7 +105,7 @@ fi
 # APP_METALLIBS="TAG=PATH ..." (TAG = the framework directory, e.g. ActivityRingsUI.framework); needs the crates.io
 # metal2vulkan 0.1.0 CLI (METAL2VULKAN_APP, default metal2vulkan) and llvm-dis 21 (LLVM_DIS, default llvm-dis-21).
 if [ -n "${APP_METALLIBS:-}" ]; then
-	# shellcheck disable=SC2086
+	# shellcheck disable=SC2086 # APP_METALLIBS is a space-separated TAG=PATH list, split on purpose
 	python3 "$here/gen-app-spv.py" --metal2vulkan "${METAL2VULKAN_APP:-metal2vulkan}" --llvm-dis "${LLVM_DIS:-llvm-dis-21}" \
 		--out "$O/app_spv.h" --workdir "$O/app_spv.work" $APP_METALLIBS
 else
