@@ -32,7 +32,7 @@ BCM_SHA=c42039b351c9254a475a9eab8f090a2564901dd0aaca44c7412908ecd6929ff4     # x
 GPUFW=${GPUFW:-$A/cheetah-fw/gpu/mali_csffw-legacy-r56p0.bin}
 WLANFW=${WLANFW:-$A/cheetah-fw/wlanfw-cheetah-s.bin}
 ARGS_FILE=$REPO/device/google/cheetah/standard/boot-args.txt
-DVFS="MIF:3172000,G3DL2:470000,G3D:400000,CPUCL1:1836000,CPUCL2:2048000"   # the DVFS201_REQ every run of 2026-11-27/28 used
+DVFS=${CHEETAH_DVFS:-"MIF:3172000,G3DL2:470000,G3D:400000,CPUCL1:1836000,CPUCL2:2048000"}   # the DVFS201_REQ every run of 2026-11-27/28 used; CHEETAH_DVFS overrides (tools/boards.py ceilings apply)
 out="" wdt="" extra="" wifi=1 overlay="" kernel="" envadd="" enventry="" panel_log=0 idle=1
 IDLE_ARGS=$REPO/device/google/cheetah/standard/wifi-idle-args.txt
 fail() { echo "RESULT: FAIL cheetah-standard-image: $*"; exit 1; }

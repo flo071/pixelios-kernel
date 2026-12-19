@@ -351,11 +351,13 @@ def _acpm_s11_check(a, soc="GS101"):
 # (l. 8718), G3DL2 0xb040006 (l. 8738); OBSERVED fvmap type == index for dom 0..6 (logs/cycle-20261127T122000Z.log). The ceilings are the upper bound of what a
 # DVFS201_REQ image may ask, at or below the DT maxima: exynos-acme CL0 1803000 (l. 2494-2503), CL1 2348000 (l. 2474-2483), CL2 2850000 (l. 2514-2523), GPU
 # gpu_dvfs_max_freq 900000 (l. 8735). They are the first trial the user agreed to on 2026-11-27 (G3D 400000 / G3DL2 470000, CPUCL1 1836000, CPUCL2 2048000;
-# CPUCL0 kept at its init row 1197000); raising one means changing this pin, its citation and the soc.json ceiling together. MIF may be asked for its table
+# CPUCL0 kept at its init row 1197000); raising one means changing this pin, its citation and the soc.json ceiling together.
+# G3D 572000 / G3DL2 603000 (DT rows, below gpu_dvfs_max_freq 900000): user OK 2026-12-19 for local test runs (CA work is GPU bound; the iTensor
+# Pixel 9 Pro notes measured heavy passes scaling with the GPU clock). No thermal guard yet; images still ask 400000 unless CHEETAH_DVFS says otherwise. MIF may be asked for its table
 # TOP row only (_ACPM_DVFS201_MIF_TOP, the gs101 --mif-clk rule; user OK 2026-11-27 after FREQ_GET showed MIF at its lowest row 421000, run 20261127T123303Z);
 # INT is never requested (acpm_gpudom.h class 3).
 _ACPM_DVFS201_CH = 1
-_ACPM_DVFS201_CEIL = {"CPUCL0": 1197000, "CPUCL1": 1836000, "CPUCL2": 2048000, "G3D": 400000, "G3DL2": 470000}
+_ACPM_DVFS201_CEIL = {"CPUCL0": 1197000, "CPUCL1": 1836000, "CPUCL2": 2048000, "G3D": 572000, "G3DL2": 603000}
 _ACPM_DVFS201_DT_MAX = {"CPUCL0": 1803000, "CPUCL1": 2348000, "CPUCL2": 2850000, "G3D": 900000, "G3DL2": 900000}
 _ACPM_DVFS201_MIF_TOP = 3172000   # OBSERVED fvmap dom 0 lv 0 on cheetah (logs/cycle-20261127T122000Z.log), = soc.json MIF ceiling = row 0
 
