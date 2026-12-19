@@ -5276,7 +5276,16 @@ sweet_client_allowed(const char *name)
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { (void)count; return NO; }
 - (BOOL)supportsExtendedXRNFormats { return NO; }
-- (BOOL)supportsExtendedXR10Formats { return NO; }	/* AegirPoster asks; we have no XR10 formats */
+/*
+ * CA's CAMetalLayer raises CAMetalLayerInvalid "unsupported extended range format" when a layer gets an XR10 pixel
+ * format and the device says NO here (QuartzCore 20H392 layer_private_check_pixel_format 0x1883712dc); AegirPoster
+ * sets one and aborted on every launch (run cycle-20261219T122813Z: 71 launches). The XR formats are held as BGRA8
+ * (smtl_pixel_vk_format). YES only for AegirPoster, so backboardd and the other clients keep picking what they did.
+ */
+- (BOOL)supportsExtendedXR10Formats
+{
+	return strcmp(getprogname(), "AegirPoster") == 0;
+}
 /*
  * Row alignment of IOSurface-backed textures. 64 bytes: the pitch xnu 0159/0467 gives large surfaces so Mali can import
  * them linearly (docs/research/46 4m); CollectionsPoster asks.
