@@ -5841,6 +5841,45 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	return changed > 0 ? 1 : 0;
 }
 
+/*
+ * CA asks for MTLPixelFormat 500 (a private Apple format: both planes of a biplanar YCbCr 4:2:0 surface sampled as one
+ * texture, converted to RGB by the sampler -- QuartzCore has no YCbCr shader among the functions we translate) for photo
+ * surfaces: '420f' 1105x1160 and 1380x1812 from the wallpaper posters (run cycle-20261219T222034Z). Refusing them made CA
+ * retry 10 times a second and the poster hand out new surfaces again and again (run cycle-20261219T213711Z: backboardd
+ * +430 MiB at boot, later the 2 GiB thrash). Vulkan has no format for that here, so the CPU converts once into an own
+ * BGRA8 texture (a photo does not change; later writes to the surface are not seen). Matrix: the surface's
+ * IOSurfaceYCbCrMatrix attachment ("ITU_R_709_2" -> BT.709, else BT.601), range from the FourCC ('420f' full,
+ * '420v' video). Chroma: nearest sample of the 2x2 block.
+ */
+#define SMTL_PIXEL_FORMAT_YCBCR420_2P 500
+static void
+smtl_ycbcr420_to_bgra(const uint8_t *y_plane, size_t y_row, const uint8_t *c_plane, size_t c_row, uint8_t *out, size_t w,
+    size_t h, bool full, bool bt709)
+{
+	/* 16.16 fixed point; coefficients of BT.601 / BT.709 (ITU-R BT.601-7 and BT.709-6, Kr/Kb 0.299/0.114 and 0.2126/0.0722) */
+	const int32_t cr_r = bt709 ? 103206 : 91881, cb_g = bt709 ? 12276 : 22554, cr_g = bt709 ? 30679 : 46802,
+	    cb_b = bt709 ? 121609 : 116130;
+	const int32_t ys = full ? 65536 : 76309, cs = full ? 65536 : 74711;	/* video range: 255/219 and 255/224 */
+	const int32_t yo = full ? 0 : 16;
+
+	for (size_t j = 0; j < h; j++) {
+		const uint8_t *yl = y_plane + j * y_row, *cl = c_plane + (j / 2) * c_row;
+		uint8_t *o = out + j * w * 4;
+
+		for (size_t i = 0; i < w; i++) {
+			int32_t yy = ((int32_t)yl[i] - yo) * ys;
+			int32_t cb = (((int32_t)cl[(i & ~(size_t)1)] - 128) * cs) >> 16;
+			int32_t cr = (((int32_t)cl[(i & ~(size_t)1) + 1] - 128) * cs) >> 16;
+			int32_t r = (yy + cr_r * cr) >> 16, g = (yy - cb_g * cb - cr_g * cr) >> 16, b = (yy + cb_b * cb) >> 16;
+
+			o[4 * i + 0] = (uint8_t)(b < 0 ? 0 : b > 255 ? 255 : b);
+			o[4 * i + 1] = (uint8_t)(g < 0 ? 0 : g > 255 ? 255 : g);
+			o[4 * i + 2] = (uint8_t)(r < 0 ? 0 : r > 255 ? 255 : r);
+			o[4 * i + 3] = 255;
+		}
+	}
+}
+
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
     iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane
 {
@@ -5848,6 +5887,10 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	NSUInteger width, height, format, bpr, sfmt;
 	void *base;
 
+	if (vk != NULL && descriptor != nil && iosurface != NULL && plane != 0) {
+		smtl_log("newTextureWithDescriptor:iosurface: plane %lu refused (id %#x format %lu)", (unsigned long)plane,
+		    (unsigned)IOSurfaceGetID(iosurface), (unsigned long)[descriptor pixelFormat]);
+	}
 	if (vk == NULL || descriptor == nil || iosurface == NULL || plane != 0) {
 		return nil;
 	}
@@ -5855,7 +5898,83 @@ extern uint64_t sweet_drm_csf_arena_used(void);	/* the shim's CPU-mapping arena,
 	height = [descriptor height];
 	format = [descriptor pixelFormat];
 	sfmt = (NSUInteger)IOSurfaceGetPixelFormat(iosurface);
-	if (format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatBGRA8Unorm) {
+	if (format == SMTL_PIXEL_FORMAT_YCBCR420_2P && (sfmt == 0x34323066u || sfmt == 0x34323076u) &&
+	    IOSurfaceGetPlaneCount(iosurface) == 2 && (NSUInteger)IOSurfaceGetWidth(iosurface) == width &&
+	    (NSUInteger)IOSurfaceGetHeight(iosurface) == height && width > 0 && height > 0 && width <= 8192 && height <= 8192) {
+		/* SweetMetal does not link Metal.framework: the class comes from the process (Metal is loaded, it loaded us) */
+		MTLTextureDescriptor *d = [(Class)objc_getClass("MTLTextureDescriptor") texture2DDescriptorWithPixelFormat:
+		    MTLPixelFormatBGRA8Unorm width:width height:height mipmapped:NO];
+		id<MTLTexture> t;
+		uint8_t *rgb;
+		bool bt709 = false;
+		CFTypeRef m = IOSurfaceCopyValue(iosurface, CFSTR("IOSurfaceYCbCrMatrix"));
+
+		if (m != NULL) {
+			bt709 = CFGetTypeID(m) == CFStringGetTypeID() && CFStringFind((CFStringRef)m, CFSTR("709"), 0).location != kCFNotFound;
+			CFRelease(m);
+		}
+		[d setUsage:[descriptor usage]];
+		t = [self newTextureWithDescriptor:d];
+		rgb = t != nil ? malloc(width * height * 4) : NULL;
+		if (rgb == NULL || IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) {
+			free(rgb);
+			[t release];
+			smtl_log("newTextureWithDescriptor:iosurface: YCbCr id %#x %lux%lu: no texture, memory or lock",
+			    (unsigned)IOSurfaceGetID(iosurface), (unsigned long)width, (unsigned long)height);
+			return nil;
+		}
+		smtl_ycbcr420_to_bgra(IOSurfaceGetBaseAddressOfPlane(iosurface, 0), IOSurfaceGetBytesPerRowOfPlane(iosurface, 0),
+		    IOSurfaceGetBaseAddressOfPlane(iosurface, 1), IOSurfaceGetBytesPerRowOfPlane(iosurface, 1), rgb, width, height,
+		    sfmt == 0x34323066u, bt709);
+		IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
+		[t replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:rgb bytesPerRow:width * 4];
+		free(rgb);
+		smtl_log("newTextureWithDescriptor:iosurface: YCbCr id %#x %lux%lu %s %s -> own BGRA8 texture",
+		    (unsigned)IOSurfaceGetID(iosurface), (unsigned long)width, (unsigned long)height,
+		    sfmt == 0x34323066u ? "full" : "video", bt709 ? "BT.709" : "BT.601");
+		return t;
+	}
+	/*
+	 * Beyond RGBA8/BGRA8: any 4-byte format over a single-plane surface with 4-byte elements is the same memory read
+	 * another way. SpringBoard asks for R32Uint (53) with ShaderWrite over 'BGRA' 787x1705 surfaces, again and again
+	 * with new ids (run cycle-20261219T224725Z); MTLPixelFormat 53..55 are bpp 4 here (smtl_format_bpp).
+	 */
+	if (format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatBGRA8Unorm && smtl_format_bpp(format) == 4 &&
+	    format >= 53 && format <= 55 && IOSurfaceGetPlaneCount(iosurface) == 0 && IOSurfaceGetBytesPerElement(iosurface) == 4) {
+		static unsigned logged;
+
+		if (logged++ < 8) {
+			smtl_log("newTextureWithDescriptor:iosurface: id %#x format %lu over 4-byte surface %#lx accepted",
+			    (unsigned)IOSurfaceGetID(iosurface), (unsigned long)format, (unsigned long)sfmt);
+		}
+	} else if (format != MTLPixelFormatRGBA8Unorm && format != MTLPixelFormatBGRA8Unorm) {
+		/*
+		 * Which surface CA cannot texture, once per surface id (16 ids): run cycle-20261219T213711Z failed 10 times a second on
+		 * IOSurface 0x1c with format 500 while backboardd held 430 MiB more than in runs without it. FourCC, size, planes and
+		 * allocation tell what kind of content it is (camera/video/photo YCbCr or something else).
+		 */
+		static uint32_t seen[16];
+		static unsigned n_seen;
+		uint32_t sid = (uint32_t)IOSurfaceGetID(iosurface);
+		bool known = false;
+
+		for (unsigned i = 0; i < n_seen; i++) {
+			known = known || seen[i] == sid;
+		}
+		if (!known && n_seen < 16) {
+			uint32_t fcc = (uint32_t)sfmt;
+			char cc[5] = { (char)(fcc >> 24), (char)(fcc >> 16), (char)(fcc >> 8), (char)fcc, 0 };
+
+			for (unsigned i = 0; i < 4; i++) {
+				cc[i] = isprint((unsigned char)cc[i]) ? cc[i] : '.';
+			}
+			seen[n_seen++] = sid;
+			smtl_log("newTextureWithDescriptor:iosurface: refused id %#x format %lu plane %lu: surface '%s' (%#x) %zux%zu planes %zu "
+			    "row %zu alloc %zu KiB; texture %lux%lu usage %#lx",
+			    sid, (unsigned long)format, (unsigned long)plane, cc, fcc, IOSurfaceGetWidth(iosurface), IOSurfaceGetHeight(iosurface),
+			    IOSurfaceGetPlaneCount(iosurface), IOSurfaceGetBytesPerRow(iosurface), IOSurfaceGetAllocSize(iosurface) >> 10,
+			    (unsigned long)width, (unsigned long)height, (unsigned long)[descriptor usage]);
+		}
 		smtl_log("newTextureWithDescriptor:iosurface: only RGBA8/BGRA8 (got %lu)", (unsigned long)format);
 		return nil;
 	}
