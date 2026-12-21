@@ -724,6 +724,40 @@ smtl_big_texture_witness(unsigned long w, unsigned long h)
 	}
 	smtl_log("%s", line);
 }
+
+/*
+ * SMTL_PERF: who reads big textures back from the GPU. Downloads cost 245 ms for 84 MB in one 7.7 s window and up to
+ * 127 MB per 2 s while animating, with no eviction read-backs (run cycle-20261221T062748Z, user saw hangs). The first
+ * 40 whole-texture downloads of 1 MB or more log their caller.
+ */
+static void
+smtl_download_witness(unsigned long w, unsigned long h, unsigned bpp)
+{
+	static int n;
+	void *pcs[12];
+	char line[900];
+	int k, o;
+
+	if (!smtl_perf_on() || n >= 40 || w * h * bpp < (1ul << 20)) {
+		return;
+	}
+	n++;
+	k = backtrace(pcs, 12);
+	o = snprintf(line, sizeof(line), "perf download %d %lux%lu from:", n, w, h);
+	for (int i = 1; i < k && o > 0 && o < (int)sizeof(line) - 80; i++) {
+		Dl_info di;
+
+		if (dladdr(pcs[i], &di) != 0 && di.dli_fname != NULL) {
+			const char *nm = strrchr(di.dli_fname, '/') != NULL ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+
+			o += snprintf(line + o, sizeof(line) - o, " %s+0x%lx", nm,
+			    (unsigned long)((uintptr_t)pcs[i] - (uintptr_t)di.dli_fbase));
+		} else {
+			o += snprintf(line + o, sizeof(line) - o, " %p", pcs[i]);
+		}
+	}
+	smtl_log("%s", line);
+}
 static unsigned long smtl_purge_calls[5], smtl_purged, smtl_purged_mib;
 static unsigned smtl_resident_n;	/* own-memory textures with a GPU image, see smtl_evict */
 static unsigned long smtl_evicted, smtl_evicted_mib, smtl_evict_readbacks;
@@ -1526,7 +1560,13 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		unsigned long any = 0, opaque = 0, n = 0;
 		uint32_t centre;
 
-		if (passes < 40 || passes % 200 == 0) {
+		static int m7_every = -1;
+
+		if (m7_every < 0) {
+			/* every 200th pass read a whole target back (11 MB, ~25 ms) for this log line: only on request now */
+			m7_every = getenv("SMTL_M7_EVERY") != NULL;
+		}
+		if (passes < 40 || (m7_every && passes % 200 == 0)) {
 			[target syncCpu];
 			for (NSUInteger y = 0; y < target->h; y += 8) {
 				const uint32_t *row = (const uint32_t *)(target->pixels + y * target->bpr);
@@ -3491,6 +3531,7 @@ static unsigned long long smtl_evict_idle(struct sweet_vk *vk, unsigned long lon
 		[self gpuDrew];
 		return;
 	}
+	smtl_download_witness((unsigned long)w, (unsigned long)h, bpp);
 	if (sweet_vk_tex_download(vk, &gpu, pixels, (unsigned)bpr) != 0) {
 		smtl_log("MTLTexture: download of %lux%lu failed", (unsigned long)w, (unsigned long)h);
 		return;
@@ -3872,6 +3913,8 @@ static unsigned long long
 smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns, unsigned long long readback_max)
 {
 	unsigned long long readback = 0;
+	SweetMTLTexture *skipped[32];
+	unsigned nskipped = 0;
 	SEL try_retain = sel_registerName("_tryRetain");
 	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	unsigned long long freed = 0;
@@ -3921,8 +3964,16 @@ smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns, 
 			smtl_evicted++;
 			smtl_evicted_mib += sz >> 20;
 		} else if (t->gpu_ready && t->pixels != NULL) {
-			if (t->cpu_stale && readback >= readback_max) {
-				/* the read-back budget of this call is spent: list it again, a later call takes it */
+			if (t->cpu_stale && readback + (unsigned long long)t->w * t->h * t->bpp > readback_max) {
+				/*
+				 * Over this call's read-back budget: keep it listed and look further. The budget was checked
+				 * before the read-back only, so the trim read back a whole screen (11 MB) or a 3088x3088
+				 * texture (38 MB) in one commit (download witness, run cycle-20261221T064349Z).
+				 */
+				if (nskipped < sizeof(skipped) / sizeof(skipped[0])) {
+					skipped[nskipped++] = t;	/* still retained; listed again below */
+					continue;
+				}
 				[t release];
 				smtl_resident_add(t);
 				break;
@@ -3944,6 +3995,10 @@ smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns, 
 		}
 		[t release];
 	}
+	for (unsigned i = 0; i < nskipped; i++) {
+		smtl_resident_add(skipped[i]);
+		[skipped[i] release];
+	}
 	return freed;
 }
 
@@ -3952,7 +4007,8 @@ smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns, 
  * past the limit and one allocation read back up to 95 MB of textures in a single frame (frames of 165..268 ms, run
  * cycle-20261220T095939Z; the user saw hangs opening apps, the App Library, Control Center and the widget page).
  * After each commit, while more than SMTL_TRIM_MIB (default 640, 0 = off) is held, textures unused for 3 s are
- * evicted, at most 16 MiB and 4 MiB of read-back per commit, so the next burst of allocations finds room.
+ * evicted, at most 16 MiB and 4 MiB of read-back per commit, so the next burst of allocations finds room. A texture
+ * whose read-back alone exceeds that budget is left to the eviction at the limit.
  */
 static void
 smtl_trim(struct sweet_vk *vk)

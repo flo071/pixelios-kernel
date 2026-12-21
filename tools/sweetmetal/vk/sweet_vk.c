@@ -2835,20 +2835,36 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	}
 	fb = lvl > 0 ? d->target->lfb[lvl] : d->target->fb;
 	if (ca_desc_pool == VK_NULL_HANDLE) {
-		VkDescriptorPoolSize sizes[3];
-		VkDescriptorPoolCreateInfo pci = { 0 };
+		/*
+		 * One set per draw; a full pool costs a batch submit and its wait before the reset. With 64 sets, CA's
+		 * animations (4352 draws per 2 s) filled it 62 times per 2 s and the waits took 772 of those ms (SMTL_PERF
+		 * "cause: pool", run cycle-20261221T103045Z; the user saw hangs switching pages and opening apps). 1024 sets
+		 * first, 64 as before if the driver refuses that much.
+		 */
+		static const uint32_t try_sets[2] = { 1024, 64 };
 
-		sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-		sizes[0].descriptorCount = CA_TEX_SLOTS * 64;
-		sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-		sizes[1].descriptorCount = CA_TEX_SLOTS * 64;
-		sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;	/* M6: app buffer arguments */
-		sizes[2].descriptorCount = APP_VERT_BUFS * 2 * 64;
-		pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-		pci.maxSets = 64;
-		pci.poolSizeCount = 3;
-		pci.pPoolSizes = sizes;
-		if (vk->CreateDescriptorPool(vk->dev, &pci, NULL, &ca_desc_pool) != VK_SUCCESS) {
+		for (unsigned k = 0; k < 2 && ca_desc_pool == VK_NULL_HANDLE; k++) {
+			VkDescriptorPoolSize sizes[3];
+			VkDescriptorPoolCreateInfo pci = { 0 };
+			uint32_t n = try_sets[k];
+
+			sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+			sizes[0].descriptorCount = CA_TEX_SLOTS * n;
+			sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+			sizes[1].descriptorCount = CA_TEX_SLOTS * n;
+			sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;	/* M6: app buffer arguments */
+			sizes[2].descriptorCount = APP_VERT_BUFS * 2 * n;
+			pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+			pci.maxSets = n;
+			pci.poolSizeCount = 3;
+			pci.pPoolSizes = sizes;
+			if (vk->CreateDescriptorPool(vk->dev, &pci, NULL, &ca_desc_pool) != VK_SUCCESS) {
+				ca_desc_pool = VK_NULL_HANDLE;
+			} else {
+				smtl_log("%s: CA descriptor pool of %u sets", SWEET_VK_TAG, n);
+			}
+		}
+		if (ca_desc_pool == VK_NULL_HANDLE) {
 			goto out;
 		}
 	}
