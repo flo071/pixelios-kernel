@@ -1841,6 +1841,7 @@ smtl_perf_now(void)
  * stretch and 6 times at most.
  */
 static volatile uint64_t smtl_last_commit_ns;
+static void smtl_trim(struct sweet_vk *vk);	/* see the eviction section */
 
 static void
 smtl_stall_dump(void)
@@ -2158,6 +2159,7 @@ smtl_perf_commit(uint64_t ns)
 	}
 	if (vk != NULL) {
 		smtl_twin_flush(vk);
+		smtl_trim(vk);
 	}
 	sweet_vk_serialize(0);
 	if (perf_t0 != 0) {
@@ -2394,7 +2396,16 @@ smtl_watch_draw(struct sweet_vk *vk, const struct ca_draw *d, unsigned idx, id p
 		    wy[k] < d->scissor_y || wy[k] >= d->scissor_y + d->scissor_h)) {
 			continue;
 		}
-		if (sweet_vk_tex_read_texel(vk, d->target, wx[k], wy[k], px) != 0 || memcmp(px, last[k], 4) == 0) {
+		static int watch_all = -1;
+
+		if (watch_all < 0) {
+			/* SMTL_CA_WATCH_ALL=1: log every draw over a watched pixel, also those that leave it unchanged (last[] is
+			 * shared by every target, so "unchanged" hid draws into the screen after one into an offscreen) */
+			const char *e = getenv("SMTL_CA_WATCH_ALL");
+
+			watch_all = e != NULL && e[0] == '1';
+		}
+		if (sweet_vk_tex_read_texel(vk, d->target, wx[k], wy[k], px) != 0 || (!watch_all && memcmp(px, last[k], 4) == 0)) {
 			continue;
 		}
 		for (unsigned t = 0; t < d->tex_count && t < 16 && n < sizeof(texs) - 32; t++) {
@@ -3254,7 +3265,9 @@ smtl_resident_remove(SweetMTLTexture *t)
 	os_unfair_lock_unlock(&smtl_volatile_lock);
 }
 
-static unsigned long long smtl_evict(struct sweet_vk *vk, unsigned long long want);
+static unsigned long long smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns,
+    unsigned long long readback_max);
+#define smtl_evict(vk, want) smtl_evict_idle((vk), (want), 250000000ull, ~0ull)
 
 @implementation SweetMTLTexture
 
@@ -3856,8 +3869,9 @@ smtl_twin_flush(struct sweet_vk *vk)
 }
 
 static unsigned long long
-smtl_evict(struct sweet_vk *vk, unsigned long long want)
+smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns, unsigned long long readback_max)
 {
+	unsigned long long readback = 0;
 	SEL try_retain = sel_registerName("_tryRetain");
 	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 	unsigned long long freed = 0;
@@ -3875,7 +3889,7 @@ smtl_evict(struct sweet_vk *vk, unsigned long long want)
 		for (unsigned i = 0; i < smtl_resident_n; i++) {
 			SweetMTLTexture *c = smtl_resident[i];
 
-			if (c->last_use + 250000000ull <= now && (best == SMTL_RESIDENT_MAX ||
+			if (c->last_use + idle_ns <= now && (best == SMTL_RESIDENT_MAX ||
 			    c->last_use < smtl_resident[best]->last_use)) {
 				best = i;
 			}
@@ -3907,9 +3921,16 @@ smtl_evict(struct sweet_vk *vk, unsigned long long want)
 			smtl_evicted++;
 			smtl_evicted_mib += sz >> 20;
 		} else if (t->gpu_ready && t->pixels != NULL) {
+			if (t->cpu_stale && readback >= readback_max) {
+				/* the read-back budget of this call is spent: list it again, a later call takes it */
+				[t release];
+				smtl_resident_add(t);
+				break;
+			}
 			if (t->cpu_stale) {
 				[t syncCpu];
 				smtl_evict_readbacks++;
+				readback += (unsigned long long)t->w * t->h * t->bpp;
 			}
 			if (!t->cpu_stale) {
 				sz = (unsigned long long)t->w * t->h * t->bpp;
@@ -3924,6 +3945,34 @@ smtl_evict(struct sweet_vk *vk, unsigned long long want)
 		[t release];
 	}
 	return freed;
+}
+
+/*
+ * Trim (2026-12-20): with only the eviction at SMTL_PURGE_MIB, opening an app or the App Library pushed held memory
+ * past the limit and one allocation read back up to 95 MB of textures in a single frame (frames of 165..268 ms, run
+ * cycle-20261220T095939Z; the user saw hangs opening apps, the App Library, Control Center and the widget page).
+ * After each commit, while more than SMTL_TRIM_MIB (default 640, 0 = off) is held, textures unused for 3 s are
+ * evicted, at most 16 MiB and 4 MiB of read-back per commit, so the next burst of allocations finds room.
+ */
+static void
+smtl_trim(struct sweet_vk *vk)
+{
+	static long long low = -1;
+	unsigned long long held;
+
+	if (low < 0) {
+		const char *e = getenv("SMTL_TRIM_MIB");
+
+		low = (long long)(e != NULL ? atoi(e) : 640) << 20;
+		if (low < 0) {
+			low = 0;
+		}
+	}
+	if (low == 0 || (held = sweet_vk_mem_held()) <= (unsigned long long)low) {
+		return;
+	}
+	(void)smtl_evict_idle(vk, held - (unsigned long long)low < (16ull << 20) ? held - (unsigned long long)low : (16ull << 20),
+	    3000000000ull, 4ull << 20);
 }
 
 @implementation SweetMTLRenderPipeline
@@ -5884,6 +5933,7 @@ smtl_ycbcr420_to_bgra(const uint8_t *y_plane, size_t y_row, const uint8_t *c_pla
     iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane
 {
 	struct sweet_vk *vk = sweet_device_vk(self);
+
 	NSUInteger width, height, format, bpr, sfmt;
 	void *base;
 
