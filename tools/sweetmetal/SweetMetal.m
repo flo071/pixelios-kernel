@@ -967,8 +967,8 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 }
 
 /*
- * Framebuffer fetch copy bounds: the target rectangle a CA fixed_vert draw can cover, from its vertices on the CPU.
- * CA's fixed_vert_* take a float4 (or float2) pixel position at location 0 and a float4x4 (column-major) in vertex
+ * Vertex bounds (the framebuffer fetch copy and, since the scissor cut, every CA draw's render area): the target
+ * rectangle a CA fixed_vert draw can cover, from its vertices on the CPU. CA's fixed_vert_* take a float4 (or float2) pixel position at location 0 and a float4x4 (column-major) in vertex
  * buffer field 2 that maps it to clip space (vdump, run cycle-20261218T145630Z: 2/1125, -2/2436, -1, 1 for a
  * 1125x2436 target). Clip to pixels through the Metal viewport (y down). 0 when anything does not fit that shape:
  * the copy then covers the whole scissor as before. SMTL_FETCH_BOUNDS=0 turns it off.
@@ -1474,8 +1474,38 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
 			cd.var = 1;
 			cd.fetch = dr->fetch;
-			if (cd.fetch) {
-				(void)smtl_fetch_bounds(p, dr, &cd);
+			if (smtl_fetch_bounds(p, dr, &cd)) {
+				/*
+				 * The scissor cut to the vertex bounds as well: CA sets a full-screen scissor for small quads, and
+				 * the render area (= scissor) decides which tiles the GPU loads and stores for the draw's own pass;
+				 * after b166af3 the full-screen draws still cost ~0.2 ms each (SMTL_PERF_GPU, run
+				 * cycle-20261221T204015Z). No pixel outside the vertex bounds can be drawn, so the result is the
+				 * same. SMTL_BOUNDS_SCISSOR=0 turns it off.
+				 */
+				static int cut = -1;
+				uint32_t tw = cd.target->width >> cd.target_level, th = cd.target->height >> cd.target_level;
+				uint32_t sx0 = cd.scissor_x, sy0 = cd.scissor_y;
+				uint32_t sx1 = cd.scissor_w ? sx0 + cd.scissor_w : tw, sy1 = cd.scissor_h ? sy0 + cd.scissor_h : th;
+				uint32_t bx1 = cd.fetch_x + cd.fetch_w, by1 = cd.fetch_y + cd.fetch_h;
+
+				if (cut < 0) {
+					const char *e = getenv("SMTL_BOUNDS_SCISSOR");
+
+					cut = e == NULL || *e != '0';
+				}
+				sx0 = sx0 > cd.fetch_x ? sx0 : cd.fetch_x;
+				sy0 = sy0 > cd.fetch_y ? sy0 : cd.fetch_y;
+				sx1 = sx1 < bx1 ? sx1 : bx1;
+				sy1 = sy1 < by1 ? sy1 : by1;
+				if (cut && sx1 > sx0 && sy1 > sy0) {
+					cd.scissor_x = sx0;
+					cd.scissor_y = sy0;
+					cd.scissor_w = sx1 - sx0;
+					cd.scissor_h = sy1 - sy0;
+				}
+				if (!cd.fetch) {
+					cd.fetch_w = cd.fetch_h = 0;
+				}
 			}
 			cd.cx_count = dr->cx_count;
 			memcpy(cd.cx, dr->cx, sizeof(cd.cx));
