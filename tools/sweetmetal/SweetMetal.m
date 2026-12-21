@@ -4272,6 +4272,29 @@ smtl_trim(struct sweet_vk *vk)
 	}
 }
 
+/*
+ * Private Metal binding of a texture and its sampler in one call. CA binds its YCbCr photo textures this way (the
+ * format 500 ones SweetMetal converts into own BGRA8 textures): the WWDC_2022 wallpaper's Head.HEIC (1105x1160, no
+ * alpha) never reached its draw, so its red 'Head Mask' showed through where an iPhone shows the head (watch runs
+ * cycle-20261220T215435Z / T225229Z: "unsupported setFragmentTexture:atTextureIndex:samplerState:atSamplerIndex:").
+ * With it (run ca142, 2026-12-21) the wallpaper matched an iPhone and the Control Center's red corners were gone too.
+ * The vertex variant ignores the sampler: vertex samplers are not bound here.
+ */
+- (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)texture_index
+    samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)sampler_index
+{
+	[self setFragmentTexture:texture atIndex:texture_index];
+	[self setFragmentSamplerState:sampler atIndex:sampler_index];
+}
+
+- (void)setVertexTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)texture_index
+    samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)sampler_index
+{
+	(void)sampler;
+	(void)sampler_index;
+	[self setVertexTexture:texture atIndex:texture_index];
+}
+
 /* One line per draw: the M5 probe records CA's command stream; the GPU side follows once we know it. */
 - (void)logDraw:(const char *)what type:(MTLPrimitiveType)type count:(NSUInteger)count
     indexCount:(NSUInteger)index_count
