@@ -763,10 +763,11 @@ static unsigned smtl_resident_n;	/* own-memory textures with a GPU image, see sm
 static unsigned long smtl_evicted, smtl_evicted_mib, smtl_evict_readbacks;
 static uint64_t smtl_perf_now(void);
 static int smtl_perf_draws_on(void);
+static int smtl_perf_gpu_on(void);
 static void smtl_twin_note(id target);
 static void smtl_twin_flush(struct sweet_vk *vk);
 static unsigned long smtl_twin_blits, smtl_twin_blit_ns;	/* SMTL_PERF: panel twin scaling (smtl_twin_flush) */
-static void smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
+static uint32_t smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
     uint64_t ns, uint64_t area, const struct ca_draw *cd);
 
 /* M5: one recorded CA draw: the encoder's state at the draw call. */
@@ -963,6 +964,129 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 		}
 		smtl_log("%s", line);
 	}
+}
+
+/*
+ * Framebuffer fetch copy bounds: the target rectangle a CA fixed_vert draw can cover, from its vertices on the CPU.
+ * CA's fixed_vert_* take a float4 (or float2) pixel position at location 0 and a float4x4 (column-major) in vertex
+ * buffer field 2 that maps it to clip space (vdump, run cycle-20261218T145630Z: 2/1125, -2/2436, -1, 1 for a
+ * 1125x2436 target). Clip to pixels through the Metal viewport (y down). 0 when anything does not fit that shape:
+ * the copy then covers the whole scissor as before. SMTL_FETCH_BOUNDS=0 turns it off.
+ */
+static int
+smtl_fetch_bounds(SweetMTLRenderPipeline *p, const struct smtl_draw *dr, struct ca_draw *cd)
+{
+	static int on = -1;
+	const float *m = NULL;
+	const struct ca_vertex_attr *pos = NULL;
+	SweetMTLBuffer *vbuf, *ibuf = nil;
+	unsigned stride, n;
+	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+	uint32_t tw, th;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_FETCH_BOUNDS");
+
+		on = e == NULL || *e != '0';
+	}
+	if (!on || p->var == NULL || p->vertex_name == nil || ![p->vertex_name hasPrefix:@"fixed_vert"]) {
+		return 0;
+	}
+	for (unsigned f = 0; f < p->var->field_count; f++) {
+		const struct ca_var_field *fl = &p->var->fields[f];
+
+		if (fl->kind == 0 && fl->cls == 0 && fl->stage == 0 && fl->index == 2) {
+			m = (const float *)smtl_vdump_cpu(dr, fl->offset, 64);
+			break;
+		}
+	}
+	for (unsigned a = 0; a < p->attr_count; a++) {
+		if (p->attr[a].location == 0) {
+			pos = &p->attr[a];
+		}
+	}
+	if (m == NULL || pos == NULL || (pos->vk_format != 109 && pos->vk_format != 103) || pos->buffer >= 8) {
+		return 0;
+	}
+	vbuf = (SweetMTLBuffer *)dr->vb[pos->buffer];
+	stride = p->vb[pos->buffer].stride;
+	if (![vbuf isKindOfClass:[SweetMTLBuffer class]] || vbuf->map == NULL || stride == 0) {
+		return 0;
+	}
+	n = (unsigned)(dr->index_count ? dr->index_count : dr->vertex_count);
+	if (n == 0 || n > 4096) {
+		return 0;
+	}
+	if (dr->index_count) {
+		ibuf = (SweetMTLBuffer *)dr->ibo;
+		if (![ibuf isKindOfClass:[SweetMTLBuffer class]] || ibuf->map == NULL ||
+		    dr->ibo_offset + (size_t)n * (dr->index_type == MTLIndexTypeUInt32 ? 4 : 2) > ibuf->length) {
+			return 0;
+		}
+	}
+	for (unsigned i = 0; i < n; i++) {
+		size_t v = i, at;
+		float in[4] = { 0, 0, 0, 1 }, c[4];
+
+		if (ibuf != nil) {
+			const uint8_t *q = (const uint8_t *)ibuf->map + dr->ibo_offset;
+
+			v = dr->index_type == MTLIndexTypeUInt32 ? ((const uint32_t *)q)[i] : ((const uint16_t *)q)[i];
+		}
+		at = dr->vboff[pos->buffer] + v * stride + pos->offset;
+		if (at + (pos->vk_format == 109 ? 16 : 8) > vbuf->length) {
+			return 0;
+		}
+		memcpy(in, (const uint8_t *)vbuf->map + at, pos->vk_format == 109 ? 16 : 8);
+		for (unsigned r = 0; r < 4; r++) {
+			c[r] = m[r] * in[0] + m[4 + r] * in[1] + m[8 + r] * in[2] + m[12 + r] * in[3];
+		}
+		if (!(c[3] > 1e-6f) || c[0] != c[0] || c[1] != c[1]) {
+			return 0;	/* behind the eye or NaN: no simple bound */
+		}
+		{
+			float px = dr->viewport[0] + (c[0] / c[3] * 0.5f + 0.5f) * dr->viewport[2];
+			float py = dr->viewport[1] + (0.5f - c[1] / c[3] * 0.5f) * dr->viewport[3];
+
+			x0 = px < x0 ? px : x0;
+			x1 = px > x1 ? px : x1;
+			y0 = py < y0 ? py : y0;
+			y1 = py > y1 ? py : y1;
+		}
+	}
+	tw = cd->target->width >> cd->target_level;
+	th = cd->target->height >> cd->target_level;
+	/* 2 pixels of margin for rasterisation rounding; then clamp to the target */
+	x0 -= 2.0f;
+	y0 -= 2.0f;
+	x1 += 2.0f;
+	y1 += 2.0f;
+	x0 = x0 < 0 ? 0 : x0;
+	y0 = y0 < 0 ? 0 : y0;
+	x1 = x1 > (float)tw ? (float)tw : x1;
+	y1 = y1 > (float)th ? (float)th : y1;
+	if (!(x1 > x0) || !(y1 > y0)) {
+		cd->fetch_x = 0;
+		cd->fetch_y = 0;
+		cd->fetch_w = 1;	/* off the target: a 1x1 copy, harmless */
+		cd->fetch_h = 1;
+		return 1;
+	}
+	cd->fetch_x = (uint32_t)x0;
+	cd->fetch_y = (uint32_t)y0;
+	cd->fetch_w = (uint32_t)ceilf(x1) - cd->fetch_x;
+	cd->fetch_h = (uint32_t)ceilf(y1) - cd->fetch_y;
+	{
+		static unsigned logs;
+
+		if (logs++ < 12) {
+			smtl_log("fetch bounds %u: %s + %s: %u,%u %ux%u of %ux%u (scissor %lu,%lu %lux%lu, %u vertices)", logs,
+			    [p->vertex_name UTF8String], p->fragment_name != nil ? [p->fragment_name UTF8String] : "?", cd->fetch_x,
+			    cd->fetch_y, cd->fetch_w, cd->fetch_h, tw, th, (unsigned long)dr->scissor[0], (unsigned long)dr->scissor[1],
+			    (unsigned long)dr->scissor[2], (unsigned long)dr->scissor[3], n);
+		}
+	}
+	return 1;
 }
 
 @interface SweetMTLCommandBuffer : SweetForward <MTLCommandBuffer> {
@@ -1350,6 +1474,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
 			cd.var = 1;
 			cd.fetch = dr->fetch;
+			if (cd.fetch) {
+				(void)smtl_fetch_bounds(p, dr, &cd);
+			}
 			cd.cx_count = dr->cx_count;
 			memcpy(cd.cx, dr->cx, sizeof(cd.cx));
 			memcpy(cd.smp, dr->smp, sizeof(cd.smp));
@@ -1419,6 +1546,15 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 			continue;
 		}
 		uint64_t pd_t0 = smtl_perf_draws_on() ? smtl_perf_now() : 0;
+
+		if (smtl_perf_gpu_on()) {
+			/* SMTL_PERF_GPU: the draw's key now; its GPU time arrives once its batch has run (smtl_perf_gpu_cb) */
+			cd.perf_cookie = smtl_perf_draw_note(p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+			    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, cd.target_level, cd.target->width >> cd.target_level,
+			    cd.target->height >> cd.target_level, cd.fetch, 0,
+			    (uint64_t)(cd.scissor_w ? cd.scissor_w : cd.target->width >> cd.target_level) *
+			    (cd.scissor_h ? cd.scissor_h : cd.target->height >> cd.target_level), &cd);
+		}
 
 		if (sweet_vk_ca_draw(vk, &cd) != 0) {
 			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:5 userInfo:nil];
@@ -1763,9 +1899,14 @@ static struct smtl_pd {
 	 * are imported IOSurfaces (linear) or mipmapped, and draws that clear their target first */
 	unsigned long long verts, in_px;
 	unsigned long n_imported, n_mips, n_clear;
+	unsigned long long copy_ns;	/* SMTL_PERF_GPU, filled from smtl_pd_copy_ns just before the dump sorts */
+	unsigned long timed;
 } smtl_pd[SMTL_PD_KEYS];
 static unsigned smtl_pd_n;
 static uint64_t smtl_pd_t0;
+static uint32_t smtl_pd_gen = 1;	/* SMTL_PERF_GPU cookies: generation << 16 | key index + 1; a dump starts a new one */
+static unsigned long long smtl_pd_copy_ns[SMTL_PD_KEYS];	/* SMTL_PERF_GPU: fetch-copy share of smtl_pd[i].ns */
+static unsigned long smtl_pd_timed[SMTL_PD_KEYS];	/* SMTL_PERF_GPU: draws whose GPU time came back */
 
 static int
 smtl_perf_draws_on(void)
@@ -1788,11 +1929,45 @@ smtl_pd_cmp(const void *a, const void *b)
 	return x->ns < y->ns ? 1 : x->ns > y->ns ? -1 : 0;
 }
 
+/*
+ * SMTL_PERF_GPU=1 (with SMTL_PERF): like SMTL_PERF_DRAWS, but in normal batched operation; the time charged is the
+ * GPU's own (timestamps between the draws of a batch, sweet_vk.c svk_ts_*), so the run feels as without it.
+ */
+static int
+smtl_perf_gpu_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_PERF_GPU");
+
+		on = e != NULL && *e != '0';
+	}
+	return on;
+}
+
 static void
+smtl_perf_gpu_cb(uint32_t cookie, uint64_t draw_ns, uint64_t copy_ns)
+{
+	unsigned i = (cookie & 0xFFFFu) - 1u;
+
+	if ((cookie >> 16) != (smtl_pd_gen & 0xFFFFu) || i >= smtl_pd_n) {
+		return;	/* recorded before the last dump */
+	}
+	smtl_pd[i].ns += draw_ns;
+	smtl_pd_copy_ns[i] += copy_ns;
+	smtl_pd_timed[i]++;
+	if (draw_ns > smtl_pd[i].max_ns) {
+		smtl_pd[i].max_ns = draw_ns;
+	}
+}
+
+static uint32_t
 smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
     uint64_t ns, uint64_t area, const struct ca_draw *cd)
 {
 	struct smtl_pd *k = NULL;
+	uint32_t cookie = 0;
 	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
 
 	for (unsigned i = 0; i < smtl_pd_n; i++) {
@@ -1811,6 +1986,8 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 		k->w = w;
 		k->h = h;
 		k->fetch = fetch;
+		smtl_pd_copy_ns[k - smtl_pd] = 0;
+		smtl_pd_timed[k - smtl_pd] = 0;
 	}
 	if (k != NULL) {
 		k->n++;
@@ -1837,6 +2014,7 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 		if (ns > k->max_ns) {
 			k->max_ns = ns;
 		}
+		cookie = ((smtl_pd_gen & 0xFFFFu) << 16) | (uint32_t)(k - smtl_pd + 1);
 	}
 	if (smtl_pd_t0 == 0) {
 		smtl_pd_t0 = now;
@@ -1845,12 +2023,16 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 		unsigned long long total = 0;
 		char line[384];
 
+		for (unsigned i = 0; i < smtl_pd_n; i++) {
+			smtl_pd[i].copy_ns = smtl_pd_copy_ns[i];
+			smtl_pd[i].timed = smtl_pd_timed[i];
+		}
 		qsort(smtl_pd, smtl_pd_n, sizeof(smtl_pd[0]), smtl_pd_cmp);
 		for (unsigned i = 0; i < smtl_pd_n; i++) {
 			total += smtl_pd[i].ns;
 		}
-		snprintf(line, sizeof(line), "perf draws %.0f ms: %u keys, %.1f ms in draws", (now - smtl_pd_t0) / 1e6, smtl_pd_n,
-		    total / 1e6);
+		snprintf(line, sizeof(line), "perf draws %.0f ms: %u keys, %.1f ms in draws%s", (now - smtl_pd_t0) / 1e6, smtl_pd_n,
+		    total / 1e6, smtl_perf_gpu_on() ? " (GPU timestamps)" : "");
 		smtl_log("%s", line);
 		for (unsigned i = 0; i < smtl_pd_n && i < 16; i++) {
 			snprintf(line, sizeof(line), "perf draw %2u: %.1f ms %4.1f%% n %lu avg %.2f max %.2f ms scis %.2f Mpx  %s %016llx L%u %ux%u%s"
@@ -1861,11 +2043,21 @@ smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, 
 			    smtl_pd[i].level, smtl_pd[i].w, smtl_pd[i].h, smtl_pd[i].fetch ? " fetch" : "",
 			    (double)smtl_pd[i].verts / smtl_pd[i].n, smtl_pd[i].in_px / 1e6 / smtl_pd[i].n, smtl_pd[i].n_imported,
 			    smtl_pd[i].n_mips, smtl_pd[i].n_clear);
+			if (smtl_perf_gpu_on()) {
+				size_t o = strlen(line);
+
+				snprintf(line + o, sizeof(line) - o, " | timed %lu copy %.1f ms", smtl_pd[i].timed, smtl_pd[i].copy_ns / 1e6);
+			}
 			smtl_log("%s", line);
 		}
 		smtl_pd_n = 0;
 		smtl_pd_t0 = now;
+		smtl_pd_gen++;
+		if ((smtl_pd_gen & 0xFFFFu) == 0) {
+			smtl_pd_gen++;
+		}
 	}
+	return cookie;
 }
 
 static uint64_t
@@ -5306,6 +5498,10 @@ sweet_client_allowed(const char *name)
 		}
 		owner->vk_ok = 1;
 		smtl_log("Vulkan device open (M2 transfer path)");
+		if (smtl_perf_gpu_on()) {
+			sweet_vk_set_gpu_time_cb(smtl_perf_gpu_cb);
+			smtl_log("SMTL_PERF_GPU: CA draws timed with GPU timestamps");
+		}
 	}
 	smtl_log("device up: registryID %llu, M2 transfer path (buffers/queue/blit)",
 	    (unsigned long long)registry);

@@ -93,6 +93,12 @@ struct sweet_vk {
 	PFN_vkResetCommandPool ResetCommandPool;
 	PFN_vkCmdClearColorImage CmdClearColorImage;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
+	/* SMTL_PERF_GPU (optional; NULL when the driver lacks them) */
+	PFN_vkCreateQueryPool CreateQueryPool;
+	PFN_vkCmdResetQueryPool CmdResetQueryPool;
+	PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+	PFN_vkGetQueryPoolResults GetQueryPoolResults;
+	VkQueryPool ts_pool;
 };
 
 /* Open the ICD at `icd_path` and create instance/device/queue/pool. 0 on success, -1 on failure
@@ -263,7 +269,19 @@ struct ca_draw {
 	int app;
 	struct { VkBuffer buf; uint64_t offset, range; } sbuf[24];
 	uint32_t sbuf_mask;
+	/* SMTL_PERF_GPU: handed back to the callback of sweet_vk_set_gpu_time_cb with this draw's GPU time; 0 = untimed */
+	uint32_t perf_cookie;
+	/* framebuffer fetch: the part of the target the draw can cover (its vertices' bounding box); fetch_w 0 = the
+	 * whole scissor. Only that part is copied into the fetch shadow before the draw. */
+	uint32_t fetch_x, fetch_y, fetch_w, fetch_h;
 };
+/*
+ * SMTL_PERF_GPU: cb(cookie, draw_ns, copy_ns) for each timed draw once its batch has run. draw_ns = GPU timestamp
+ * after the draw minus the one after the previous timed command of the batch (so it includes its barriers and its
+ * framebuffer-fetch copy); copy_ns = the fetch copy's share of that. The batch's first draw is measured from a
+ * timestamp written at the batch start. NULL turns timing off.
+ */
+void sweet_vk_set_gpu_time_cb(void (*cb)(uint32_t cookie, uint64_t draw_ns, uint64_t copy_ns));
 
 int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor,
     int dst_factor, const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,

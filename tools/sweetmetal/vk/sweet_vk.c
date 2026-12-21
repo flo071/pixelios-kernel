@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <time.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -539,6 +540,10 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	}
 	GET_DEV(CmdClearColorImage, "vkCmdClearColorImage");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
+	vk->CreateQueryPool = (PFN_vkCreateQueryPool)get_device_proc(vk->dev, "vkCreateQueryPool");
+	vk->CmdResetQueryPool = (PFN_vkCmdResetQueryPool)get_device_proc(vk->dev, "vkCmdResetQueryPool");
+	vk->CmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)get_device_proc(vk->dev, "vkCmdWriteTimestamp");
+	vk->GetQueryPoolResults = (PFN_vkGetQueryPoolResults)get_device_proc(vk->dev, "vkGetQueryPoolResults");
 #undef GET_DEV
 
 	create_pool = (PFN_vkCreateCommandPool)get_device_proc(vk->dev,
@@ -861,6 +866,117 @@ svk_perf_by(const char *fn, uint64_t dt)
 	svk_perf.by_ns[i] += dt;
 }
 
+/*
+ * SMTL_PERF_GPU: GPU timestamps around the CA draws of a batch, in normal batched operation (SMTL_PERF_DRAWS
+ * submits every draw alone instead). The kernel hands Mesa no timestamp frequency (the DRM shim reports panthor
+ * 1.0, without TIMESTAMP_INFO), so ticks are converted here with the CPU timebase: the kernel reports
+ * gPEClockFrequencyInfo.timebase_frequency_hz as the GPU timestamp frequency (sweet_mali_csf.c csf info)
+ * [guess: the Mali TIMESTAMP counter runs off the system counter; checked in the log against the submit wall time].
+ */
+#define SVK_TS_MAX 256
+static void (*svk_ts_cb)(uint32_t, uint64_t, uint64_t);
+static VkCommandBuffer svk_ts_batch;	/* the command buffer the slots below belong to */
+static unsigned svk_ts_used;		/* queries written into it */
+static struct { uint32_t cookie; int copy; } svk_ts_slot[SVK_TS_MAX];	/* what each query ends; slot 0 = batch start */
+static unsigned long svk_ts_untimed;
+
+void
+sweet_vk_set_gpu_time_cb(void (*cb)(uint32_t cookie, uint64_t draw_ns, uint64_t copy_ns))
+{
+	svk_ts_cb = cb;
+}
+
+/* a new batch command buffer: reset the queries and write the start timestamp (slot 0); before any draw is recorded */
+static void
+svk_ts_begin(struct sweet_vk *vk, VkCommandBuffer cb)
+{
+	svk_ts_batch = VK_NULL_HANDLE;
+	svk_ts_used = 0;
+	if (cb == VK_NULL_HANDLE || svk_ts_cb == NULL || vk->CmdWriteTimestamp == NULL || vk->CmdResetQueryPool == NULL ||
+	    vk->GetQueryPoolResults == NULL) {
+		return;
+	}
+	if (vk->ts_pool == VK_NULL_HANDLE) {
+		VkQueryPoolCreateInfo qi = { 0 };
+		static int failed;
+
+		if (failed || vk->CreateQueryPool == NULL) {
+			return;
+		}
+		qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		qi.queryCount = SVK_TS_MAX;
+		if (vk->CreateQueryPool(vk->dev, &qi, NULL, &vk->ts_pool) != VK_SUCCESS) {
+			failed = 1;
+			smtl_log("%s: SMTL_PERF_GPU: no timestamp query pool", SWEET_VK_TAG);
+			return;
+		}
+	}
+	vk->CmdResetQueryPool(cb, vk->ts_pool, 0, SVK_TS_MAX);
+	vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->ts_pool, 0);
+	svk_ts_slot[0].cookie = 0;
+	svk_ts_slot[0].copy = 0;
+	svk_ts_batch = cb;
+	svk_ts_used = 1;
+}
+
+/* a timestamp after the command just recorded into cb's batch; the query index or -1 (untimed batch, batch full) */
+static int
+svk_ts_write(struct sweet_vk *vk, VkCommandBuffer cb, uint32_t cookie, int copy)
+{
+	if (svk_ts_batch != cb || svk_ts_used == 0) {
+		return -1;
+	}
+	if (svk_ts_used >= SVK_TS_MAX) {
+		svk_ts_untimed++;
+		return -1;
+	}
+	vk->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->ts_pool, svk_ts_used);
+	svk_ts_slot[svk_ts_used].cookie = cookie;
+	svk_ts_slot[svk_ts_used].copy = copy;
+	return (int)svk_ts_used++;
+}
+
+/* after cb has run (every submit waits for the queue): hand the batch's draw times to the callback */
+static void
+svk_ts_collect(struct sweet_vk *vk, VkCommandBuffer cb)
+{
+	uint64_t r[SVK_TS_MAX][2];
+	static double tick_ns;
+	uint64_t copy_ns = 0;
+
+	if (svk_ts_batch != cb || svk_ts_used < 2 || svk_ts_cb == NULL) {
+		svk_ts_batch = VK_NULL_HANDLE;
+		return;
+	}
+	if (tick_ns == 0) {
+		mach_timebase_info_data_t tb;
+
+		mach_timebase_info(&tb);
+		tick_ns = (double)tb.numer / tb.denom;
+	}
+	if (vk->GetQueryPoolResults(vk->dev, vk->ts_pool, 0, svk_ts_used, sizeof(r), r, sizeof(r[0]),
+	    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) >= 0) {
+		for (unsigned i = 1; i < svk_ts_used; i++) {
+			uint64_t d;
+
+			if (!r[i][1] || !r[i - 1][1] || r[i][0] < r[i - 1][0]) {
+				copy_ns = 0;
+				continue;
+			}
+			d = (uint64_t)((r[i][0] - r[i - 1][0]) * tick_ns);
+			if (svk_ts_slot[i].copy) {
+				copy_ns += d;	/* charged to the draw whose fetch copy it was, with that draw */
+				continue;
+			}
+			svk_ts_cb(svk_ts_slot[i].cookie, d + copy_ns, copy_ns);
+			copy_ns = 0;
+		}
+	}
+	svk_ts_batch = VK_NULL_HANDLE;
+	svk_ts_used = 0;
+}
+
 static int
 sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
@@ -876,6 +992,9 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 	}
 	r = vk->QueueWaitIdle(vk->queue) == VK_SUCCESS ? 0 : -1;
 	dt = svk_now_ns() - t0;
+	if (r == 0) {
+		svk_ts_collect(vk, cb);
+	}
 	svk_perf.submits++;
 	svk_perf.submit_ns += dt;
 	svk_perf_by(svk_entry_fn, dt);
@@ -3015,6 +3134,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		svk_batch_cb = sweet_vk_cmd_begin_unlocked(vk);
 		svk_batch_vk = vk;
 		svk_batch_draws = 0;
+		svk_ts_begin(vk, svk_batch_cb);
 	}
 	cb = svk_batch_cb;
 	if (cb == VK_NULL_HANDLE) {
@@ -3095,13 +3215,40 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		 */
 		ic.srcOffset.x = sc.offset.x;
 		ic.srcOffset.y = sc.offset.y;
-		ic.dstOffset = ic.srcOffset;
 		ic.extent.width = sc.extent.width;
 		ic.extent.height = sc.extent.height;
+		if (d->fetch_w && d->fetch_h) {
+			/*
+			 * and only what its vertices cover: CA's fetch draws (blend modes reading the destination) are small
+			 * quads under a full-screen scissor, and copying 1125x2436 before each was ~half of all GPU time
+			 * (SMTL_PERF_GPU, run cycle-20261221T202702Z: 2.4 of 4.9 s per 10 s in copies, 1 ms each).
+			 */
+			int32_t x0 = sc.offset.x > (int32_t)d->fetch_x ? sc.offset.x : (int32_t)d->fetch_x;
+			int32_t y0 = sc.offset.y > (int32_t)d->fetch_y ? sc.offset.y : (int32_t)d->fetch_y;
+			int64_t x1 = (int64_t)sc.offset.x + sc.extent.width, y1 = (int64_t)sc.offset.y + sc.extent.height;
+			int64_t fx1 = (int64_t)d->fetch_x + d->fetch_w, fy1 = (int64_t)d->fetch_y + d->fetch_h;
+
+			x1 = x1 < fx1 ? x1 : fx1;
+			y1 = y1 < fy1 ? y1 : fy1;
+			if (x1 > x0 && y1 > y0) {
+				ic.srcOffset.x = x0;
+				ic.srcOffset.y = y0;
+				ic.extent.width = (uint32_t)(x1 - x0);
+				ic.extent.height = (uint32_t)(y1 - y0);
+			} else {
+				ic.extent.width = 0;	/* the draw covers nothing of the scissor: no copy */
+			}
+		}
+		ic.dstOffset = ic.srcOffset;
 		ic.extent.depth = 1;
-		vk->CmdCopyImage(cb, d->target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca_shadow.image,
-		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+		if (ic.extent.width) {
+			vk->CmdCopyImage(cb, d->target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca_shadow.image,
+			    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+		}
 		sweet_vk_image_barrier(vk, cb, &ca_shadow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		if (d->perf_cookie) {
+			(void)svk_ts_write(vk, cb, d->perf_cookie, 1);
+		}
 	}
 	for (unsigned i = 0; d->var && i < d->tex_count && i < 16; i++) {
 		if (d->tex[i] != NULL && d->tex[i] != d->target) {
@@ -3157,6 +3304,9 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		vk->CmdDraw(cb, d->vertex_count, 1, 0, 0);
 	}
 	vk->CmdEndRenderPass(cb);
+	if (d->perf_cookie) {
+		(void)svk_ts_write(vk, cb, d->perf_cookie, 0);
+	}
 	svk_batch_draws++;
 	{
 		static int nobatch = -1;
