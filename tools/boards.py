@@ -357,7 +357,9 @@ def _acpm_s11_check(a, soc="GS101"):
 # TOP row only (_ACPM_DVFS201_MIF_TOP, the gs101 --mif-clk rule; user OK 2026-11-27 after FREQ_GET showed MIF at its lowest row 421000, run 20261127T123303Z);
 # INT is never requested (acpm_gpudom.h class 3).
 _ACPM_DVFS201_CH = 1
-_ACPM_DVFS201_CEIL = {"CPUCL0": 1197000, "CPUCL1": 1836000, "CPUCL2": 2048000, "G3D": 572000, "G3DL2": 603000}
+# CPU clusters at the DT maxima above (CPUCL0 1803000, CPUCL1 2348000, CPUCL2 2850000): user OK 2026-12-26 for local test runs, with the kernel
+# thermal guard (xnu 0521 stage C, boot-arg sweetcpuguard=1) dropping each cluster back to its earlier pin (1197000 / 1836000 / 2048000) at 85 C.
+_ACPM_DVFS201_CEIL = {"CPUCL0": 1803000, "CPUCL1": 2348000, "CPUCL2": 2850000, "G3D": 572000, "G3DL2": 603000}
 _ACPM_DVFS201_DT_MAX = {"CPUCL0": 1803000, "CPUCL1": 2348000, "CPUCL2": 2850000, "G3D": 900000, "G3DL2": 900000}
 _ACPM_DVFS201_MIF_TOP = 3172000   # OBSERVED fvmap dom 0 lv 0 on cheetah (logs/cycle-20261127T122000Z.log), = soc.json MIF ceiling = row 0
 
