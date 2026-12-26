@@ -93,6 +93,11 @@ struct sweet_vk {
 	PFN_vkResetCommandPool ResetCommandPool;
 	PFN_vkCmdClearColorImage CmdClearColorImage;
 	PFN_vkQueueWaitIdle QueueWaitIdle;
+	PFN_vkCreateFence CreateFence;		/* batch slots (2026-12-26) */
+	PFN_vkResetFences ResetFences;
+	PFN_vkGetFenceStatus GetFenceStatus;
+	PFN_vkWaitForFences WaitForFences;
+	PFN_vkCreateCommandPool CreateCommandPool;
 	/* SMTL_PERF_GPU (optional; NULL when the driver lacks them) */
 	PFN_vkCreateQueryPool CreateQueryPool;
 	PFN_vkCmdResetQueryPool CmdResetQueryPool;
@@ -203,7 +208,10 @@ struct sweet_vk_perf {
 };
 void sweet_vk_perf_take(struct sweet_vk_perf *out);
 /* the commit-end batch submitted without waiting; sweet_vk_settle waits for everything submitted (asynchronous commit, 2026-12-26) */
-int sweet_vk_flush_async(struct sweet_vk *vk);
+/* submit the open batch without waiting; *ticket (0 = nothing in flight) names it for sweet_vk_wait_ticket */
+int sweet_vk_flush_async(struct sweet_vk *vk, uint64_t *ticket);
+/* wait, without holding the GPU lock, until the batch of a ticket has run */
+void sweet_vk_wait_ticket(struct sweet_vk *vk, uint64_t ticket);
 void sweet_vk_settle(struct sweet_vk *vk);
 /* submit the CA draws recorded so far (sweet_vk_ca_draw batches them) and wait for them; 0 on success */
 unsigned long long sweet_vk_mem_held(void);

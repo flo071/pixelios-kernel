@@ -2559,8 +2559,10 @@ smtl_perf_commit(uint64_t ns)
 		 * the handlers follow on smtl_complete_q once everything submitted has run (sweet_vk_settle). The trim runs at the
 		 * start of the next commit's GPU work instead (it may read textures back, which waits for the GPU).
 		 */
+		uint64_t ticket = 0;
+
 		smtl_twin_flush(vk);
-		if (sweet_vk_flush_async(vk) != 0) {
+		if (sweet_vk_flush_async(vk, &ticket) != 0) {
 			smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
 		}
 		sweet_vk_serialize(0);
@@ -2574,7 +2576,7 @@ smtl_perf_commit(uint64_t ns)
 		}
 		[self retain];
 		dispatch_async(smtl_complete_queue(), ^{
-			sweet_vk_settle(vk);
+			sweet_vk_wait_ticket(vk, ticket);	/* this commit's batch only, without holding the GPU lock */
 			[self finishCommit];
 			[self release];
 		});
@@ -4172,7 +4174,7 @@ extern kern_return_t IOConnectCallMethod(mach_port_t connection, uint32_t select
     void *output_struct, size_t *output_struct_cnt);
 
 #define SMTL_TWINS 4
-#define SMTL_TWIN_FAILS 20	/* twin creations failing in a row before the twins are turned off */
+#define SMTL_TWIN_FAILS 1000000	/* twin creations failing in a row before the twins are turned off: never (run cycle-20261226T223447Z: 20 in a row turned them off, CPU scaling copy = torn, soft picture) */
 static unsigned smtl_twin_fails_in_row;
 static struct smtl_twin {
 	unsigned disp;		/* display surface id (0 = free) */

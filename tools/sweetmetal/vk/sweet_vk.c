@@ -1,3 +1,5 @@
+#include <sched.h>
+#include <errno.h>
 #include "sweet_vk.h"
 
 #include <dlfcn.h>
@@ -540,6 +542,11 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 	}
 	GET_DEV(CmdClearColorImage, "vkCmdClearColorImage");
 	GET_DEV(QueueWaitIdle, "vkQueueWaitIdle");
+	vk->CreateFence = (PFN_vkCreateFence)get_device_proc(vk->dev, "vkCreateFence");
+	vk->ResetFences = (PFN_vkResetFences)get_device_proc(vk->dev, "vkResetFences");
+	vk->GetFenceStatus = (PFN_vkGetFenceStatus)get_device_proc(vk->dev, "vkGetFenceStatus");
+	vk->WaitForFences = (PFN_vkWaitForFences)get_device_proc(vk->dev, "vkWaitForFences");
+	vk->CreateCommandPool = (PFN_vkCreateCommandPool)get_device_proc(vk->dev, "vkCreateCommandPool");
 	vk->CreateQueryPool = (PFN_vkCreateQueryPool)get_device_proc(vk->dev, "vkCreateQueryPool");
 	vk->CmdResetQueryPool = (PFN_vkCmdResetQueryPool)get_device_proc(vk->dev, "vkCmdResetQueryPool");
 	vk->CmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)get_device_proc(vk->dev, "vkCmdWriteTimestamp");
@@ -991,6 +998,55 @@ static int svk_pending;
 static VkCommandBuffer svk_pending_cb = VK_NULL_HANDLE;
 static void svk_perf_by(const char *fn, uint64_t dt);
 
+/*
+ * Batch slots (2026-12-26). The batch used the shared command pool, which sweet_vk_cmd_begin_unlocked resets as a whole, and one
+ * staging buffer, so the next commit's first draw had to wait for the previous commit's batch (run cycle-20261226T222122Z: ~500 ms
+ * of every 2 s of animation, SpringBoard hangs of 170-630 ms). A batch now records into one of SVK_SLOTS slots, each with its own
+ * command pool, command buffer, staging buffer and fence; opening a batch waits only for the batch that last used its slot
+ * (SVK_SLOTS batches back). gen counts a slot's uses: a ticket (slot, gen) is done once the slot's fence signaled or the slot
+ * was reused. Any wait for the whole queue (svk_settle_unlocked, a synchronous submit) marks every slot done.
+ * SMTL_SLOTS=0 keeps the shared pool for batches.
+ */
+#define SVK_SLOTS 2
+#define SVK_BSTAGE_SIZE (16ull << 20)
+struct svk_bst {
+	VkBuffer buf;
+	VkDeviceMemory mem;
+	void *map;
+	VkDeviceSize used;
+	int failed;
+};
+static struct svk_slot {
+	VkCommandPool pool;
+	VkCommandBuffer cb;
+	VkFence fence;
+	int pending;		/* submitted with the fence, not seen done */
+	uint64_t gen;
+	struct svk_bst st;
+	int broken;		/* setup failed: not used */
+	volatile int waiters;	/* threads in sweet_vk_wait_ticket's fence wait (outside the lock): no reset meanwhile */
+} svk_slot[SVK_SLOTS];
+static int svk_cur = -1;	/* slot of the open batch, -1 = shared pool (or none open) */
+static unsigned svk_slot_next;
+static struct svk_bst svk_bstage_shared;	/* the open batch's staging when it uses the shared pool */
+#define svk_bstage (*(svk_cur >= 0 ? &svk_slot[svk_cur].st : &svk_bstage_shared))
+static VkFence svk_submit_fence = VK_NULL_HANDLE;	/* the fence of the next deferred submit */
+
+/* the whole queue has run: every slot is done, its staging free */
+static void
+svk_slots_all_done(void)
+{
+	for (unsigned i = 0; i < SVK_SLOTS; i++) {
+		if (svk_slot[i].pending) {
+			svk_slot[i].pending = 0;
+			if ((int)i != svk_cur) {
+				svk_slot[i].st.used = 0;
+			}
+		}
+	}
+	svk_bstage_shared.used = 0;
+}
+
 static int
 sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
@@ -1001,7 +1057,7 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &cb;
-	if (vk->QueueSubmit(vk->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
+	if (vk->QueueSubmit(vk->queue, 1, &submit, svk_defer ? svk_submit_fence : VK_NULL_HANDLE) != VK_SUCCESS) {
 		return -1;
 	}
 	if (svk_defer) {
@@ -1011,6 +1067,11 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 		return 0;
 	}
 	r = vk->QueueWaitIdle(vk->queue) == VK_SUCCESS ? 0 : -1;
+	if (r == 0) {
+		svk_pending = 0;	/* every earlier batch has run too */
+		svk_pending_cb = VK_NULL_HANDLE;
+		svk_slots_all_done();
+	}
 	dt = svk_now_ns() - t0;
 	if (r == 0) {
 		svk_ts_collect(vk, cb);
@@ -1044,14 +1105,6 @@ static unsigned svk_batch_draws;
  * so none is open between draws). The buffer is reused from its start once the batch has run: the batch submit still waits for
  * the queue. An upload that does not fit takes the old path. SMTL_UPLOAD_FLUSH=1 restores the old path for every upload.
  */
-#define SVK_BSTAGE_SIZE (16ull << 20)
-static struct {
-	VkBuffer buf;
-	VkDeviceMemory mem;
-	void *map;
-	VkDeviceSize used;
-	int failed;
-} svk_bstage;
 
 static int sweet_vk_buffer_create_unlocked(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf, VkDeviceMemory *mem,
     void **out_map);
@@ -1083,6 +1136,29 @@ svk_bstage_alloc(struct sweet_vk *vk, VkDeviceSize size, VkDeviceSize *off)
 	return 0;
 }
 
+/* "settle:<entry>": which entry point waited for the pending batches (perf "submits by entry"); interned, at most 32 names */
+static const char *
+svk_settle_key(const char *fn)
+{
+	static struct { const char *fn; char key[64]; } k[32];
+	static unsigned n;
+
+	if (fn == NULL) {
+		return "settle:?";
+	}
+	for (unsigned i = 0; i < n; i++) {
+		if (k[i].fn == fn) {
+			return k[i].key;
+		}
+	}
+	if (n == 32) {
+		return "settle:other";
+	}
+	k[n].fn = fn;
+	snprintf(k[n].key, sizeof(k[n].key), "settle:%s", fn);
+	return k[n++].key;
+}
+
 /* wait for the pending batch (see svk_defer), hand its draw times to the callback, free the batch staging buffer */
 static void
 svk_settle_unlocked(struct sweet_vk *vk)
@@ -1098,13 +1174,15 @@ svk_settle_unlocked(struct sweet_vk *vk)
 	svk_ts_collect(vk, svk_pending_cb);
 	svk_pending = 0;
 	svk_pending_cb = VK_NULL_HANDLE;
-	svk_bstage.used = 0;
+	svk_slots_all_done();
 	svk_perf.submit_ns += dt;
-	svk_perf_by("(settle)", dt);
+	svk_perf_by(svk_settle_key(svk_entry_fn), dt);
 	if (dt > svk_perf.submit_max_ns) {
 		svk_perf.submit_max_ns = dt;
 	}
 }
+
+static int svk_last_slot = -1;	/* slot of the last deferred batch */
 
 static int
 svk_batch_flush_unlocked_why(unsigned why)
@@ -1120,13 +1198,38 @@ svk_batch_flush_unlocked_why(unsigned why)
 	svk_batch_draws = 0;
 	svk_perf.flush[why < 6 ? why : 0]++;
 	svk_perf.batched += n;
-	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit_unlocked(vk, cb) != 0) {
-		smtl_log("%s: batch of %u draw(s) failed to submit", SWEET_VK_TAG, n);
-		svk_bstage.used = 0;
-		return -1;
-	}
-	if (!svk_defer) {
-		svk_bstage.used = 0;	/* the submit waited for the queue: the batch's uploads have been copied */
+	{
+		int s = svk_cur;
+		int dfr = svk_defer;
+
+		if (dfr && s >= 0) {
+			if (vk->ResetFences(vk->dev, 1, &svk_slot[s].fence) == VK_SUCCESS) {
+				svk_submit_fence = svk_slot[s].fence;
+			} else {
+				dfr = svk_defer = 0;	/* no fence: submit and wait */
+			}
+		} else if (dfr) {
+			svk_defer = 0;	/* a shared-pool batch is not left in flight: its pool is reset by the next cmd_begin */
+			dfr = 0;
+		}
+		if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit_unlocked(vk, cb) != 0) {
+			smtl_log("%s: batch of %u draw(s) failed to submit", SWEET_VK_TAG, n);
+			svk_submit_fence = VK_NULL_HANDLE;
+			svk_cur = -1;
+			if (s >= 0) {
+				svk_slot[s].st.used = 0;
+			}
+			svk_bstage_shared.used = 0;
+			return -1;
+		}
+		svk_submit_fence = VK_NULL_HANDLE;
+		svk_cur = -1;
+		if (dfr) {
+			svk_slot[s].pending = 1;
+			svk_last_slot = s;
+		} else if (s >= 0) {
+			svk_slot[s].st.used = 0;	/* the submit waited for the queue */
+		}
 	}
 	return 0;
 }
@@ -1173,6 +1276,112 @@ svk_pass_compatible(VkRenderPass a, VkRenderPass b)
 	return fa >= 0 && fa == fb;
 }
 
+static VkCommandBuffer sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk);
+
+static int
+svk_slots_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_SLOTS");
+
+		on = e == NULL || *e != '0';
+	}
+	return on;
+}
+
+/* set up slot s once: its pool, command buffer and fence (staging comes with its first upload) */
+static int
+svk_slot_setup(struct sweet_vk *vk, struct svk_slot *sl)
+{
+	VkCommandPoolCreateInfo pi = { 0 };
+	VkCommandBufferAllocateInfo ai = { 0 };
+	VkFenceCreateInfo fi = { 0 };
+
+	if (sl->cb != VK_NULL_HANDLE) {
+		return 0;
+	}
+	if (sl->broken || vk->CreateCommandPool == NULL || vk->CreateFence == NULL || vk->ResetFences == NULL ||
+	    vk->GetFenceStatus == NULL || vk->WaitForFences == NULL || vk->ResetCommandPool == NULL) {
+		sl->broken = 1;
+		return -1;
+	}
+	pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	pi.queueFamilyIndex = vk->qfam;
+	fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	if (vk->CreateCommandPool(vk->dev, &pi, NULL, &sl->pool) != VK_SUCCESS || vk->CreateFence(vk->dev, &fi, NULL, &sl->fence) != VK_SUCCESS) {
+		sl->broken = 1;
+		smtl_log("%s: batch slot setup failed, batches keep the shared pool", SWEET_VK_TAG);
+		return -1;
+	}
+	ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	ai.commandPool = sl->pool;
+	ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	ai.commandBufferCount = 1;
+	if (vk->AllocateCommandBuffers(vk->dev, &ai, &sl->cb) != VK_SUCCESS) {
+		sl->cb = VK_NULL_HANDLE;
+		sl->broken = 1;
+		return -1;
+	}
+	return 0;
+}
+
+/* open a batch in the next slot, waiting only for that slot's previous batch; the shared pool when slots are off or broken */
+static VkCommandBuffer
+svk_batch_begin(struct sweet_vk *vk)
+{
+	VkCommandBufferBeginInfo bi = { 0 };
+	struct svk_slot *sl;
+	unsigned s;
+
+	if (!svk_slots_on()) {
+		svk_cur = -1;
+		return sweet_vk_cmd_begin_unlocked(vk);
+	}
+	s = svk_slot_next++ % SVK_SLOTS;
+	sl = &svk_slot[s];
+	if (svk_slot_setup(vk, sl) != 0) {
+		svk_cur = -1;
+		return sweet_vk_cmd_begin_unlocked(vk);
+	}
+	if (sl->pending) {
+		uint64_t t0 = svk_now_ns(), dt;
+
+		(void)vk->WaitForFences(vk->dev, 1, &sl->fence, VK_TRUE, 10000000000ull);
+		dt = svk_now_ns() - t0;
+		sl->pending = 0;
+		svk_perf.submit_ns += dt;
+		svk_perf_by("slot wait", dt);
+		if (svk_pending_cb == sl->cb) {
+			svk_pending_cb = VK_NULL_HANDLE;
+		}
+	}
+	svk_pending = 0;
+	for (unsigned i = 0; i < SVK_SLOTS; i++) {
+		svk_pending |= svk_slot[i].pending;
+	}
+	while (__atomic_load_n(&sl->waiters, __ATOMIC_ACQUIRE) != 0) {
+		sched_yield();	/* a ticket waiter on this (signaled) fence returns at once; the fence is reset only at submit */
+	}
+	sl->gen++;
+	sl->st.used = 0;
+	if (vk->ResetCommandPool(vk->dev, sl->pool, 0) != VK_SUCCESS) {
+		sl->broken = 1;
+		svk_cur = -1;
+		return sweet_vk_cmd_begin_unlocked(vk);
+	}
+	bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (vk->BeginCommandBuffer(sl->cb, &bi) != VK_SUCCESS) {
+		sl->broken = 1;
+		svk_cur = -1;
+		return sweet_vk_cmd_begin_unlocked(vk);
+	}
+	svk_cur = (int)s;
+	return sl->cb;
+}
+
 static VkCommandBuffer
 sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk)
 {
@@ -1183,6 +1392,7 @@ sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk)
 		(void)svk_batch_flush_unlocked_why(1);	/* the pool reset below would discard the batch */
 	}
 	svk_settle_unlocked(vk);	/* the pool reset below would also reset a pending batch's command buffer */
+	svk_cur = -1;
 	cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
 
 	/*
@@ -3225,7 +3435,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	}
 
 	if (svk_batch_cb == VK_NULL_HANDLE) {
-		svk_batch_cb = sweet_vk_cmd_begin_unlocked(vk);
+		svk_batch_cb = svk_batch_begin(vk);
 		svk_batch_vk = vk;
 		svk_batch_draws = 0;
 		svk_ts_begin(vk, svk_batch_cb);
@@ -3690,6 +3900,57 @@ int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp,
  * CSF DRM emulation (sweet_drm_csf_register_surface, pixelios-userland tools/mesa-csf/sweet_drm_csf.c), which
  * turns drmPrimeFDToHandle on it into SweetMaliCSF importSurface (xnu patch 0426). 0, or -1 (t untouched).
  */
+/*
+ * Stand-in files, one per size (2026-12-26). Each import made a new temp file and sized it with ftruncate; on the HFS volume
+ * that writes the whole size (18 MB for a display surface) to the UFS, ~200 imports per run, until the volume ran out of
+ * space (run cycle-20261226T225600Z: ftruncate ENOSPC, every panel twin refused, the kernel's CPU scaling copy: torn and
+ * soft). The driver only needs lseek(SEEK_END) to report the size and takes ownership of the fd it gets: each import now
+ * gets a dup() of a kept file of that size, which shares the file and costs neither space nor writes.
+ */
+#define SVK_STANDINS 32
+static struct { uint64_t size; int fd; } svk_standin[SVK_STANDINS];
+static pthread_mutex_t svk_standin_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int
+svk_standin_fd(uint64_t size)
+{
+	int fd = -1, keep = -1;
+	unsigned i;
+
+	pthread_mutex_lock(&svk_standin_lock);
+	for (i = 0; i < SVK_STANDINS && svk_standin[i].size != 0; i++) {
+		if (svk_standin[i].size == size) {
+			keep = svk_standin[i].fd;
+			break;
+		}
+	}
+	if (keep < 0) {
+		FILE *f = tmpfile();
+
+		if (f != NULL) {
+			keep = dup(fileno(f));
+			fclose(f);
+		}
+		if (keep >= 0 && ftruncate(keep, (off_t)size) != 0) {
+			smtl_log("%s: stand-in file of %llu bytes: ftruncate errno %d", SWEET_VK_TAG, (unsigned long long)size, errno);
+			close(keep);
+			keep = -1;
+		}
+		if (keep >= 0 && i < SVK_STANDINS) {
+			svk_standin[i].size = size;
+			svk_standin[i].fd = keep;
+		} else if (keep >= 0) {
+			fd = keep;	/* table full: this one file goes to the driver */
+			keep = -1;
+		}
+	}
+	if (keep >= 0) {
+		fd = dup(keep);
+	}
+	pthread_mutex_unlock(&svk_standin_lock);
+	return fd;
+}
+
 int sweet_vk_tex_import(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h, uint32_t row_pitch,
     uint32_t surface_id, uint64_t size, struct sweet_vk_tex *t)
 {
@@ -3713,19 +3974,24 @@ int sweet_vk_tex_import(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32
 	if (reg == NULL || unreg == NULL) {
 		return -1;
 	}
-	f = tmpfile();
-	if (f == NULL) {
-		return -1;
-	}
-	fd = dup(fileno(f));
-	fclose(f);
+	(void)f;
+	fd = svk_standin_fd(size);
 	if (fd < 0) {
 		return -1;
 	}
-	if (ftruncate(fd, (off_t)size) != 0 || reg(fd, surface_id, size) != 0) {
-		smtl_log("%s: surface %u: stand-in fd refused", SWEET_VK_TAG, surface_id);
-		close(fd);
-		return -1;
+	{
+		int tr = 0, te = 0, rr = reg(fd, surface_id, size);
+
+		if (tr != 0 || rr != 0) {
+			static unsigned logged;
+
+			if (logged++ < 40) {
+				smtl_log("%s: surface %u: stand-in fd %d refused (%s: %d, errno %d, size %llu)", SWEET_VK_TAG, surface_id, fd,
+				    tr != 0 ? "ftruncate" : "register", tr != 0 ? tr : rr, tr != 0 ? te : 0, (unsigned long long)size);
+			}
+			close(fd);
+			return -1;
+		}
 	}
 	imp.fd = fd;
 	imp.size = size;
@@ -4000,8 +4266,8 @@ int sweet_vk_flush(struct sweet_vk *vk)
 	return r;
 }
 
-/* submit the open batch without waiting for it (see svk_defer); 0 on success */
-int sweet_vk_flush_async(struct sweet_vk *vk)
+/* submit the open batch without waiting for it (see svk_defer); 0 on success, *ticket = slot + 1 | gen << 8 (0: nothing in flight) */
+int sweet_vk_flush_async(struct sweet_vk *vk, uint64_t *ticket)
 {
 	int r;
 
@@ -4010,11 +4276,84 @@ int sweet_vk_flush_async(struct sweet_vk *vk)
 	if (svk_batch_vk == NULL) {
 		svk_batch_vk = vk;
 	}
+	svk_last_slot = -1;
 	svk_defer = 1;
 	r = svk_batch_flush_unlocked_why(5);
 	svk_defer = 0;
+	*ticket = 0;
+	if (svk_last_slot < 0) {	/* nothing new in flight: the newest pending batch, if any, holds this commit's earlier work */
+		uint64_t best = 0;
+
+		for (unsigned i = 0; i < SVK_SLOTS; i++) {
+			if (svk_slot[i].pending && svk_slot[i].gen >= best) {
+				best = svk_slot[i].gen;
+				svk_last_slot = (int)i;
+			}
+		}
+	}
+	if (svk_last_slot >= 0 && svk_slot[svk_last_slot].pending) {
+		*ticket = (uint64_t)(svk_last_slot + 1) | svk_slot[svk_last_slot].gen << 8;
+	} else if (svk_pending) {
+		*ticket = UINT64_MAX;	/* in flight without a slot: wait for the queue */
+	}
 	svk_unlock();
 	return r;
+}
+
+/*
+ * The completion of an asynchronous commit, on SweetMetal's completion queue. It used to wait for the queue with the GPU lock
+ * held (sweet_vk_settle), which stalled the render thread's next draws for the whole wait. Now it waits for the slot's fence
+ * outside the lock (vkWaitForFences may run concurrently with other device calls; the shim drops its own lock for the kernel
+ * wait too). The fence is reset only by svk_batch_flush when the slot is submitted again, and svk_batch_begin first waits
+ * until no thread waits on it (waiters), so a waiter never sees the fence reset under it.
+ */
+void sweet_vk_wait_ticket(struct sweet_vk *vk, uint64_t ticket)
+{
+	struct svk_slot *sl;
+	unsigned s;
+	uint64_t gen;
+	VkFence f;
+	VkResult r;
+
+	if (ticket == 0) {
+		return;
+	}
+	if (ticket == UINT64_MAX) {
+		sweet_vk_settle(vk);
+		return;
+	}
+	s = (unsigned)(ticket & 0xff) - 1;
+	gen = ticket >> 8;
+	if (s >= SVK_SLOTS) {
+		return;
+	}
+	sl = &svk_slot[s];
+	svk_lock_keep();
+	if (sl->gen != gen || !sl->pending) {
+		svk_unlock();
+		return;
+	}
+	__atomic_add_fetch(&sl->waiters, 1, __ATOMIC_ACQ_REL);
+	f = sl->fence;
+	svk_unlock();
+	r = vk->WaitForFences(vk->dev, 1, &f, VK_TRUE, 10000000000ull);
+	__atomic_sub_fetch(&sl->waiters, 1, __ATOMIC_ACQ_REL);
+	svk_lock_keep();
+	if (sl->gen == gen && sl->pending && r == VK_SUCCESS) {
+		sl->pending = 0;
+		if (svk_pending_cb == sl->cb) {
+			svk_pending_cb = VK_NULL_HANDLE;
+		}
+		svk_pending = 0;
+		for (unsigned i = 0; i < SVK_SLOTS; i++) {
+			svk_pending |= svk_slot[i].pending;
+		}
+	}
+	svk_unlock();
+	if (r != VK_SUCCESS) {
+		smtl_log("%s: batch of slot %u: fence wait -> %d, waiting for the queue", SWEET_VK_TAG, s, r);
+		sweet_vk_settle(vk);
+	}
 }
 
 /* wait until everything submitted so far has run (the completion of an asynchronous commit) */
