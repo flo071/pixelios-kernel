@@ -3407,6 +3407,33 @@ svk_lock_from(const char *fn)
 }
 #define svk_lock() svk_lock_from(__func__)
 
+/*
+ * Entry points that only create objects (images, buffers, memory, views) or query addresses touch neither the
+ * queue, the command pool nor anything a recorded draw uses, so the open batch stays open (Vulkan "Host
+ * Synchronization" names only the queue and the pool among what they share with a submit). Slab slots are handed
+ * out free; a slot is freed only by a destroy, which flushes first. Run cycle-20261226T191804Z: 196 of ~370
+ * submits per 10 s were tex_create_levels flushing the batch (472 ms of waits) although it records nothing.
+ * SMTL_CREATE_FLUSH=1 restores the flush.
+ */
+static void
+svk_lock_create_from(const char *fn)
+{
+	static int flush = -1;
+
+	if (flush < 0) {
+		const char *e = getenv("SMTL_CREATE_FLUSH");
+
+		flush = e != NULL && *e == '1';
+	}
+	if (flush) {
+		svk_lock_from(fn);
+		return;
+	}
+	svk_lock_keep();
+	svk_entry_fn = fn;
+}
+#define svk_lock_create() svk_lock_create_from(__func__)
+
 static void
 svk_unlock(void)
 {
@@ -3429,7 +3456,7 @@ int sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf
 {
 	int r;
 
-	svk_lock();
+	svk_lock_create();
 	r = sweet_vk_buffer_create_unlocked(vk, size, buf, mem, out_map);
 	svk_unlock();
 	return r;
@@ -3446,7 +3473,7 @@ uint64_t sweet_vk_buffer_address(struct sweet_vk *vk, VkBuffer buf)
 {
 	uint64_t r;
 
-	svk_lock();
+	svk_lock_create();
 	r = sweet_vk_buffer_address_unlocked(vk, buf);
 	svk_unlock();
 	return r;
@@ -3553,7 +3580,7 @@ int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp,
 {
 	int r;
 
-	svk_lock();
+	svk_lock_create();
 	r = sweet_vk_tex_create_unlocked(vk, vk_format, bpp, w, h, levels, t);
 	svk_unlock();
 	return r;
