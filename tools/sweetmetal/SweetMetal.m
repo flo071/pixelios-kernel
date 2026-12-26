@@ -26,6 +26,7 @@
  * keeps using the working GLES path; a registered device that cannot draw aborts the
  * window server, which is why stage M0 must not reach it.
  */
+#include <mach/mach_time.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/loader.h>
 #import <Foundation/Foundation.h>
@@ -1131,6 +1132,9 @@ smtl_complete_queue(void)
 	int completed;
 	NSError *error;
 	NSMutableArray *handlers;
+	NSMutableArray *sched_handlers;	/* addScheduledHandler: (2026-12-26), called once the commit's GPU work is submitted */
+	int scheduled;
+	double gpu_t0, gpu_t1;		/* GPUStartTime / GPUEndTime: host time (s) at the commit's start and at its completion */
 	NSString *label;
 	id pipeline;
 	id buffer;
@@ -1378,7 +1382,39 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 
 @interface SweetMTLCommandBuffer (SweetAsync)
 - (void)finishCommit;
+- (void)runScheduled;
 @end
+
+/*
+ * When the scheduled handlers run. At submission (SMTL_SCHED_EARLY=1) CA swaps the frame before the GPU has drawn it and starts the
+ * next one into buffers the panel copy may still read: torn, flickering parts (run cycle-20261226T220710Z; the kernel acknowledges a
+ * swap at once). Default: right before the completed handlers, which still lets CA give its cached textures back (backboardd stayed
+ * at ~400 MiB instead of growing to 4 GiB, same run).
+ */
+static int
+smtl_sched_early(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_SCHED_EARLY");
+
+		on = e != NULL && *e == '1';
+	}
+	return on;
+}
+
+/* host time in seconds on CACurrentMediaTime's clock (mach_absolute_time) */
+static double
+smtl_host_seconds(void)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
+}
 
 @implementation SweetMTLCommandBuffer
 
@@ -1389,6 +1425,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 		dev = [d retain];
 		vk = v;
 		handlers = [[NSMutableArray alloc] init];
+		sched_handlers = [[NSMutableArray alloc] init];
 		draws = calloc(SMTL_MAX_DRAWS, sizeof(*draws));
 		__sync_fetch_and_add(&smtl_cb_live, 1);
 	}
@@ -1857,6 +1894,7 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 	[pipeline release];
 	[buffer release];
 	[handlers release];
+	[sched_handlers release];
 	[error release];
 	[label release];
 	[dev release];
@@ -1870,6 +1908,9 @@ static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) *
 {
 	if (completed) {
 		return MTLCommandBufferStatusCompleted;
+	}
+	if (scheduled) {
+		return MTLCommandBufferStatusScheduled;
 	}
 	return committed ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusNotEnqueued;
 }
@@ -2409,6 +2450,7 @@ smtl_perf_commit(uint64_t ns)
 		return;
 	}
 	committed = 1;
+	gpu_t0 = smtl_host_seconds();
 	perf_t0 = smtl_perf_on() ? smtl_perf_now() : 0;
 	if (perf_t0 != 0) {
 		static __thread thread_act_t self_port;	/* one send right per thread, kept: the watch thread samples it */
@@ -2527,6 +2569,9 @@ smtl_perf_commit(uint64_t ns)
 			smtl_perf_commit(smtl_perf_now() - perf_t0);
 		}
 		smtl_trim_due = 1;
+		if (smtl_sched_early()) {
+			[self runScheduled];
+		}
 		[self retain];
 		dispatch_async(smtl_complete_queue(), ^{
 			sweet_vk_settle(vk);
@@ -2550,6 +2595,44 @@ smtl_perf_commit(uint64_t ns)
 	[self finishCommit];
 }
 
+/* the commit's GPU work is submitted: the scheduled handlers (CA registers one per frame, 80 "unsupported" in run cycle-20261226T215336Z) */
+- (void)runScheduled
+{
+	NSArray *todo;
+
+	@synchronized (self) {
+		scheduled = 1;
+		todo = [sched_handlers copy];
+		[sched_handlers removeAllObjects];
+	}
+	for (id handler in todo) {
+		void (^block)(id<MTLCommandBuffer>) = handler;
+		block(self);
+	}
+	[todo release];
+}
+
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block
+{
+	int now;
+
+	if (block == nil) {
+		return;
+	}
+	@synchronized (self) {
+		now = scheduled;
+		if (!now) {
+			id c = [block copy];
+
+			[sched_handlers addObject:c];
+			[c release];
+		}
+	}
+	if (now) {
+		block(self);
+	}
+}
+
 /* the command buffer's GPU work has run: drop its draws, mark it completed, call the handlers (commit, or smtl_complete_q) */
 - (void)finishCommit
 {
@@ -2557,6 +2640,8 @@ smtl_perf_commit(uint64_t ns)
 
 	smtl_memmark("commit GPU part done");
 	[self releaseDraws];
+	gpu_t1 = smtl_host_seconds();
+	[self runScheduled];	/* no-op when already run (SMTL_SCHED_EARLY=1) */
 	@synchronized (self) {
 		completed = 1;
 		todo = [handlers copy];
@@ -2576,11 +2661,11 @@ smtl_perf_commit(uint64_t ns)
 	smtl_memmark("commit handlers done");
 }
 
-/* no GPU timestamps: 0 means "not available" (CFTimeInterval, seconds) */
-- (CFTimeInterval)GPUStartTime { return 0; }
-- (CFTimeInterval)GPUEndTime { return 0; }
-- (CFTimeInterval)kernelStartTime { return 0; }
-- (CFTimeInterval)kernelEndTime { return 0; }
+/* no GPU timestamps: host time at commit and at completion instead (CACurrentMediaTime's clock; 0 before) */
+- (CFTimeInterval)GPUStartTime { return gpu_t0; }
+- (CFTimeInterval)GPUEndTime { return completed ? gpu_t1 : 0; }
+- (CFTimeInterval)kernelStartTime { return gpu_t0; }
+- (CFTimeInterval)kernelEndTime { return completed ? gpu_t1 : 0; }
 
 /* commit runs the whole pass synchronously, so scheduled/submitted are reached when commit returns */
 - (void)waitUntilScheduled
@@ -4087,6 +4172,8 @@ extern kern_return_t IOConnectCallMethod(mach_port_t connection, uint32_t select
     void *output_struct, size_t *output_struct_cnt);
 
 #define SMTL_TWINS 4
+#define SMTL_TWIN_FAILS 20	/* twin creations failing in a row before the twins are turned off */
+static unsigned smtl_twin_fails_in_row;
 static struct smtl_twin {
 	unsigned disp;		/* display surface id (0 = free) */
 	SweetMTLTexture *src;	/* its texture (retained) */
@@ -4219,18 +4306,30 @@ smtl_twin_for(struct sweet_vk *vk, SweetMTLTexture *t)
 			CFRelease(num);
 		}
 	}
+	/*
+	 * A failed twin is retried on the next commit; only SMTL_TWIN_FAILS failures in a row turn the twins off. One refused
+	 * import (run cycle-20261226T220710Z, surface 775 "stand-in fd refused") switched them off for good, and the kernel's
+	 * CPU scaling copy took over for the rest of the boot: a visibly softer picture.
+	 */
 	s = IOSurfaceCreate(d);
 	CFRelease(d);
-	if (s == NULL) {
-		smtl_twin_off("IOSurfaceCreate", 0);
-		return NULL;
-	}
-	if (sweet_vk_tex_import(vk, smtl_pixel_vk_format(80), 4, smtl_twin_sw, smtl_twin_sh,
+	if (s == NULL || sweet_vk_tex_import(vk, smtl_pixel_vk_format(80), 4, smtl_twin_sw, smtl_twin_sh,
 	    (uint32_t)IOSurfaceGetBytesPerRow(s), (unsigned)IOSurfaceGetID(s), (uint64_t)IOSurfaceGetAllocSize(s), &tw->tex) != 0) {
-		CFRelease(s);
-		smtl_twin_off("twin import", 0);
+		static unsigned logged;
+
+		if (s != NULL) {
+			CFRelease(s);
+		}
+		memset(tw, 0, sizeof(*tw));
+		if (++smtl_twin_fails_in_row >= SMTL_TWIN_FAILS) {
+			smtl_twin_off(s == NULL ? "IOSurfaceCreate" : "twin import", (int)smtl_twin_fails_in_row);
+		} else if (logged++ < 20) {
+			smtl_log("panel twin: %s failed for display surface %u (%u in a row), retried on the next commit",
+			    s == NULL ? "IOSurfaceCreate" : "twin import", t->surface_id, smtl_twin_fails_in_row);
+		}
 		return NULL;
 	}
+	smtl_twin_fails_in_row = 0;
 	in[0] = t->surface_id;
 	in[1] = IOSurfaceGetID(s);
 	r = IOConnectCallMethod(smtl_twin_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
