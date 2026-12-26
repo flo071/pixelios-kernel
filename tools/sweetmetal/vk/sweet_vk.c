@@ -1017,6 +1017,52 @@ static struct sweet_vk *svk_batch_vk;
 static VkCommandBuffer svk_batch_cb = VK_NULL_HANDLE;
 static unsigned svk_batch_draws;
 
+/*
+ * Batch staging (2026-12-26): a texture upload used to submit the open draw batch, wait, then submit and wait for its own copy
+ * (run cycle-20261226T202133Z: 79 uploads per 10 s, each flushing the batch, 222 ms of waits). Uploads now copy their rows into
+ * this linear buffer and record the copy into the open batch, in order with the draws around it (every draw ends its render pass,
+ * so none is open between draws). The buffer is reused from its start once the batch has run: the batch submit still waits for
+ * the queue. An upload that does not fit takes the old path. SMTL_UPLOAD_FLUSH=1 restores the old path for every upload.
+ */
+#define SVK_BSTAGE_SIZE (16ull << 20)
+static struct {
+	VkBuffer buf;
+	VkDeviceMemory mem;
+	void *map;
+	VkDeviceSize used;
+	int failed;
+} svk_bstage;
+
+static int sweet_vk_buffer_create_unlocked(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf, VkDeviceMemory *mem,
+    void **out_map);
+
+/* a region of `size` bytes of the batch staging buffer for a copy recorded into the open batch; 0 and *off, or -1 */
+static int
+svk_bstage_alloc(struct sweet_vk *vk, VkDeviceSize size, VkDeviceSize *off)
+{
+	if (svk_bstage.failed) {
+		return -1;
+	}
+	if (svk_bstage.buf == VK_NULL_HANDLE) {
+		if (sweet_vk_buffer_create_unlocked(vk, SVK_BSTAGE_SIZE, &svk_bstage.buf, &svk_bstage.mem, &svk_bstage.map) != 0 ||
+		    svk_bstage.map == NULL) {
+			svk_bstage.failed = 1;
+			smtl_log("%s: batch staging buffer (%llu bytes) not available, uploads keep their own submit", SWEET_VK_TAG,
+			    (unsigned long long)SVK_BSTAGE_SIZE);
+			return -1;
+		}
+	}
+	if (size > SVK_BSTAGE_SIZE - svk_bstage.used) {
+		return -1;
+	}
+	*off = svk_bstage.used;
+	svk_bstage.used += (size + 255u) & ~(VkDeviceSize)255u;
+	if (svk_bstage.used > SVK_BSTAGE_SIZE) {
+		svk_bstage.used = SVK_BSTAGE_SIZE;
+	}
+	return 0;
+}
+
 static int
 svk_batch_flush_unlocked_why(unsigned why)
 {
@@ -1033,8 +1079,10 @@ svk_batch_flush_unlocked_why(unsigned why)
 	svk_perf.batched += n;
 	if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit_unlocked(vk, cb) != 0) {
 		smtl_log("%s: batch of %u draw(s) failed to submit", SWEET_VK_TAG, n);
+		svk_bstage.used = 0;
 		return -1;
 	}
+	svk_bstage.used = 0;	/* the submit waited for the queue: the batch's uploads have been copied */
 	return 0;
 }
 
@@ -3740,15 +3788,61 @@ void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	svk_unlock();
 }
 
+/* the upload recorded into the open draw batch (see svk_bstage); 0 = recorded, 1 = not possible here (take the old path) */
+static int
+svk_tex_upload_batched(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr)
+{
+	static int off_switch = -1;
+	VkBufferImageCopy region = { 0 };
+	VkDeviceSize off, size;
+	VkCommandBuffer cb;
+
+	if (off_switch < 0) {
+		const char *e = getenv("SMTL_UPLOAD_FLUSH");
+
+		off_switch = e != NULL && *e == '1';
+	}
+	if (off_switch || pixels == NULL || bpr < t->width * t->bpp || svk_batch_cb == VK_NULL_HANDLE || svk_batch_vk != vk) {
+		return 1;
+	}
+	size = (VkDeviceSize)t->width * t->height * t->bpp;
+	if (svk_bstage_alloc(vk, size, &off) != 0) {
+		return 1;
+	}
+	for (uint32_t row = 0; row < t->height; row++) {
+		memcpy((uint8_t *)svk_bstage.map + off + (VkDeviceSize)row * t->width * t->bpp,
+		    (const uint8_t *)pixels + (VkDeviceSize)row * bpr, (size_t)t->width * t->bpp);
+	}
+	cb = svk_batch_cb;
+	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+	region.bufferOffset = off;
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent.width = t->width;
+	region.imageExtent.height = t->height;
+	region.imageExtent.depth = 1;
+	vk->CmdCopyBufferToImage(cb, svk_bstage.buf, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	svk_perf.batched_uploads++;
+	return 0;
+}
+
 int sweet_vk_tex_upload(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *pixels, unsigned bpr)
 {
 	int r;
 
-	svk_lock();
+	svk_lock_keep();
+	svk_entry_fn = __func__;
 	{
 		uint64_t t0 = svk_now_ns();
 
-		r = sweet_vk_tex_upload_unlocked(vk, t, pixels, bpr);
+		r = svk_tex_upload_batched(vk, t, pixels, bpr);
+		if (r != 0) {
+			if (svk_batch_cb != VK_NULL_HANDLE) {
+				(void)svk_batch_flush_unlocked_why(0);
+			}
+			r = sweet_vk_tex_upload_unlocked(vk, t, pixels, bpr);
+		}
 		svk_perf.uploads++;
 		svk_perf.upload_ns += svk_now_ns() - t0;
 		svk_perf.upload_bytes += (unsigned long long)t->height * bpr;

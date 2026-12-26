@@ -2300,8 +2300,8 @@ smtl_perf_commit(uint64_t ns)
 	    v.download_ns / 1e6, v.download_bytes / 1048576.0);
 	smtl_log("%s", line);
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
-	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
-	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5]);
+	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu; %lu uploads in the batch", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
+	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads);
 	{
 		char by[640];
 		size_t o = 0;
