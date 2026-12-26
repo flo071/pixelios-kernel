@@ -1,0 +1,58 @@
+Cheetah Wi-Fi: a join whose chosen scan record is on 2.4 GHz moves to the strongest 5 GHz record of the same SSID (PSK RSN IE, RSSI >= -82 dBm).
+No 4-way on a 2.4 GHz BSS has ever completed on cheetah (every run 2026-10..12: M2 sent, the AP repeats M1, then the firmware TRAPs in its
+tx path; the assert at fw 0x3042ce..0x304372 checks the tx packet's headroom against a limit that is larger on the 2.4 GHz slice), while
+every 5 GHz join completed (router 14:36:0e:e4:e1:fd channel 44, hotspot channel 161). Stop-gap until the 2.4 GHz tx path is fixed; a
+network that exists only on 2.4 GHz still fails. Join policy only, no new register access.
+
+--- a/bsd/dev/sweet_wlan_radio.h
++++ b/bsd/dev/sweet_wlan_radio.h
+@@ -494,6 +494,38 @@
+ 	return found;
+ }
+ 
++/* patch 0527: no 4-way on a 2.4 GHz BSS has ever completed (all runs 2026-10..12: M2 sent, the AP repeats M1, then the firmware TRAPs in its tx path
++ * at 0x304376, a headroom assert whose limit is larger on the 2.4 GHz slice), while 5 GHz completes every time (router 14:36:0e:e4:e1:fd chan 44,
++ * hotspot chan 161). Until the 2.4 GHz tx path is understood, a join whose chosen record is on 2.4 GHz (channel <= 14) moves to the strongest 5 GHz
++ * record of the same SSID with a PSK RSN IE, if one is at least SWR_5G_MIN_RSSI. 1 = moved (rsne/olen/bssid replaced), 0 = unchanged. */
++#define SWR_5G_MIN_RSSI (-82)
++static inline int swr_prefer_5g(const struct swr *s, const struct swsta_join *j, const uint8_t cur[6], uint8_t *out, uint32_t cap, uint32_t *olen, uint8_t *bssid_out)
++{
++	uint32_t i, cur_ch = 0u;
++	int32_t best = -1000;
++	const struct swsta_bss *pick = NULL;
++	uint32_t pp = 0u, pl = 0u;
++	for (i = 0; i < s->n; i++)
++		if (swr_same6(s->bss[i].bssid, cur)) { cur_ch = s->bss[i].channel; break; }
++	if (cur_ch == 0u || cur_ch > 14u) return 0;
++	for (i = 0; i < s->n; i++) {
++		const struct swsta_bss *b = &s->bss[i];
++		uint32_t p = 0;
++		if (b->channel <= 14u || b->rssi < SWR_5G_MIN_RSSI || b->rssi <= best) continue;
++		if (b->ssid_len != j->ssid_len || !swr_eqn(b->ssid, j->ssid, j->ssid_len)) continue;
++		while (p + 2u <= b->ie_len) {
++			uint32_t id = b->ie[p], l = b->ie[p + 1];
++			if (p + 2u + l > b->ie_len) break;
++			if (id == 48u && 2u + l <= cap) { pick = b; pp = p; pl = 2u + l; best = b->rssi; break; }
++			p += 2u + l;
++		}
++	}
++	if (pick == NULL) return 0;
++	SWSTA_MEMCPY(out, pick->ie + pp, pl); *olen = pl;
++	SWSTA_MEMCPY(bssid_out, pick->bssid, 6);
++	return 1;
++}
++
+ /* patch 0434: a join the kept link cannot answer by itself (another SSID, or any join after Set 22) is handed to the keep thread, which re-joins with the request's SSID and key (the
+  * patch 0282 re-join machine). Only WPA2-PSK with an RSN IE whose AKM is PSK (00-0F-AC-2) from the scan list; the same SSID may come without a key (the kept PMK is reused).
+  * Accepted: kept.joined cleared, kept_down set (swr_kept_up posts ASSOC_DONE when the re-join is UP), the kept SSID becomes the requested one. 0 = handed over, else refused (a GAP). */
+@@ -515,6 +547,10 @@
+ 			swr_gap(s, "join switch: the requested BSSID is not in the scan list, the strongest record of the SSID is used (idle mode)");
+ 		}
+ 	}
++	if (rl != 0u && swr_prefer_5g(s, j, tb, rsne, sizeof rsne, &rl, tb)) {
++		fb = 1;		/* the bssid below is the 5 GHz record's (patch 0527), as for the 0455 fallback */
++		swr_gap(s, "join switch: 2.4 GHz record moved to the strongest 5 GHz record of the same SSID (patch 0527: no 2.4 GHz 4-way works yet)");
++	}
+ 	if (rl == 0u) {
+ 		if (!same) { s->sw_refused++; swr_gap(s, "join switch refused: no RSN IE for this SSID in the scan list (scan first)"); return SWSTA_EOPNOTSUPP; }
+ 		rl = 0;

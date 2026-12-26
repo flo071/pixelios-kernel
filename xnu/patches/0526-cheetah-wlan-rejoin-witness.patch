@@ -1,0 +1,36 @@
+Cheetah Wi-Fi: log the public 4-way witness on the re-join path (every join of an idle boot) as the boot join does: the RSNE M2 carries,
+the beacon RSNE, and the first EAPOL frames each way as hex from the EAPOL header (no Ethernet header, no MAC, no key material). Since
+2026-12-18 every join of the 2.4 GHz BSSIDs 14:36:0e:e4:e1:fc and 14:36:0e:e4:e0:1c ends after M2 (no M3, then a firmware TRAP), while the
+5 GHz BSSID 14:36:0e:e4:e1:fd of the same network finishes the 4-way in every run; this shows what differs. Logging only.
+
+--- a/bsd/dev/sweet_wlan_l25_hs.h
++++ b/bsd/dev/sweet_wlan_l25_hs.h
+@@ -1864,6 +1864,15 @@
+ 	if (swj_ctx_init_ex(&h->sup, rj->pmk, h->l.mac, rj->bssid, ra, ral, rj->rsne_beacon, rj->rsne_beacon_len, h->arsne_len != 0u) != 0) {
+ 		return swl25_rj_fail(x, rj, "supplicant not set up (RSNE)");
+ 	}
++	/* patch 0526: the re-join (every idle-boot join) logs the same public witness as the boot join (swl25_witness_ctx): the RSNE M2 carries and the
++	 * beacon RSNE it is checked against, so a 2.4 GHz BSS that never answers M2 (cycle-20261226T195016Z: 14:36:0e:e4:e1:fc, every run since 2026-12-18,
++	 * while the 5 GHz BSSID ...:fd of the same AP finishes the 4-way) can be compared byte for byte. No key material. */
++	printf("SWEET WLAN: keep rejoin witness rsne_assoc %u B (%s), rsne_beacon %u B\n", (unsigned)ral, h->arsne_len != 0u ? "firmware" : "boot run",
++	    (unsigned)rj->rsne_beacon_len);
++	swl25_hexlines("rj rsne_assoc", ra, ral);
++	swl25_hexlines("rj rsne_beacon", rj->rsne_beacon, rj->rsne_beacon_len);
++	h->wit_rx = 0u;
++	h->wit_tx = 0u;
+ 	h->hs_done = 0u;
+ 	h->want_keys = 0u;
+ 	rj->m4_seen = 0u;
+@@ -2133,6 +2142,12 @@
+ 		return 0;
+ 	}
+ 	r = swj_rx(&h->sup, f, len, out, outcap, olen);
++	if (len > SWDP_ETH_HLEN) {
++		swl25_witness("rj eapol rx", &h->wit_rx, f + SWDP_ETH_HLEN, len - SWDP_ETH_HLEN);       /* patch 0526 */
++	}
++	if (r == SWJ_RX_REPLY && *olen > SWDP_ETH_HLEN) {
++		swl25_witness("rj eapol tx", &h->wit_tx, out + SWDP_ETH_HLEN, *olen - SWDP_ETH_HLEN);
++	}
+ 	if (r == SWJ_RX_REPLY && *olen > 0u) {
+ 		rj->eapol_tx++;
+ 		if (h->sup.state == SWJ_PTK_DONE && h->sup.install_ptk != 0 && h->sup.install_gtk != 0) {       /* the reply to M3 (M4): the keys are due once en0 has posted it (review 0282 F6) */

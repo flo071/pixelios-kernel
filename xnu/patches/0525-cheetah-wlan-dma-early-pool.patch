@@ -1,0 +1,98 @@
+Cheetah Wi-Fi: take the G1 and DATA DMA blocks from a 1 MiB pool stolen at STARTUP(PMAP_STEAL), before the VM page array and every later
+allocation, so their low 32 bits land inside the G2 alias window on every boot. With 0477 alone the window below 0x886000000 was shared
+with all early boot allocations: on 2026-12-26 the same kernel armed G2 (block 0x885f20000) in two runs and found no room in three
+(cycle-20261226T185317Z, T191804Z, T193648Z: "G2 not armed", no Wi-Fi). The pool is taken only with sweetwlan set and used only when it
+is physically contiguous and wholly below 0x886000000; otherwise sw_dma_alloc falls back to the 0477 path. Allocation policy only, no
+new register access; the alias checks are unchanged.
+
+--- a/bsd/dev/sweet_wlan.c
++++ b/bsd/dev/sweet_wlan.c
+@@ -37,6 +37,7 @@
+ #include <arm/caches_internal.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
++#include <kern/startup.h>
+ #include "sweet_wlan_chip.h"
+ #include "sweet_wlan_fw.h"
+ #include "sweet_wlan_wr.h"
+@@ -1140,9 +1141,80 @@
+  */
+ #define SW_DMA_LOW_END   (0x800000000ull + SW_DMA_ALIAS_HI_EARLY)
+ #define SW_DMA_ALIAS_HI_EARLY 0x86000000u       /* = SW_G2_ALIAS_HI (defined further down); _Static_assert there */
++/*
++ * patch 0525: the window below 0x886000000 is shared with every early boot allocation; whether the bounded call above found room
++ * depended on what came first. In five runs of 2026-12-26 the same kernel armed G2 at 0x885f20000 twice and three times found no room
++ * ("G2 not armed", no Wi-Fi: cycle-20261226T185317Z, T191804Z, T193648Z). Both blocks (G1 311296 + DATA 573440 bytes) are now taken
++ * at STARTUP(PMAP_STEAL), before the VM page array, hash buckets and every later allocation, from the pages pmap_steal_memory hands out
++ * first, and only when sweetwlan is set. The pool is used only if it is physically contiguous and lies wholly below SW_DMA_LOW_END;
++ * otherwise (or when it is used up) sw_dma_alloc falls back to the 0477 path. Allocation policy only, no new register access. The
++ * 1 MiB stays reserved for the life of the boot, as the blocks themselves do (KMA_PERMANENT).
++ */
++#define SW_DMA_POOL_SZ   (1024ull * 1024ull)
++extern void *pmap_steal_memory(vm_size_t size, vm_size_t alignment);   /* vm/pmap.h, MACH_KERNEL_PRIVATE there; vm_resident.c */
++static vm_offset_t sw_dma_pool_va;
++static vm_size_t sw_dma_pool_used;
++static uint64_t sw_dma_pool_pa;
++static int sw_dma_pool_state;   /* 0 not taken (no sweetwlan), 1 usable, 2 taken but refused (see sw_dma_pool_why) */
++static const char *sw_dma_pool_why = "";
++
++static void
++sw_dma_pool_steal(void)
++{
++	int lvl = 0;
++	vm_offset_t va;
++	ppnum_t pn0, pn;
++
++	if (!PE_parse_boot_argn("sweetwlan", &lvl, sizeof lvl) || lvl <= 0) {
++		return;
++	}
++	va = (vm_offset_t)pmap_steal_memory((vm_size_t)SW_DMA_POOL_SZ, PAGE_SIZE);
++	if (va == 0) {
++		sw_dma_pool_state = 2;
++		sw_dma_pool_why = "pmap_steal_memory returned nothing";
++		return;
++	}
++	pn0 = pmap_find_phys(kernel_pmap, (addr64_t)va);
++	for (vm_size_t off = PAGE_SIZE; off < SW_DMA_POOL_SZ; off += PAGE_SIZE) {
++		pn = pmap_find_phys(kernel_pmap, (addr64_t)(va + off));
++		if (pn != pn0 + (ppnum_t)(off >> PAGE_SHIFT)) {
++			sw_dma_pool_state = 2;
++			sw_dma_pool_why = "pages not physically contiguous";
++			sw_dma_pool_pa = ptoa_64(pn0);
++			return;
++		}
++	}
++	sw_dma_pool_pa = ptoa_64(pn0);
++	if (pn0 == 0 || sw_dma_pool_pa + SW_DMA_POOL_SZ > SW_DMA_LOW_END) {
++		sw_dma_pool_state = 2;
++		sw_dma_pool_why = "pool not wholly below the window end";
++		return;
++	}
++	sw_dma_pool_va = va;
++	sw_dma_pool_state = 1;
++}
++STARTUP(PMAP_STEAL, STARTUP_RANK_LAST, sw_dma_pool_steal);
++
+ static kern_return_t
+ sw_dma_alloc(vm_offset_t *va, vm_size_t sz)
+ {
++	static int told;
++
++	if (!told && sw_dma_pool_state != 0) {
++		told = 1;
++		printf("SWEET WLAN: early DMA pool (patch 0525) %s: pa 0x%llx + 0x%llx%s%s\n", sw_dma_pool_state == 1 ? "in use" : "refused",
++		    (unsigned long long)sw_dma_pool_pa, (unsigned long long)SW_DMA_POOL_SZ, sw_dma_pool_state == 1 ? "" : ", ", sw_dma_pool_why);
++	}
++	if (sw_dma_pool_state == 1 && sz <= SW_DMA_POOL_SZ - sw_dma_pool_used) {
++		*va = sw_dma_pool_va + sw_dma_pool_used;
++		sw_dma_pool_used += round_page(sz);
++		bzero((void *)*va, sz);
++		return KERN_SUCCESS;
++	}
++	if (sw_dma_pool_state == 1) {
++		printf("SWEET WLAN: early DMA pool has 0x%llx of 0x%llx bytes left, block of %lu bytes goes the 0477 way\n",
++		    (unsigned long long)(SW_DMA_POOL_SZ - sw_dma_pool_used), (unsigned long long)SW_DMA_POOL_SZ, (unsigned long)sz);
++	}
+ 	if (kmem_alloc_contig(kernel_map, va, sz, PAGE_MASK, (ppnum_t)((SW_DMA_LOW_END >> PAGE_SHIFT) - 1), 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+ 		return KERN_SUCCESS;
+ 	}
