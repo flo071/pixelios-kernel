@@ -1089,6 +1089,38 @@ smtl_fetch_bounds(SweetMTLRenderPipeline *p, const struct smtl_draw *dr, struct 
 	return 1;
 }
 
+/* asynchronous commit end (see -commit): on by default, SMTL_ASYNC=0 turns it off */
+static int
+smtl_async_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_ASYNC");
+
+		on = e == NULL || *e != '0';
+		smtl_log("asynchronous commit end %s", on ? "on (SMTL_ASYNC=0 turns it off)" : "off");
+	}
+	return on;
+}
+
+static char smtl_complete_key;
+static int smtl_trim_due;	/* an asynchronous commit skipped its trim: the next commit runs it before its GPU work */
+
+/* the serial queue on which asynchronous commits complete (sweet_vk_settle, then the handlers) */
+static dispatch_queue_t
+smtl_complete_queue(void)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		q = dispatch_queue_create("SweetMetal.complete", DISPATCH_QUEUE_SERIAL);
+		dispatch_queue_set_specific(q, &smtl_complete_key, &smtl_complete_key, NULL);
+	});
+	return q;
+}
+
 @interface SweetMTLCommandBuffer : SweetForward <MTLCommandBuffer> {
 @public
 	struct sweet_vk *vk;
@@ -1343,6 +1375,10 @@ smtl_fetch_bounds(SweetMTLRenderPipeline *p, const struct smtl_draw *dr, struct 
 @end
 
 static id smtl_ring;	/* M7: the bytes ring (defined with smtl_ring_base below) */
+
+@interface SweetMTLCommandBuffer (SweetAsync)
+- (void)finishCommit;
+@end
 
 @implementation SweetMTLCommandBuffer
 
@@ -2385,6 +2421,10 @@ smtl_perf_commit(uint64_t ns)
 	}
 	smtl_memmark("commit enter");
 	sweet_vk_serialize(1);	/* the whole GPU part of a commit, against other threads' commits (see sweet_vk.c svk_lock) */
+	if (smtl_trim_due && vk != NULL) {
+		smtl_trim_due = 0;
+		smtl_trim(vk);
+	}
 	{
 		unsigned gpu_draws = 0;
 
@@ -2469,6 +2509,32 @@ smtl_perf_commit(uint64_t ns)
 	}
 	(void)gpu_draws;
 	}
+	if (vk != NULL && smtl_async_on()) {
+		/*
+		 * Asynchronous commit end (2026-12-26, SMTL_ASYNC=0 turns it off): the panel twins are recorded into the open batch,
+		 * the batch goes out without a wait and commit returns, so CoreAnimation's render lock is not held while the GPU
+		 * runs (~700 ms of every 2 s of animation, run cycle-20261226T204851Z). The draws' objects, the completed state and
+		 * the handlers follow on smtl_complete_q once everything submitted has run (sweet_vk_settle). The trim runs at the
+		 * start of the next commit's GPU work instead (it may read textures back, which waits for the GPU).
+		 */
+		smtl_twin_flush(vk);
+		if (sweet_vk_flush_async(vk) != 0) {
+			smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
+		}
+		sweet_vk_serialize(0);
+		if (perf_t0 != 0) {
+			smtl_commit_start_ns = 0;
+			smtl_perf_commit(smtl_perf_now() - perf_t0);
+		}
+		smtl_trim_due = 1;
+		[self retain];
+		dispatch_async(smtl_complete_queue(), ^{
+			sweet_vk_settle(vk);
+			[self finishCommit];
+			[self release];
+		});
+		return;
+	}
 	if (vk != NULL && sweet_vk_flush(vk) != 0) {	/* passes left open in the batch (runCaPass) */
 		smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
 	}
@@ -2481,15 +2547,27 @@ smtl_perf_commit(uint64_t ns)
 		smtl_commit_start_ns = 0;
 		smtl_perf_commit(smtl_perf_now() - perf_t0);
 	}
+	[self finishCommit];
+}
+
+/* the command buffer's GPU work has run: drop its draws, mark it completed, call the handlers (commit, or smtl_complete_q) */
+- (void)finishCommit
+{
+	NSArray *todo;
+
 	smtl_memmark("commit GPU part done");
 	[self releaseDraws];
-	completed = 1;
+	@synchronized (self) {
+		completed = 1;
+		todo = [handlers copy];
+		[handlers removeAllObjects];
+	}
 	smtl_log("MTLCommandBuffer: commit %s", error == nil ? "Completed" : "Failed");
-	for (id handler in handlers) {
+	for (id handler in todo) {
 		void (^block)(id<MTLCommandBuffer>) = handler;
 		block(self);
 	}
-	[handlers removeAllObjects];
+	[todo release];
 	/* the pass is done: drop its target and pipelines now, not only when the app drops this command buffer */
 	[render_texture release];
 	render_texture = nil;
@@ -2520,18 +2598,34 @@ smtl_perf_commit(uint64_t ns)
 	if (!committed) {
 		[self commit];
 	}
-	completed = 1;
+	if (!completed) {
+		if (dispatch_get_specific(&smtl_complete_key) != NULL) {
+			/* called from a completion handler: this buffer's completion is queued behind it; the GPU work is done */
+			sweet_vk_settle(vk);
+		} else {
+			dispatch_sync(smtl_complete_queue(), ^{});	/* the queue is serial: this buffer's completion ran before */
+		}
+	}
 }
 
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block
 {
+	int now;
+
 	if (block == nil) {
 		return;
 	}
-	[handlers addObject:[block copy]];
-	if (completed) {
+	@synchronized (self) {
+		now = completed;
+		if (!now) {
+			id c = [block copy];
+
+			[handlers addObject:c];
+			[c release];
+		}
+	}
+	if (now) {
 		block(self);
-		[handlers removeAllObjects];
 	}
 }
 

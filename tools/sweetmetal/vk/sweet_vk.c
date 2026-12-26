@@ -977,6 +977,20 @@ svk_ts_collect(struct sweet_vk *vk, VkCommandBuffer cb)
 	svk_ts_used = 0;
 }
 
+/*
+ * Asynchronous commit end (2026-12-26). sweet_vk_flush_async submits the commit's last batch and returns without waiting
+ * (svk_defer for that one submit); the batch stays pending until svk_settle_unlocked waits for the queue. Everything that
+ * reuses what a pending batch uses settles first: every non-create entry point (svk_lock_from), sweet_vk_cmd_begin_unlocked
+ * (it resets the whole command pool) and sweet_vk_settle (the command buffer's completion, SweetMetal's completion queue).
+ * The batch staging buffer is reused only after the settle. The panel shows a frame only after its GPU jobs completed through
+ * the kernel present gate (boot-arg sweetfb_gate=1, xnu 0343/0447). Run cycle-20261226T204851Z: ~700 ms of every 2 s of
+ * animation were the commit-end wait, with CoreAnimation's render lock held.
+ */
+static int svk_defer;
+static int svk_pending;
+static VkCommandBuffer svk_pending_cb = VK_NULL_HANDLE;
+static void svk_perf_by(const char *fn, uint64_t dt);
+
 static int
 sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 {
@@ -989,6 +1003,12 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 	submit.pCommandBuffers = &cb;
 	if (vk->QueueSubmit(vk->queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
 		return -1;
+	}
+	if (svk_defer) {
+		svk_pending = 1;
+		svk_pending_cb = cb;
+		svk_perf.submits++;
+		return 0;
 	}
 	r = vk->QueueWaitIdle(vk->queue) == VK_SUCCESS ? 0 : -1;
 	dt = svk_now_ns() - t0;
@@ -1063,6 +1083,29 @@ svk_bstage_alloc(struct sweet_vk *vk, VkDeviceSize size, VkDeviceSize *off)
 	return 0;
 }
 
+/* wait for the pending batch (see svk_defer), hand its draw times to the callback, free the batch staging buffer */
+static void
+svk_settle_unlocked(struct sweet_vk *vk)
+{
+	uint64_t t0, dt;
+
+	if (!svk_pending) {
+		return;
+	}
+	t0 = svk_now_ns();
+	(void)vk->QueueWaitIdle(vk->queue);
+	dt = svk_now_ns() - t0;
+	svk_ts_collect(vk, svk_pending_cb);
+	svk_pending = 0;
+	svk_pending_cb = VK_NULL_HANDLE;
+	svk_bstage.used = 0;
+	svk_perf.submit_ns += dt;
+	svk_perf_by("(settle)", dt);
+	if (dt > svk_perf.submit_max_ns) {
+		svk_perf.submit_max_ns = dt;
+	}
+}
+
 static int
 svk_batch_flush_unlocked_why(unsigned why)
 {
@@ -1082,7 +1125,9 @@ svk_batch_flush_unlocked_why(unsigned why)
 		svk_bstage.used = 0;
 		return -1;
 	}
-	svk_bstage.used = 0;	/* the submit waited for the queue: the batch's uploads have been copied */
+	if (!svk_defer) {
+		svk_bstage.used = 0;	/* the submit waited for the queue: the batch's uploads have been copied */
+	}
 	return 0;
 }
 
@@ -1137,6 +1182,7 @@ sweet_vk_cmd_begin_unlocked(struct sweet_vk *vk)
 	if (svk_batch_cb != VK_NULL_HANDLE) {
 		(void)svk_batch_flush_unlocked_why(1);	/* the pool reset below would discard the batch */
 	}
+	svk_settle_unlocked(vk);	/* the pool reset below would also reset a pending batch's command buffer */
 	cb = vk->cmds[vk->cmd_next++ % SWEET_VK_CMDS];
 
 	/*
@@ -3452,6 +3498,9 @@ svk_lock_from(const char *fn)
 	if (svk_batch_cb != VK_NULL_HANDLE) {
 		(void)svk_batch_flush_unlocked_why(0);
 	}
+	if (svk_batch_vk != NULL) {
+		svk_settle_unlocked(svk_batch_vk);	/* a pending commit-end batch (sweet_vk_flush_async) */
+	}
 }
 #define svk_lock() svk_lock_from(__func__)
 
@@ -3757,7 +3806,30 @@ int sweet_vk_tex_blit_scaled(struct sweet_vk *vk, struct sweet_vk_tex *src, stru
 	    vk->CmdBlitImage == NULL) {
 		return -1;
 	}
-	svk_lock();
+	svk_lock_keep();
+	svk_entry_fn = __func__;
+	if (svk_batch_cb != VK_NULL_HANDLE && svk_batch_vk == vk) {
+		/* the panel twin of a commit: recorded into the commit's open batch, in order after its draws (2026-12-26) */
+		cb = svk_batch_cb;
+		sweet_vk_image_barrier(vk, cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		sweet_vk_image_barrier(vk, cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		bl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		bl.srcSubresource.layerCount = 1;
+		bl.srcOffsets[1].x = (int32_t)src->width;
+		bl.srcOffsets[1].y = (int32_t)src->height;
+		bl.srcOffsets[1].z = 1;
+		bl.dstSubresource = bl.srcSubresource;
+		bl.dstOffsets[1].x = (int32_t)dst->width;
+		bl.dstOffsets[1].y = (int32_t)dst->height;
+		bl.dstOffsets[1].z = 1;
+		vk->CmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image,
+		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+		sweet_vk_image_barrier(vk, cb, dst, VK_IMAGE_LAYOUT_GENERAL);
+		svk_unlock();
+		return 0;
+	}
+	svk_lock_from(__func__);
+	svk_unlock();	/* svk_lock_from took the lock a second time (recursive) */
 	cb = sweet_vk_cmd_begin(vk);
 	if (cb != VK_NULL_HANDLE) {
 		sweet_vk_image_barrier(vk, cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -3926,6 +3998,31 @@ int sweet_vk_flush(struct sweet_vk *vk)
 	r = svk_batch_flush_unlocked_why(5);
 	svk_unlock();
 	return r;
+}
+
+/* submit the open batch without waiting for it (see svk_defer); 0 on success */
+int sweet_vk_flush_async(struct sweet_vk *vk)
+{
+	int r;
+
+	svk_lock_keep();
+	svk_entry_fn = __func__;
+	if (svk_batch_vk == NULL) {
+		svk_batch_vk = vk;
+	}
+	svk_defer = 1;
+	r = svk_batch_flush_unlocked_why(5);
+	svk_defer = 0;
+	svk_unlock();
+	return r;
+}
+
+/* wait until everything submitted so far has run (the completion of an asynchronous commit) */
+void sweet_vk_settle(struct sweet_vk *vk)
+{
+	svk_lock_keep();
+	svk_settle_unlocked(svk_batch_vk != NULL ? svk_batch_vk : vk);
+	svk_unlock();
 }
 
 void sweet_vk_perf_take(struct sweet_vk_perf *out)

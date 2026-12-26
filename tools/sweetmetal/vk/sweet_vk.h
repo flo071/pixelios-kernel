@@ -202,6 +202,9 @@ struct sweet_vk_perf {
 	unsigned long long by_ns[12];
 };
 void sweet_vk_perf_take(struct sweet_vk_perf *out);
+/* the commit-end batch submitted without waiting; sweet_vk_settle waits for everything submitted (asynchronous commit, 2026-12-26) */
+int sweet_vk_flush_async(struct sweet_vk *vk);
+void sweet_vk_settle(struct sweet_vk *vk);
 /* submit the CA draws recorded so far (sweet_vk_ca_draw batches them) and wait for them; 0 on success */
 unsigned long long sweet_vk_mem_held(void);
 int sweet_vk_tex_imported(const struct sweet_vk_tex *t);
