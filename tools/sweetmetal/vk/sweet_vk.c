@@ -1025,6 +1025,8 @@ static struct svk_slot {
 	struct svk_bst st;
 	int broken;		/* setup failed: not used */
 	volatile int waiters;	/* threads in sweet_vk_wait_ticket's fence wait (outside the lock): no reset meanwhile */
+	uint64_t serial;	/* svk_serial_sub of its last submit */
+	VkDescriptorPool dpool;	/* descriptor sets of its batches, reset when the slot is reused */
 } svk_slot[SVK_SLOTS];
 static int svk_cur = -1;	/* slot of the open batch, -1 = shared pool (or none open) */
 static unsigned svk_slot_next;
@@ -1032,10 +1034,63 @@ static struct svk_bst svk_bstage_shared;	/* the open batch's staging when it use
 #define svk_bstage (*(svk_cur >= 0 ? &svk_slot[svk_cur].st : &svk_bstage_shared))
 static VkFence svk_submit_fence = VK_NULL_HANDLE;	/* the fence of the next deferred submit */
 
+/*
+ * Deferred destruction (2026-12-26). Destroying a texture or buffer submitted the open batch and waited for the queue first
+ * (run cycle-20261226T231053Z: 231 tex_destroy waits, 0.8 s). A destroyed object now waits in svk_zombie until every batch
+ * that may use it has run: tagged with the serial of the open batch (or the last submitted one), freed once svk_serial_done
+ * reaches it. Batches run in queue order, so a slot seen done completes every serial up to its own.
+ */
+static uint64_t svk_serial_sub, svk_serial_done;
+#define SVK_ZOMBIES 4096
+static struct svk_zombie {
+	uint64_t tag;
+	int is_tex;
+	struct sweet_vk_tex t;
+	VkBuffer buf;
+	VkDeviceMemory mem;
+} *svk_zombie;
+static unsigned svk_nzombie;
+static void sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t);
+static void sweet_vk_buffer_destroy_unlocked(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem);
+static int svk_zombie_add(int is_tex, const struct sweet_vk_tex *t, VkBuffer buf, VkDeviceMemory mem);
+
+static void
+svk_note_done(uint64_t serial)
+{
+	if (serial > svk_serial_done) {
+		svk_serial_done = serial;
+	}
+}
+
+static void
+svk_zombies_reap(struct sweet_vk *vk)
+{
+	unsigned k = 0;
+
+	if (vk == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < svk_nzombie; i++) {
+		struct svk_zombie *z = &svk_zombie[i];
+
+		if (z->tag <= svk_serial_done) {
+			if (z->is_tex) {
+				sweet_vk_tex_destroy_unlocked(vk, &z->t);
+			} else {
+				sweet_vk_buffer_destroy_unlocked(vk, z->buf, z->mem);
+			}
+		} else {
+			svk_zombie[k++] = *z;
+		}
+	}
+	svk_nzombie = k;
+}
+
 /* the whole queue has run: every slot is done, its staging free */
 static void
 svk_slots_all_done(void)
 {
+	svk_note_done(svk_serial_sub);
 	for (unsigned i = 0; i < SVK_SLOTS; i++) {
 		if (svk_slot[i].pending) {
 			svk_slot[i].pending = 0;
@@ -1071,6 +1126,7 @@ sweet_vk_cmd_submit_unlocked(struct sweet_vk *vk, VkCommandBuffer cb)
 		svk_pending = 0;	/* every earlier batch has run too */
 		svk_pending_cb = VK_NULL_HANDLE;
 		svk_slots_all_done();
+		svk_zombies_reap(vk);
 	}
 	dt = svk_now_ns() - t0;
 	if (r == 0) {
@@ -1175,6 +1231,7 @@ svk_settle_unlocked(struct sweet_vk *vk)
 	svk_pending = 0;
 	svk_pending_cb = VK_NULL_HANDLE;
 	svk_slots_all_done();
+	svk_zombies_reap(vk);
 	svk_perf.submit_ns += dt;
 	svk_perf_by(svk_settle_key(svk_entry_fn), dt);
 	if (dt > svk_perf.submit_max_ns) {
@@ -1212,6 +1269,7 @@ svk_batch_flush_unlocked_why(unsigned why)
 			svk_defer = 0;	/* a shared-pool batch is not left in flight: its pool is reset by the next cmd_begin */
 			dfr = 0;
 		}
+		svk_serial_sub++;	/* this batch's serial (before the submit: a synchronous one marks it done) */
 		if (vk->EndCommandBuffer(cb) != VK_SUCCESS || sweet_vk_cmd_submit_unlocked(vk, cb) != 0) {
 			smtl_log("%s: batch of %u draw(s) failed to submit", SWEET_VK_TAG, n);
 			svk_submit_fence = VK_NULL_HANDLE;
@@ -1224,6 +1282,9 @@ svk_batch_flush_unlocked_why(unsigned why)
 		}
 		svk_submit_fence = VK_NULL_HANDLE;
 		svk_cur = -1;
+		if (s >= 0) {
+			svk_slot[s].serial = svk_serial_sub;
+		}
 		if (dfr) {
 			svk_slot[s].pending = 1;
 			svk_last_slot = s;
@@ -1351,6 +1412,7 @@ svk_batch_begin(struct sweet_vk *vk)
 		(void)vk->WaitForFences(vk->dev, 1, &sl->fence, VK_TRUE, 10000000000ull);
 		dt = svk_now_ns() - t0;
 		sl->pending = 0;
+		svk_note_done(sl->serial);
 		svk_perf.submit_ns += dt;
 		svk_perf_by("slot wait", dt);
 		if (svk_pending_cb == sl->cb) {
@@ -1366,6 +1428,19 @@ svk_batch_begin(struct sweet_vk *vk)
 	}
 	sl->gen++;
 	sl->st.used = 0;
+	svk_zombies_reap(vk);
+	if (sl->dpool != VK_NULL_HANDLE) {
+		static PFN_vkResetDescriptorPool rdp;
+
+		if (rdp == NULL) {
+			rdp = (PFN_vkResetDescriptorPool)vk_get(vk->gipa, vk->instance, "vkResetDescriptorPool");
+		}
+		if (rdp == NULL || rdp(vk->dev, sl->dpool, 0) != VK_SUCCESS) {
+			sl->broken = 1;
+			svk_cur = -1;
+			return sweet_vk_cmd_begin_unlocked(vk);
+		}
+	}
 	if (vk->ResetCommandPool(vk->dev, sl->pool, 0) != VK_SUCCESS) {
 		sl->broken = 1;
 		svk_cur = -1;
@@ -2752,7 +2827,7 @@ sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	if (t->image != VK_NULL_HANDLE && di != NULL) di(vk->dev, t->image, NULL);
 	if (t->slab && t->image != VK_NULL_HANDLE) (void)slab_release_key((uint64_t)(uintptr_t)t->image);
 	if (t->mem != VK_NULL_HANDLE) vk->FreeMemory(vk->dev, t->mem, NULL);
-	if (t->stage != VK_NULL_HANDLE) sweet_vk_buffer_destroy(vk, t->stage, t->stage_mem);
+	if (t->stage != VK_NULL_HANDLE) sweet_vk_buffer_destroy_unlocked(vk, t->stage, t->stage_mem);
 	memset(t, 0, sizeof(*t));
 }
 
@@ -3132,6 +3207,42 @@ ca_constexpr_sampler(struct sweet_vk *vk, uint32_t w)
 	return ca_cx[i].s;
 }
 static VkDescriptorPool ca_desc_pool;
+static VkCommandBuffer svk_batch_begin(struct sweet_vk *vk);
+
+/*
+ * A pool of descriptor sets for CA draws, one set per draw. With 64 sets CA's animations (4352 draws per 2 s) filled it
+ * 62 times per 2 s and the waits before its resets took 772 of those ms (SMTL_PERF "cause: pool", run
+ * cycle-20261221T103045Z). 1024 sets first, 64 if the driver refuses that much. 0, or -1.
+ */
+static int
+svk_make_desc_pool(struct sweet_vk *vk, VkDescriptorPool *out)
+{
+	static const uint32_t try_sets[2] = { 1024, 64 };
+
+	*out = VK_NULL_HANDLE;
+	for (unsigned k = 0; k < 2 && *out == VK_NULL_HANDLE; k++) {
+		VkDescriptorPoolSize sizes[3];
+		VkDescriptorPoolCreateInfo pci = { 0 };
+		uint32_t n = try_sets[k];
+
+		sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		sizes[0].descriptorCount = CA_TEX_SLOTS * n;
+		sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
+		sizes[1].descriptorCount = CA_TEX_SLOTS * n;
+		sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;	/* M6: app buffer arguments */
+		sizes[2].descriptorCount = APP_VERT_BUFS * 2 * n;
+		pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		pci.maxSets = n;
+		pci.poolSizeCount = 3;
+		pci.pPoolSizes = sizes;
+		if (vk->CreateDescriptorPool(vk->dev, &pci, NULL, out) != VK_SUCCESS) {
+			*out = VK_NULL_HANDLE;
+		} else {
+			smtl_log("%s: CA descriptor pool of %u sets", SWEET_VK_TAG, n);
+		}
+	}
+	return *out != VK_NULL_HANDLE ? 0 : -1;
+}
 
 static VkSampler
 ca_sampler(struct sweet_vk *vk)
@@ -3257,36 +3368,38 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		d->target->fb_pass = d->pass;
 	}
 	fb = lvl > 0 ? d->target->lfb[lvl] : d->target->fb;
-	if (ca_desc_pool == VK_NULL_HANDLE) {
-		/*
-		 * One set per draw; a full pool costs a batch submit and its wait before the reset. With 64 sets, CA's
-		 * animations (4352 draws per 2 s) filled it 62 times per 2 s and the waits took 772 of those ms (SMTL_PERF
-		 * "cause: pool", run cycle-20261221T103045Z; the user saw hangs switching pages and opening apps). 1024 sets
-		 * first, 64 as before if the driver refuses that much.
-		 */
-		static const uint32_t try_sets[2] = { 1024, 64 };
+	/*
+	 * Descriptor sets (2026-12-26): a batch in a slot takes its sets from the slot's own pool, reset when the slot is reused
+	 * (svk_batch_begin), so no pool reset has to wait for the queue (run cycle-20261226T231053Z: 110 "cause: pool" flushes,
+	 * each a synchronous submit). The batch is opened here, before the set is taken. A full slot pool, or a batch on the
+	 * shared pool, takes the old path: ca_desc_pool, reset after a synchronous flush.
+	 */
+	if (svk_batch_cb == VK_NULL_HANDLE) {
+		svk_batch_cb = svk_batch_begin(vk);
+		svk_batch_vk = vk;
+		svk_batch_draws = 0;
+		svk_ts_begin(vk, svk_batch_cb);
+	}
+	set = VK_NULL_HANDLE;
+	if (svk_cur >= 0) {
+		struct svk_slot *sl = &svk_slot[svk_cur];
 
-		for (unsigned k = 0; k < 2 && ca_desc_pool == VK_NULL_HANDLE; k++) {
-			VkDescriptorPoolSize sizes[3];
-			VkDescriptorPoolCreateInfo pci = { 0 };
-			uint32_t n = try_sets[k];
-
-			sizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-			sizes[0].descriptorCount = CA_TEX_SLOTS * n;
-			sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-			sizes[1].descriptorCount = CA_TEX_SLOTS * n;
-			sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;	/* M6: app buffer arguments */
-			sizes[2].descriptorCount = APP_VERT_BUFS * 2 * n;
-			pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-			pci.maxSets = n;
-			pci.poolSizeCount = 3;
-			pci.pPoolSizes = sizes;
-			if (vk->CreateDescriptorPool(vk->dev, &pci, NULL, &ca_desc_pool) != VK_SUCCESS) {
-				ca_desc_pool = VK_NULL_HANDLE;
-			} else {
-				smtl_log("%s: CA descriptor pool of %u sets", SWEET_VK_TAG, n);
+		if (sl->dpool == VK_NULL_HANDLE) {
+			(void)svk_make_desc_pool(vk, &sl->dpool);
+		}
+		if (sl->dpool != VK_NULL_HANDLE) {
+			ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+			ai.descriptorPool = sl->dpool;
+			ai.descriptorSetCount = 1;
+			ai.pSetLayouts = d->app ? &app_set0 : &ca_set1;
+			if (vk->AllocateDescriptorSets(vk->dev, &ai, &set) != VK_SUCCESS) {
+				set = VK_NULL_HANDLE;
 			}
 		}
+	}
+	if (set == VK_NULL_HANDLE) {
+	if (ca_desc_pool == VK_NULL_HANDLE) {
+		(void)svk_make_desc_pool(vk, &ca_desc_pool);
 		if (ca_desc_pool == VK_NULL_HANDLE) {
 			goto out;
 		}
@@ -3300,10 +3413,12 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		    "vkResetDescriptorPool");
 
 		(void)svk_batch_flush_unlocked_why(3);	/* the reset frees the sets recorded draws use */
+		svk_settle_unlocked(vk);	/* and so may a batch in flight */
 		if (rp == NULL || rp(vk->dev, ca_desc_pool, 0) != VK_SUCCESS ||
 		    vk->AllocateDescriptorSets(vk->dev, &ai, &set) != VK_SUCCESS) {
 			goto out;
 		}
+	}
 	}
 	memset(images, 0, sizeof(images));
 	memset(samplers, 0, sizeof(samplers));
@@ -3771,6 +3886,13 @@ int sweet_vk_buffer_create(struct sweet_vk *vk, VkDeviceSize size, VkBuffer *buf
 
 void sweet_vk_buffer_destroy(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem)
 {
+	svk_lock_keep();
+	svk_entry_fn = __func__;
+	if (svk_zombie_add(0, NULL, buf, mem)) {
+		svk_unlock();
+		return;
+	}
+	svk_unlock();
 	svk_lock();
 	sweet_vk_buffer_destroy_unlocked(vk, buf, mem);
 	svk_unlock();
@@ -3847,7 +3969,7 @@ int sweet_vk_ca_pipeline(struct sweet_vk *vk, int vk_format, int blend_enable, i
 {
 	int r;
 
-	svk_lock();
+	svk_lock_create();	/* creates only: the open batch stays open (2026-12-26) */
 	r = sweet_vk_ca_pipeline_unlocked(vk, vk_format, blend_enable, src_factor, dst_factor, vert, vert_bytes, frag, frag_bytes, pipeline, layout, pass);
 	svk_unlock();
 	return r;
@@ -3996,7 +4118,7 @@ int sweet_vk_tex_import(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32
 	imp.fd = fd;
 	imp.size = size;
 	imp.row_pitch = row_pitch;
-	svk_lock();
+	svk_lock_create();	/* creates only (2026-12-26: 73 imports per run flushed the batch, 1.0 s) */
 	r = sweet_vk_tex_create2_unlocked(vk, vk_format, bpp, w, h, 1, &nt, &imp);
 	if (r != 0) {
 		sweet_vk_tex_destroy_unlocked(vk, &nt);
@@ -4025,8 +4147,62 @@ int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t)
 	if (t == NULL || t->image == VK_NULL_HANDLE || t->levels <= 1 || vk->CmdBlitImage == NULL) {
 		return t != NULL && t->levels <= 1 ? 0 : -1;
 	}
-	svk_lock();
-	cb = sweet_vk_cmd_begin(vk);
+	/*
+	 * Recorded into the open batch (opened here if none), in order with the draws (2026-12-26): it submitted and waited on
+	 * its own (run cycle-20261226T231053Z: 61 per run, 1.1 s). SMTL_MIPS_FLUSH=1 keeps the old submit.
+	 */
+	{
+		static int own = -1;
+
+		if (own < 0) {
+			const char *e = getenv("SMTL_MIPS_FLUSH");
+
+			own = e != NULL && *e == '1';
+		}
+		if (own) {
+			svk_lock();
+			cb = sweet_vk_cmd_begin(vk);
+		} else {
+			svk_lock_keep();
+			svk_entry_fn = __func__;
+			if (svk_batch_cb != VK_NULL_HANDLE && svk_batch_vk != vk) {
+				(void)svk_batch_flush_unlocked_why(0);
+			}
+			if (svk_batch_cb == VK_NULL_HANDLE) {
+				svk_batch_cb = svk_batch_begin(vk);
+				svk_batch_vk = vk;
+				svk_batch_draws = 0;
+				svk_ts_begin(vk, svk_batch_cb);
+			}
+			cb = svk_batch_cb;
+		}
+		if (cb != VK_NULL_HANDLE && !own) {
+			for (uint32_t l = 1; l < t->levels; l++) {
+				VkImageBlit bl = { 0 };
+				int32_t sw = (int32_t)(t->width >> (l - 1)), sh = (int32_t)(t->height >> (l - 1));
+				int32_t dw = (int32_t)(t->width >> l), dh = (int32_t)(t->height >> l);
+
+				sweet_vk_image_barrier_levels(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, l - 1, 1);
+				sweet_vk_image_barrier_levels(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, l, 1);
+				bl.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				bl.srcSubresource.mipLevel = l - 1;
+				bl.srcSubresource.layerCount = 1;
+				bl.srcOffsets[1].x = sw > 0 ? sw : 1;
+				bl.srcOffsets[1].y = sh > 0 ? sh : 1;
+				bl.srcOffsets[1].z = 1;
+				bl.dstSubresource = bl.srcSubresource;
+				bl.dstSubresource.mipLevel = l;
+				bl.dstOffsets[1].x = dw > 0 ? dw : 1;
+				bl.dstOffsets[1].y = dh > 0 ? dh : 1;
+				bl.dstOffsets[1].z = 1;
+				vk->CmdBlitImage(cb, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, t->image,
+				    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+			}
+			sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			svk_unlock();
+			return 0;
+		}
+	}
 	if (cb != VK_NULL_HANDLE) {
 		for (uint32_t l = 1; l < t->levels; l++) {
 			VkImageBlit bl = { 0 };
@@ -4119,8 +4295,43 @@ int sweet_vk_tex_blit_scaled(struct sweet_vk *vk, struct sweet_vk_tex *src, stru
 	return r;
 }
 
+/* 1 = queued in svk_zombie (see there), 0 = not needed (nothing in flight) or no room: destroy now after the old flush */
+static int
+svk_zombie_add(int is_tex, const struct sweet_vk_tex *t, VkBuffer buf, VkDeviceMemory mem)
+{
+	struct svk_zombie *z;
+
+	if (svk_batch_cb == VK_NULL_HANDLE && !svk_pending) {
+		return 0;
+	}
+	if (svk_zombie == NULL) {
+		svk_zombie = calloc(SVK_ZOMBIES, sizeof(*svk_zombie));
+	}
+	if (svk_zombie == NULL || svk_nzombie == SVK_ZOMBIES) {
+		return 0;
+	}
+	z = &svk_zombie[svk_nzombie++];
+	z->tag = svk_serial_sub + (svk_batch_cb != VK_NULL_HANDLE ? 1 : 0);
+	z->is_tex = is_tex;
+	if (is_tex) {
+		z->t = *t;
+	} else {
+		z->buf = buf;
+		z->mem = mem;
+	}
+	return 1;
+}
+
 void sweet_vk_tex_destroy(struct sweet_vk *vk, struct sweet_vk_tex *t)
 {
+	svk_lock_keep();
+	svk_entry_fn = __func__;
+	if (svk_zombie_add(1, t, VK_NULL_HANDLE, VK_NULL_HANDLE)) {
+		memset(t, 0, sizeof(*t));
+		svk_unlock();
+		return;
+	}
+	svk_unlock();
 	svk_lock();
 	sweet_vk_tex_destroy_unlocked(vk, t);
 	svk_unlock();
@@ -4238,7 +4449,7 @@ int sweet_vk_ca_pipeline2(struct sweet_vk *vk, int vk_format, int blend_enable, 
 {
 	int r;
 
-	svk_lock();
+	svk_lock_create();	/* creates only: the open batch stays open (2026-12-26) */
 	r = sweet_vk_ca_pipeline2_unlocked(vk, vk_format, blend_enable, src_factor, dst_factor, vert, vert_bytes, frag, frag_bytes, attrs, attr_count, bufs, buf_count, topology, pipeline, layout, pass);
 	svk_unlock();
 	return r;
@@ -4248,7 +4459,7 @@ int sweet_vk_ca_pipeline3(struct sweet_vk *vk, int vk_format, int blend_enable, 
 {
 	int r;
 
-	svk_lock();
+	svk_lock_create();	/* creates only: the open batch stays open (2026-12-26) */
 	r = sweet_vk_ca_pipeline3_unlocked(vk, vk_format, blend_enable, src_factor, dst_factor, src_alpha_factor, dst_alpha_factor, app, vert, vert_bytes, frag, frag_bytes, attrs, attr_count, bufs, buf_count, topology, pipeline, layout, pass);
 	svk_unlock();
 	return r;
@@ -4341,6 +4552,8 @@ void sweet_vk_wait_ticket(struct sweet_vk *vk, uint64_t ticket)
 	svk_lock_keep();
 	if (sl->gen == gen && sl->pending && r == VK_SUCCESS) {
 		sl->pending = 0;
+		svk_note_done(sl->serial);
+		svk_zombies_reap(vk);
 		if (svk_pending_cb == sl->cb) {
 			svk_pending_cb = VK_NULL_HANDLE;
 		}
@@ -4393,7 +4606,7 @@ int sweet_vk_sampler_create(struct sweet_vk *vk, const struct sweet_vk_sampler_p
 {
 	int r;
 
-	svk_lock();
+	svk_lock_create();	/* creates only: the open batch stays open (2026-12-26) */
 	r = sweet_vk_sampler_create_unlocked(vk, p, out);
 	svk_unlock();
 	return r;
