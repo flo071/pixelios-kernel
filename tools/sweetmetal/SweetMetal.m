@@ -2105,6 +2105,55 @@ smtl_perf_now(void)
 static volatile uint64_t smtl_last_commit_ns;
 static void smtl_trim(struct sweet_vk *vk);	/* see the eviction section */
 
+/* one thread's frame-pointer chain (16 frames, image+offset) as one log line after PREFIX */
+static void
+smtl_thread_stack_log(thread_act_t t, const char *prefix)
+{
+	arm_thread_state64_t st;
+	mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+	char line[1024];
+	int o;
+	uint64_t pcs[18];
+	int k = 0;
+
+	if (thread_suspend(t) != KERN_SUCCESS) {
+		return;
+	}
+	if (thread_get_state(t, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
+		uint64_t fp = __darwin_arm_thread_state64_get_fp(st);
+
+		pcs[k++] = __darwin_arm_thread_state64_get_pc(st);
+		pcs[k++] = __darwin_arm_thread_state64_get_lr(st);
+		while (k < 18 && fp != 0 && (fp & 7) == 0) {
+			uint64_t *f = (uint64_t *)fp;
+			vm_size_t got = 0;
+			uint64_t pair[2];
+
+			if (vm_read_overwrite(mach_task_self(), (vm_address_t)f, sizeof(pair), (vm_address_t)pair, &got) !=
+			    KERN_SUCCESS || got != sizeof(pair) || pair[0] <= fp) {
+				break;
+			}
+			pcs[k++] = pair[1] & 0x0000000fffffffffull;
+			fp = pair[0];
+		}
+	}
+	(void)thread_resume(t);	/* nothing that can take a lock (dladdr, logging) ran while it was suspended */
+	o = snprintf(line, sizeof(line), "%s", prefix);
+	for (int j = 0; j < k && o > 0 && o < (int)sizeof(line) - 64; j++) {
+		Dl_info di;
+
+		if (dladdr((void *)(uintptr_t)(pcs[j] & 0x0000000fffffffffull), &di) != 0 && di.dli_fname != NULL) {
+			const char *nm = strrchr(di.dli_fname, '/') != NULL ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
+
+			o += snprintf(line + o, sizeof(line) - o, " %s+0x%lx", nm,
+			    (unsigned long)((pcs[j] & 0x0000000fffffffffull) - (uintptr_t)di.dli_fbase));
+		} else {
+			o += snprintf(line + o, sizeof(line) - o, " 0x%llx", (unsigned long long)pcs[j]);
+		}
+	}
+	smtl_log("%s", line);
+}
+
 static void
 smtl_stall_dump(void)
 {
@@ -2115,52 +2164,13 @@ smtl_stall_dump(void)
 		return;
 	}
 	for (mach_msg_type_number_t i = 0; i < n; i++) {
-		arm_thread_state64_t st;
-		mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
-		char line[1024];
-		int o;
-		uint64_t pcs[18];
-		int k = 0;
+		char prefix[48];
 
 		if (th[i] == mach_thread_self()) {
 			continue;
 		}
-		if (thread_suspend(th[i]) != KERN_SUCCESS) {
-			continue;
-		}
-		if (thread_get_state(th[i], ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
-			uint64_t fp = __darwin_arm_thread_state64_get_fp(st);
-
-			pcs[k++] = __darwin_arm_thread_state64_get_pc(st);
-			pcs[k++] = __darwin_arm_thread_state64_get_lr(st);
-			while (k < 18 && fp != 0 && (fp & 7) == 0) {
-				uint64_t *f = (uint64_t *)fp;
-				vm_size_t got = 0;
-				uint64_t pair[2];
-
-				if (vm_read_overwrite(mach_task_self(), (vm_address_t)f, sizeof(pair), (vm_address_t)pair, &got) !=
-				    KERN_SUCCESS || got != sizeof(pair) || pair[0] <= fp) {
-					break;
-				}
-				pcs[k++] = pair[1] & 0x0000000fffffffffull;
-				fp = pair[0];
-			}
-		}
-		(void)thread_resume(th[i]);
-		o = snprintf(line, sizeof(line), "perf stall: thread %u:", i);
-		for (int j = 0; j < k && o > 0 && o < (int)sizeof(line) - 64; j++) {
-			Dl_info di;
-
-			if (dladdr((void *)(uintptr_t)(pcs[j] & 0x0000000fffffffffull), &di) != 0 && di.dli_fname != NULL) {
-				const char *nm = strrchr(di.dli_fname, '/') != NULL ? strrchr(di.dli_fname, '/') + 1 : di.dli_fname;
-
-				o += snprintf(line + o, sizeof(line) - o, " %s+0x%lx", nm,
-				    (unsigned long)((pcs[j] & 0x0000000fffffffffull) - (uintptr_t)di.dli_fbase));
-			} else {
-				o += snprintf(line + o, sizeof(line) - o, " 0x%llx", (unsigned long long)pcs[j]);
-			}
-		}
-		smtl_log("%s", line);
+		snprintf(prefix, sizeof(prefix), "perf stall: thread %u:", i);
+		smtl_thread_stack_log(th[i], prefix);
 	}
 	for (mach_msg_type_number_t i = 0; i < n; i++) {
 		mach_port_deallocate(mach_task_self(), th[i]);
@@ -2168,17 +2178,51 @@ smtl_stall_dump(void)
 	vm_deallocate(mach_task_self(), (vm_address_t)th, n * sizeof(th[0]));
 }
 
+/*
+ * Slow-commit witness (SMTL_PERF): run cycle-20261222T130759Z had one backboardd commit of 2822 ms while its GPU
+ * submits stayed below 30 ms, and SpringBoard's CA commit waited 2.5 s in mach_msg for backboardd meanwhile (pixhang).
+ * The commit records its thread and start; the watch thread logs that thread's stack when a commit has run 250 ms,
+ * 1 s and 2 s (40 slow commits at most).
+ */
+static volatile uint64_t smtl_commit_start_ns;
+static volatile thread_act_t smtl_commit_thread;
+
 static void *
 smtl_stall_watch(void *arg)
 {
 	uint64_t dumped = 0;
 	int dumps = 0;
 
-	(void)arg;
-	while (dumps < 6) {
-		uint64_t last = smtl_last_commit_ns;
+	uint64_t slow_seen = 0;
+	int slow_logged = 0, slow_step = 0;
 
-		sleep(1);
+	(void)arg;
+	for (unsigned tick = 0;; tick++) {
+		uint64_t last = smtl_last_commit_ns, start = smtl_commit_start_ns;
+		thread_act_t ct = smtl_commit_thread;
+
+		usleep(50000);
+		if (start != 0 && start == smtl_commit_start_ns && ct != MACH_PORT_NULL && slow_logged < 40) {
+			static const uint64_t at_ms[3] = { 250, 1000, 2000 };
+			uint64_t ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1000000ull;
+
+			if (start != slow_seen) {
+				slow_seen = start;
+				slow_step = 0;
+			}
+			if (slow_step < 3 && ms >= at_ms[slow_step]) {
+				char prefix[64];
+
+				snprintf(prefix, sizeof(prefix), "perf slow commit: %llu ms, committing thread:", (unsigned long long)ms);
+				smtl_thread_stack_log(ct, prefix);
+				if (slow_step++ == 0) {
+					slow_logged++;
+				}
+			}
+		}
+		if (tick % 20 != 0 || dumps >= 6) {
+			continue;
+		}
 		/* one dump per quiet stretch: an idle screen also stops committing, so the hang is among the first few */
 		if (last != 0 && last != dumped && clock_gettime_nsec_np(CLOCK_MONOTONIC) - last > 5000000000ull) {
 			smtl_log("perf stall: no commit for 5 s, threads:");
@@ -2330,6 +2374,15 @@ smtl_perf_commit(uint64_t ns)
 	}
 	committed = 1;
 	perf_t0 = smtl_perf_on() ? smtl_perf_now() : 0;
+	if (perf_t0 != 0) {
+		static __thread thread_act_t self_port;	/* one send right per thread, kept: the watch thread samples it */
+
+		if (self_port == MACH_PORT_NULL) {
+			self_port = mach_thread_self();
+		}
+		smtl_commit_thread = self_port;
+		smtl_commit_start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+	}
 	smtl_memmark("commit enter");
 	sweet_vk_serialize(1);	/* the whole GPU part of a commit, against other threads' commits (see sweet_vk.c svk_lock) */
 	{
@@ -2425,6 +2478,7 @@ smtl_perf_commit(uint64_t ns)
 	}
 	sweet_vk_serialize(0);
 	if (perf_t0 != 0) {
+		smtl_commit_start_ns = 0;
 		smtl_perf_commit(smtl_perf_now() - perf_t0);
 	}
 	smtl_memmark("commit GPU part done");
