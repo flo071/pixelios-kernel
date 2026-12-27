@@ -2339,6 +2339,26 @@ ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
 	return 0;
 }
 
+/*
+ * Tile image fetch (SMTL_FETCH_TILE=1) needs colour attachment 0 to be input attachment 0 of the subpass as well. PanVK lowers
+ * OpColorAttachmentReadEXT to a tile load whose format conversion it takes from the input attachment table at index rt + 1
+ * (panvk_nir_lower_tile_image.c), and fills that table from the subpass's input attachments (prepare_iam_sysvals,
+ * vk_render_pass.c subpass->ial.colors): a legacy render pass whose colour attachment is not also an input attachment leaves
+ * the entry unset, so every tile read returned garbage (ca191, ca192: the whole screen red/black). An attachment used as colour
+ * and input attachment in one subpass takes VK_IMAGE_LAYOUT_GENERAL there; initial and final layouts stay as they were.
+ */
+static void
+svk_sub_color(struct sweet_vk *vk, VkSubpassDescription *sub, VkAttachmentReference *ref)
+{
+	sub->colorAttachmentCount = 1;
+	sub->pColorAttachments = ref;
+	if (vk->tile_image) {
+		ref->layout = VK_IMAGE_LAYOUT_GENERAL;
+		sub->inputAttachmentCount = 1;
+		sub->pInputAttachments = ref;
+	}
+}
+
 static int
 sweet_vk_ca_pipeline_unlocked(struct sweet_vk *vk, int vk_format, int blend_enable, int src_factor, int dst_factor,
     const uint32_t *vert, size_t vert_bytes, const uint32_t *frag, size_t frag_bytes,
@@ -2377,8 +2397,7 @@ sweet_vk_ca_pipeline_unlocked(struct sweet_vk *vk, int vk_format, int blend_enab
 	att_ref.attachment = 0;
 	att_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	sub.colorAttachmentCount = 1;
-	sub.pColorAttachments = &att_ref;
+	svk_sub_color(vk, &sub, &att_ref);
 	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	rpci.attachmentCount = 1;
 	rpci.pAttachments = &att;
@@ -3255,8 +3274,7 @@ sweet_vk_ca_pipeline3_unlocked(struct sweet_vk *vk, int vk_format, int blend_ena
 	att_ref.attachment = 0;
 	att_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	sub.colorAttachmentCount = 1;
-	sub.pColorAttachments = &att_ref;
+	svk_sub_color(vk, &sub, &att_ref);
 	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	rpci.attachmentCount = 1;
 	rpci.pAttachments = &att;
@@ -3668,8 +3686,7 @@ svk_pass_dontcare(struct sweet_vk *vk, VkRenderPass load)
 	ref.attachment = 0;
 	ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	sub.colorAttachmentCount = 1;
-	sub.pColorAttachments = &ref;
+	svk_sub_color(vk, &sub, &ref);
 	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	rpci.attachmentCount = 1;
 	rpci.pAttachments = &att;
