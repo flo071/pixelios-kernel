@@ -61,6 +61,7 @@ static void smtl_redscan(const uint8_t *pixels, size_t bpr, unsigned w, unsigned
 #include "app_spv.h"		/* M6: app/framework libraries (gen-app-spv.py), empty unless APP_METALLIBS was set */
 
 extern int sweet_drm_csf_heap_small;	/* sweet_drm_csf.c (Mesa CSF shim, linked into this bundle) */
+extern int sweet_drm_csf_heap_min;	/* sweet_drm_csf.c: at least this many initial tiler heap chunks when heap_small is off */
 
 #define SMTL_DEVICE_CLASS "SweetMTLDevice"
 
@@ -117,6 +118,20 @@ smtl_memdiag_on(void)
 		const char *e = getenv("SWEETMTL_MEMDIAG");
 
 		on = e != NULL && e[0] == '1';
+	}
+	return on;
+}
+
+/* SMTL_TILE_TARGETS=0: CA draws straight into the imported display surfaces again (sweet_vk.c sweet_vk_tex_tile) */
+static int
+smtl_tile_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_TILE_TARGETS");
+
+		on = e == NULL || e[0] != '0';
 	}
 	return on;
 }
@@ -556,6 +571,9 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	int gpu_clean;		/* the image holds the current `pixels` */
 	int cpu_stale;		/* `pixels` is older than the image (a pass wrote it, nobody read it back yet) */
 	int gpu_direct;		/* the image lies in the IOSurface's own memory (sweet_vk_tex_import): no copies */
+	/* gpu.tiled: what passes changed since the surface was last brought up to date (smtl_tile_flush), x0 >= x1 = nothing */
+	uint32_t tile_x0, tile_y0, tile_x1, tile_y1;
+	int tile_listed;
 	uint64_t surface_size;	/* IOSurfaceGetAllocSize of surface_id, for the import */
 	NSUInteger storage_mode;	/* the descriptor's MTLStorageMode, reported back (chronod asks) */
 	unsigned surface_id;		/* M7: the IOSurface it wraps (0 = none), for the pass witness */
@@ -767,6 +785,9 @@ static int smtl_perf_draws_on(void);
 static int smtl_perf_gpu_on(void);
 static void smtl_twin_note(id target);
 static void smtl_twin_flush(struct sweet_vk *vk);
+static void smtl_tile_note(id tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+static void smtl_tile_push(struct sweet_vk *vk, id tex);
+static void smtl_tile_flush(struct sweet_vk *vk);
 static unsigned long smtl_twin_blits, smtl_twin_blit_ns;	/* SMTL_PERF: panel twin scaling (smtl_twin_flush) */
 static uint32_t smtl_perf_draw_note(const char *frag, unsigned long long fhash, unsigned level, unsigned w, unsigned h, int fetch,
     uint64_t ns, uint64_t area, const struct ca_draw *cd);
@@ -1454,6 +1475,11 @@ smtl_host_seconds(void)
 		[target syncToGpu];
 	}
 	target_tex = [target gpuTexture];
+	if (target->gpu_direct && target_tex != NULL && !target_tex->tiled && smtl_tile_on() && target->w * target->h >= (1u << 20) &&
+	    sweet_vk_tex_tile(vk, target_tex) == 0 && render_load) {
+		/* the tiled image starts as the surface is now (sweet_vk.c sweet_vk_tex_tile) */
+		(void)sweet_vk_tex_tile_xfer(vk, target_tex, 0, 0, 0, (uint32_t)target->w, (uint32_t)target->h);
+	}
 	if (target->gpu_direct) {
 		smtl_twin_note(target);
 	}
@@ -2429,8 +2455,9 @@ smtl_perf_commit(uint64_t ns)
 	    smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads, v.rdraws, v.rpasses);
 	smtl_log("perf pass ends: target %lu, batch %lu, pass %lu, clear %lu, fetch %lu, target barrier %lu, reads target %lu, "
-	    "texture barrier %lu, other %lu; fetch draws grouped %lu", v.rwhy[0], v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5],
-	    v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9]);
+	    "texture barrier %lu, other %lu; fetch draws grouped %lu, side passes %lu; tiled surface copies %.1f MB", v.rwhy[0],
+	    v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5], v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9], v.rwhy[10],
+	    v.tile_bytes / 1e6);
 	{
 		char by[640];
 		size_t o = 0;
@@ -2623,6 +2650,7 @@ smtl_perf_commit(uint64_t ns)
 		 */
 		uint64_t ticket = 0;
 
+		smtl_tile_flush(vk);
 		smtl_twin_flush(vk);
 		if (sweet_vk_flush_async(vk, &ticket) != 0) {
 			smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
@@ -2657,6 +2685,9 @@ smtl_perf_commit(uint64_t ns)
 			});
 		}
 		return;
+	}
+	if (vk != NULL) {
+		smtl_tile_flush(vk);
 	}
 	if (vk != NULL && sweet_vk_flush(vk) != 0) {	/* passes left open in the batch (runCaPass) */
 		smtl_log("MTLCommandBuffer: the commit's last CA passes failed on the GPU");
@@ -4042,6 +4073,9 @@ static unsigned long long smtl_evict_idle(struct sweet_vk *vk, unsigned long lon
 		/* CPU writes still in the data cache reach the memory the GPU reads, and cannot be written back later over
 		 * what the GPU draws (clean + invalidate to the point of coherency) */
 		smtl_cache_flush(pixels, bpr * h);
+		if (t->tiled) {
+			(void)sweet_vk_tex_tile_xfer(vk, t, 0, 0, 0, (uint32_t)w, (uint32_t)h);	/* the CPU's writes into the tiled image */
+		}
 		gpu_clean = 1;
 		return 0;
 	}
@@ -4061,6 +4095,9 @@ static unsigned long long smtl_evict_idle(struct sweet_vk *vk, unsigned long lon
 		return;
 	}
 	if (gpu_direct) {
+		if (gpu.tiled) {
+			smtl_tile_note(self, 0, 0, (uint32_t)w, (uint32_t)h);
+		}
 		[self gpuDrew];
 		return;
 	}
@@ -4081,6 +4118,9 @@ static unsigned long long smtl_evict_idle(struct sweet_vk *vk, unsigned long lon
 		return;
 	}
 	if (gpu_direct) {
+		if (gpu.tiled) {
+			smtl_tile_note(self, x, y, rw, rh);	/* what the pass changed goes to the surface at commit */
+		}
 		[self gpuDrew];
 		return;
 	}
@@ -4340,6 +4380,68 @@ smtl_twin_note(id target)
 	}
 }
 
+/*
+ * Tiled surfaces (sweet_vk.c sweet_vk_tex_tile): every pass's dirty rectangle was copied to the surface at its end, ~1 GB per
+ * second while swiping because CA draws the display surface in several passes a frame (run cycle-20261227T050619Z). The
+ * rectangles are now joined per surface and copied once, at commit, before the batch goes out (and before an eviction).
+ */
+#define SMTL_TILE_PENDING 16
+static SweetMTLTexture *smtl_tile_pending[SMTL_TILE_PENDING];
+static unsigned smtl_tile_npending;
+
+static void
+smtl_tile_push(struct sweet_vk *vk, id tex)
+{
+	SweetMTLTexture *t = (SweetMTLTexture *)tex;
+
+	if (t->gpu_ready && t->gpu.tiled && t->tile_x0 < t->tile_x1 && t->tile_y0 < t->tile_y1) {
+		(void)sweet_vk_tex_tile_xfer(vk, &t->gpu, 1, t->tile_x0, t->tile_y0, t->tile_x1 - t->tile_x0, t->tile_y1 - t->tile_y0);
+	}
+	t->tile_x0 = t->tile_y0 = t->tile_x1 = t->tile_y1 = 0;
+}
+
+static void
+smtl_tile_note(id tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+	SweetMTLTexture *t = (SweetMTLTexture *)tex;
+
+	if (w == 0 || h == 0) {
+		return;
+	}
+	if (t->tile_x0 >= t->tile_x1) {
+		t->tile_x0 = x;
+		t->tile_y0 = y;
+		t->tile_x1 = x + w;
+		t->tile_y1 = y + h;
+	} else {
+		t->tile_x0 = x < t->tile_x0 ? x : t->tile_x0;
+		t->tile_y0 = y < t->tile_y0 ? y : t->tile_y0;
+		t->tile_x1 = x + w > t->tile_x1 ? x + w : t->tile_x1;
+		t->tile_y1 = y + h > t->tile_y1 ? y + h : t->tile_y1;
+	}
+	if (!t->tile_listed) {
+		if (smtl_tile_npending == SMTL_TILE_PENDING) {
+			smtl_tile_push(sweet_device_vk(t->dev), t);	/* no room in the list: this one goes now */
+			return;
+		}
+		t->tile_listed = 1;
+		smtl_tile_pending[smtl_tile_npending++] = [t retain];
+	}
+}
+
+static void
+smtl_tile_flush(struct sweet_vk *vk)
+{
+	for (unsigned i = 0; i < smtl_tile_npending; i++) {
+		SweetMTLTexture *t = smtl_tile_pending[i];
+
+		smtl_tile_push(vk, t);
+		t->tile_listed = 0;
+		[t release];
+	}
+	smtl_tile_npending = 0;
+}
+
 static struct smtl_twin *
 smtl_twin_for(struct sweet_vk *vk, SweetMTLTexture *t)
 {
@@ -4503,6 +4605,7 @@ smtl_evict_idle(struct sweet_vk *vk, unsigned long long want, uint64_t idle_ns, 
 		if (t->gpu_ready && t->gpu_direct) {
 			/* an imported surface: its memory is the surface's own, nothing to save; imported again on next use */
 			sz = (unsigned long long)t->bpr * t->h;
+			smtl_tile_push(vk, t);	/* the surface gets what only the tiled image holds */
 			[t gpuDrew];
 			sweet_vk_tex_destroy(vk, &t->gpu);
 			memset(&t->gpu, 0, sizeof(t->gpu));
@@ -5845,6 +5948,17 @@ sweet_client_allowed(const char *name)
 		 */
 		setenv("PANVK_UTRACE_CLONE_MEM_SIZE", "65536", 0);
 		sweet_drm_csf_heap_small = 1;
+		if (strcmp(getprogname(), "backboardd") == 0) {
+			/*
+			 * The CA render server has no small jetsam limit, and its merged render passes (sweet_vk.c svk_pend) bin
+			 * far more per pass than a widget: 2 x 2 MiB without growth hung the tiler (run cycle-20261227T042713Z).
+			 * 16 x 2 MiB. SMTL_HEAP_CHUNKS=N overrides (0 = Mesa's own initial count).
+			 */
+			const char *e = getenv("SMTL_HEAP_CHUNKS");
+
+			sweet_drm_csf_heap_small = 0;
+			sweet_drm_csf_heap_min = e != NULL ? atoi(e) : 16;
+		}
 		if (owner == NULL ||
 		    sweet_vk_open(&owner->vk, "/usr/local/lib/libvulkan_panfrost.dylib") != 0) {
 			smtl_log("Vulkan device open failed; refusing the Metal device");

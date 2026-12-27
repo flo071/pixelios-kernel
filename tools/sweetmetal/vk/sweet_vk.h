@@ -179,6 +179,14 @@ struct sweet_vk_tex {
 	int layout;			/* current image layout (VkImageLayout) */
 	unsigned bpp;
 	VkImageView sample_view;	/* sampled through a swizzle (A8Unorm: alpha from red); NULL: view */
+	/* sweet_vk_tex_tile: an imported surface drawn through a tiled image; the surface's own (linear) image, its memory and
+	 * the view and framebuffer made for it before, kept until the texture goes */
+	int tiled;
+	int lin_layout;
+	VkImage lin_image;
+	VkDeviceMemory lin_mem;
+	VkImageView lin_view;
+	VkFramebuffer lin_fb;
 };
 
 /* or'ed into vk_format for sweet_vk_tex_create: an A8Unorm texture held in R8_UNORM, sampled as (0, 0, 0, r) the
@@ -191,6 +199,13 @@ int sweet_vk_tex_import(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32
     uint32_t surface_id, uint64_t size, struct sweet_vk_tex *t);
 int sweet_vk_tex_create_levels(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,
     uint32_t levels, struct sweet_vk_tex *t);
+/*
+ * An imported surface the GPU draws into gets a tiled (OPTIMAL) image of its own: draws, copies and samples use it, and
+ * sweet_vk_tex_tile_xfer copies between it and the surface (push = to the surface). 0 = tiled now (or already), -1 = left
+ * as it was. Both record into the open batch.
+ */
+int sweet_vk_tex_tile(struct sweet_vk *vk, struct sweet_vk_tex *t);
+int sweet_vk_tex_tile_xfer(struct sweet_vk *vk, struct sweet_vk_tex *t, int push, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 /* fill levels 1.. of a mipmapped texture from level 0 (MTLBlitCommandEncoder generateMipmapsForTexture:) */
 int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t);
 /* SMTL_PERF: time spent in the Vulkan side, summed until sweet_vk_perf_take resets it (nanoseconds) */
@@ -200,7 +215,8 @@ struct sweet_vk_perf {
 	unsigned long flush[6];	/* batch submits by cause: other entry point, cmd_begin, framebuffer, descriptor pool, fetch copy, pass end */
 	unsigned long batched;	/* draws that went out in those batches */
 	unsigned long batched_uploads;	/* texture uploads recorded into the open draw batch (no submit of their own) */
-	unsigned long rwhy[10];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped */
+	unsigned long long tile_bytes;	/* copied between tiled images and their surfaces (sweet_vk_tex_tile_xfer) */
+	unsigned long rwhy[11];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped, [10] side passes */
 	unsigned long rpasses, rdraws;	/* render passes begun for CA draws and the draws in them (merged passes, SMTL_VK_MERGE) */
 	/* submits by the entry point that caused them (a batch flushed by svk_lock counts for the entry point taking
 	 * the lock); names are static strings, NULL = unused slot */
