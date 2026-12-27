@@ -1437,6 +1437,43 @@ smtl_host_seconds(void)
 	return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
 }
 
+/*
+ * Draw arrays of finished command buffers, kept zeroed for the next ones: each command buffer calloc'ed and freed its own
+ * (SMTL_MAX_DRAWS entries, ~600 KB: fresh zero pages from the kernel per frame).
+ */
+#define SMTL_DRAWS_POOL 8
+static struct smtl_draw *smtl_draws_pool[SMTL_DRAWS_POOL];
+static unsigned smtl_draws_npool;
+static os_unfair_lock smtl_draws_lock = OS_UNFAIR_LOCK_INIT;
+
+static struct smtl_draw *
+smtl_draws_get(void)
+{
+	struct smtl_draw *d = NULL;
+
+	os_unfair_lock_lock(&smtl_draws_lock);
+	if (smtl_draws_npool > 0) {
+		d = smtl_draws_pool[--smtl_draws_npool];
+	}
+	os_unfair_lock_unlock(&smtl_draws_lock);
+	return d != NULL ? d : calloc(SMTL_MAX_DRAWS, sizeof(*d));
+}
+
+static void
+smtl_draws_put(struct smtl_draw *d)
+{
+	if (d == NULL) {
+		return;
+	}
+	os_unfair_lock_lock(&smtl_draws_lock);
+	if (smtl_draws_npool < SMTL_DRAWS_POOL) {
+		smtl_draws_pool[smtl_draws_npool++] = d;
+		d = NULL;
+	}
+	os_unfair_lock_unlock(&smtl_draws_lock);
+	free(d);
+}
+
 @implementation SweetMTLCommandBuffer
 
 - (id)initWithDevice:(id)d vk:(struct sweet_vk *)v
@@ -1447,7 +1484,7 @@ smtl_host_seconds(void)
 		vk = v;
 		handlers = [[NSMutableArray alloc] init];
 		sched_handlers = [[NSMutableArray alloc] init];
-		draws = calloc(SMTL_MAX_DRAWS, sizeof(*draws));
+		draws = smtl_draws_get();
 		__sync_fetch_and_add(&smtl_cb_live, 1);
 	}
 	return self;
@@ -1914,14 +1951,16 @@ smtl_host_seconds(void)
 			[draws[i].sb[k] release];
 		}
 	}
-	memset(draws, 0, sizeof(*draws) * SMTL_MAX_DRAWS);
+	/* only the entries used: the rest are still zero (2026-12-27: clearing all 512, ~600 KB, after every pass was a quarter
+	 * of the render thread's CPU samples while swiping, SWEET PCSAMP run cycle-20261227T061518Z) */
+	memset(draws, 0, sizeof(*draws) * draw_count);
 	draw_count = 0;
 }
 
 - (void)releaseDraws
 {
 	[self releaseDrawObjects];
-	free(draws);
+	smtl_draws_put(draws);
 	draws = NULL;
 }
 
