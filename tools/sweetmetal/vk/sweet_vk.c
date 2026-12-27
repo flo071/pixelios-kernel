@@ -1241,13 +1241,17 @@ svk_settle_unlocked(struct sweet_vk *vk)
 
 static int svk_last_slot = -1;	/* slot of the last deferred batch */
 
+static void svk_pend_close(void);
+
 static int
 svk_batch_flush_unlocked_why(unsigned why)
 {
-	VkCommandBuffer cb = svk_batch_cb;
+	VkCommandBuffer cb;
 	struct sweet_vk *vk = svk_batch_vk;
 	unsigned n = svk_batch_draws;
 
+	svk_pend_close();	/* the open render pass of merged draws ends before the batch does */
+	cb = svk_batch_cb;
 	if (cb == VK_NULL_HANDLE) {
 		return 0;
 	}
@@ -1304,17 +1308,30 @@ svk_batch_flush_unlocked_why(unsigned why)
  * single-sampled colour attachment, so equal formats are compatible.
  */
 #define SVK_PASS_FORMATS 1024
-static struct { VkRenderPass pass; int format; } svk_pass_format[SVK_PASS_FORMATS];
+static struct { VkRenderPass pass; int format, load; } svk_pass_format[SVK_PASS_FORMATS];
 static unsigned svk_pass_formats;
 
+/* load: 1 when the pass loads its attachment (VK_ATTACHMENT_LOAD_OP_LOAD): only those may carry several draws (svk_pend) */
 static void
-svk_pass_note(VkRenderPass pass, int format)
+svk_pass_note(VkRenderPass pass, int format, int load)
 {
 	if (svk_pass_formats < SVK_PASS_FORMATS) {
 		svk_pass_format[svk_pass_formats].pass = pass;
 		svk_pass_format[svk_pass_formats].format = format;
+		svk_pass_format[svk_pass_formats].load = load;
 		svk_pass_formats++;
 	}
+}
+
+static int
+svk_pass_loads(VkRenderPass pass)
+{
+	for (unsigned i = svk_pass_formats; i-- > 0; ) {
+		if (svk_pass_format[i].pass == pass) {
+			return svk_pass_format[i].load;
+		}
+	}
+	return 0;
 }
 
 /* 1 when a framebuffer made for pass a also serves pass b */
@@ -2296,7 +2313,7 @@ sweet_vk_ca_pipeline_unlocked(struct sweet_vk *vk, int vk_format, int blend_enab
 	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
 		return -1;
 	}
-	svk_pass_note(*pass, vk_format);
+	svk_pass_note(*pass, vk_format, 0);	/* loadOp clear */
 	smtl_log("SWEET VK: ca_pipeline rp %p (sm)", *pass);
 	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	smci.codeSize = vert_bytes;
@@ -2480,6 +2497,71 @@ sweet_vk_level_barrier(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_
 	}
 	vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 	    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+/* the barrier sweet_vk_level_barrier would record, appended to b[*n] instead (svk_barriers: several in one call) */
+static void
+svk_level_barrier_fill(VkImageMemoryBarrier *b, struct sweet_vk_tex *t, int new_layout, uint32_t level, int old_layout)
+{
+	memset(b, 0, sizeof(*b));
+	b->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b->oldLayout = (VkImageLayout)old_layout;
+	b->newLayout = (VkImageLayout)new_layout;
+	b->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b->image = t->image;
+	b->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	b->subresourceRange.baseMipLevel = level;
+	b->subresourceRange.levelCount = 1;
+	b->subresourceRange.layerCount = 1;
+	b->srcAccessMask = old_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? VK_ACCESS_TRANSFER_WRITE_BIT :
+	    old_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_SHADER_READ_BIT :
+	    old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT :
+	    old_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT : 0;
+	b->dstAccessMask = new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ? VK_ACCESS_TRANSFER_WRITE_BIT :
+	    new_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ? VK_ACCESS_TRANSFER_READ_BIT :
+	    new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_SHADER_READ_BIT :
+	    new_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0;
+}
+
+/*
+ * Two images' layout changes in ONE vkCmdPipelineBarrier (2026-12-27): each call is a full wait of the queue with our
+ * ALL_COMMANDS stage masks, and a framebuffer-fetch draw made four (target and copy before the copy, copy and target
+ * after it). Same tracking as sweet_vk_image_barrier_levels: only levels not in the layout yet get a barrier.
+ */
+static void
+svk_barriers2(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *a, int la, uint32_t afirst, uint32_t acount,
+    struct sweet_vk_tex *b, int lb, uint32_t bfirst, uint32_t bcount)
+{
+	VkImageMemoryBarrier bar[32];
+	unsigned n = 0;
+	struct { struct sweet_vk_tex *t; int l; uint32_t first, count; } w[2] = { { a, la, afirst, acount }, { b, lb, bfirst, bcount } };
+
+	for (unsigned k = 0; k < 2; k++) {
+		struct sweet_vk_tex *t = w[k].t;
+
+		if (t == NULL) {
+			continue;
+		}
+		if (t->levels <= 1) {
+			if (w[k].first == 0 && w[k].count > 0 && t->layout != w[k].l) {
+				svk_level_barrier_fill(&bar[n++], t, w[k].l, 0, t->layout);
+				t->layout = w[k].l;
+			}
+			continue;
+		}
+		for (uint32_t l = w[k].first; l < w[k].first + w[k].count && l < t->levels && n < 32; l++) {
+			if (t->llayout[l] != w[k].l) {
+				svk_level_barrier_fill(&bar[n++], t, w[k].l, l, t->llayout[l]);
+				t->llayout[l] = w[k].l;
+			}
+		}
+		t->layout = t->llayout[0];
+	}
+	if (n > 0) {
+		vk->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL,
+		    n, bar);
+	}
 }
 
 /* levels [first, first + count) of t to new_layout, each from the layout it is in */
@@ -3058,7 +3140,7 @@ sweet_vk_ca_pipeline3_unlocked(struct sweet_vk *vk, int vk_format, int blend_ena
 	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, pass) != VK_SUCCESS) {
 		return -1;
 	}
-	svk_pass_note(*pass, vk_format);
+	svk_pass_note(*pass, vk_format, 1);	/* loadOp load */
 	smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	smci.codeSize = vert_bytes;
 	smci.pCode = vert;
@@ -3269,6 +3351,198 @@ ca_sampler(struct sweet_vk *vk)
 	return ca_default_sampler;
 }
 
+/*
+ * Merged render passes (2026-12-27, SMTL_VK_MERGE=0 turns it off). Every CA draw was its own VkRenderPass with loadOp
+ * load and storeOp store, so on the Mali tiler each draw read and wrote back every tile under its render area: with
+ * ~130 draws per frame on the 1440x3120 panel (CA scissors are mostly the whole target) a swipe frame took 30-40 ms
+ * of GPU time from submit to fence (perf frames, run cycle-20261227T020407Z) while the GL path, which keeps a frame's
+ * draws to one framebuffer in one pass, gave twice the distinct frames. Now consecutive draws into the same
+ * framebuffer are kept back here and recorded into ONE render pass whose render area is the union of their
+ * scissors, as soon as anything else has to be recorded: a draw into another target or level, a draw that needs a
+ * barrier, a clear or a framebuffer-fetch copy first, an upload, a mip chain, a panel twin blit, or the batch's end
+ * (svk_batch_flush_unlocked_why). Only passes that load their attachment are merged (svk_pass_loads): a clearing
+ * pass per draw cleared its area each time. Draw order, pipelines, descriptor sets, push constants, viewports and
+ * scissors stay as they were recorded; draws in one Vulkan subpass are blended in submission order.
+ */
+#define SVK_PEND_MAX 256
+#define SVK_PEND_PUSH 256	/* PanVK's maxPushConstantsSize (see ca_pipeline) */
+struct svk_pdraw {
+	VkPipeline pipe;
+	VkPipelineLayout layout;
+	VkDescriptorSet set;
+	int app;
+	uint32_t push_len;
+	uint8_t push[SVK_PEND_PUSH];
+	VkBuffer vb[8];
+	VkDeviceSize vboff[8];
+	unsigned vbo_count;
+	VkBuffer ibo;
+	VkDeviceSize ibo_off;
+	int index_type;
+	uint32_t index_count, vertex_count;
+	VkViewport vp;
+	VkRect2D sc;
+};
+/*
+ * Fetch groups (2026-12-27): a framebuffer-fetch draw needs the target as it was just before it, copied into ca_shadow, so it
+ * ended the merged pass (1500 pass ends per 2 s in swipes, perf pass ends of run cycle-20261227T023210Z). Now a fetch draw
+ * splits the open pass instead: the draws before the split go out as one pass, then ONE copy of every fetch region of the group,
+ * then the draws from the split on as a second pass. A later fetch draw joins the same group when its copy region does not
+ * overlap the scissor of any draw of the group before it (dirty[]): the target there is still what the copy saw. CA's scissors
+ * are cut to the vertex bounds for these draws (SweetMetal.m, SMTL_BOUNDS_SCISSOR), so icons and labels side by side stay one
+ * group. SVK_NOSPLIT = no fetch draw in the open pass.
+ */
+#define SVK_NOSPLIT 0xFFFFFFFFu
+#define SVK_PEND_COPIES 64
+#define SVK_PEND_DIRTY 128
+static struct {
+	struct sweet_vk *vk;
+	VkCommandBuffer cb;
+	VkFramebuffer fb;
+	VkRenderPass pass;
+	struct sweet_vk_tex *target;	/* the framebuffer's image (level 0 when split is set) */
+	unsigned n;
+	unsigned split;			/* first draw after the group's copy, SVK_NOSPLIT = none */
+	unsigned ncp, ndirty;
+	VkImageCopy cp[SVK_PEND_COPIES];
+	VkRect2D dirty[SVK_PEND_DIRTY];
+	struct svk_pdraw d[SVK_PEND_MAX];
+} svk_pend = { .split = SVK_NOSPLIT };
+static unsigned long svk_pend_passes, svk_pend_draws;
+/* why an open merged pass was ended by a draw (perf): 0 other target, 1 other batch, 2 pass, 3 clear, 4 fetch, 5 target barrier,
+ * 6 reads its target, 7 texture barrier, 8 full or perf; ends by uploads, mips, twins and batch ends are not counted */
+static unsigned long svk_pend_why[10];	/* [9]: fetch draws that joined a group (no pass end) */	/* render passes begun for CA draws, and the draws in them (perf) */
+
+static int
+svk_merge_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_VK_MERGE");
+
+		on = e == NULL || *e != '0';
+	}
+	return on;
+}
+
+static void svk_barriers2(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *a, int la, uint32_t afirst,
+    uint32_t acount, struct sweet_vk_tex *b, int lb, uint32_t bfirst, uint32_t bcount);
+
+/* draws [from, to) of the open merged pass as one render pass over the union of their scissors */
+static void
+svk_pend_emit(unsigned from, unsigned to)
+{
+	struct sweet_vk *vk = svk_pend.vk;
+	VkRenderPassBeginInfo rpbi = { 0 };
+	VkClearValue cv = { 0 };
+	VkPipeline bound = VK_NULL_HANDLE;
+	int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+
+	if (from >= to) {
+		return;
+	}
+	for (unsigned i = from; i < to; i++) {
+		const VkRect2D *r = &svk_pend.d[i].sc;
+
+		x0 = r->offset.x < x0 ? r->offset.x : x0;
+		y0 = r->offset.y < y0 ? r->offset.y : y0;
+		x1 = r->offset.x + (int32_t)r->extent.width > x1 ? r->offset.x + (int32_t)r->extent.width : x1;
+		y1 = r->offset.y + (int32_t)r->extent.height > y1 ? r->offset.y + (int32_t)r->extent.height : y1;
+	}
+	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	rpbi.renderPass = svk_pend.pass;
+	rpbi.framebuffer = svk_pend.fb;
+	rpbi.renderArea.offset.x = x0;
+	rpbi.renderArea.offset.y = y0;
+	rpbi.renderArea.extent.width = (uint32_t)(x1 - x0);
+	rpbi.renderArea.extent.height = (uint32_t)(y1 - y0);
+	rpbi.clearValueCount = 1;
+	rpbi.pClearValues = &cv;	/* not used: only loading passes are merged */
+	vk->CmdBeginRenderPass(svk_pend.cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+	for (unsigned i = from; i < to; i++) {
+		struct svk_pdraw *p = &svk_pend.d[i];
+
+		if (p->pipe != bound) {
+			vk->CmdBindPipeline(svk_pend.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipe);
+			bound = p->pipe;
+		}
+		vk->CmdSetViewport(svk_pend.cb, 0, 1, &p->vp);
+		vk->CmdSetScissor(svk_pend.cb, 0, 1, &p->sc);
+		if (p->app) {
+			vk->CmdBindDescriptorSets(svk_pend.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, 1, &p->set, 0, NULL);
+		} else {
+			if (p->push_len > 0) {
+				vk->CmdPushConstants(svk_pend.cb, p->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+				    0, p->push_len, p->push);
+			}
+			vk->CmdBindDescriptorSets(svk_pend.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 1, 1, &p->set, 0, NULL);
+			if (p->vbo_count) {
+				vk->CmdBindVertexBuffers(svk_pend.cb, 0, p->vbo_count, p->vb, p->vboff);
+			}
+		}
+		if (p->index_count) {
+			vk->CmdBindIndexBuffer(svk_pend.cb, p->ibo, p->ibo_off, (VkIndexType)p->index_type);
+			vk->CmdDrawIndexed(svk_pend.cb, p->index_count, 1, 0, 0, 0);
+		} else {
+			vk->CmdDraw(svk_pend.cb, p->vertex_count, 1, 0, 0);
+		}
+	}
+	vk->CmdEndRenderPass(svk_pend.cb);
+	svk_pend_passes++;
+	svk_pend_draws += to - from;
+}
+
+static void
+svk_pend_close(void)
+{
+	struct sweet_vk *vk = svk_pend.vk;
+	unsigned n = svk_pend.n, split = svk_pend.split;
+
+	if (n == 0) {
+		return;
+	}
+	svk_pend.n = 0;
+	svk_pend.split = SVK_NOSPLIT;
+	if (split == SVK_NOSPLIT || split > n) {
+		svk_pend_emit(0, n);
+		return;
+	}
+	svk_pend_emit(0, split);
+	/* the group's copy: the target as the draws before the split left it, at every fetch region of the group */
+	svk_barriers2(vk, svk_pend.cb, svk_pend.target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0,
+	    svk_pend.target->levels ? svk_pend.target->levels : 1, &ca_shadow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+	if (svk_pend.ncp > 0) {
+		vk->CmdCopyImage(svk_pend.cb, svk_pend.target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca_shadow.image,
+		    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, svk_pend.ncp, svk_pend.cp);
+	}
+	svk_barriers2(vk, svk_pend.cb, &ca_shadow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1, svk_pend.target,
+	    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);
+	svk_pend_emit(split, n);
+}
+
+static int
+svk_rect_overlap(const VkRect2D *a, const VkRect2D *b)
+{
+	return a->offset.x < b->offset.x + (int32_t)b->extent.width && b->offset.x < a->offset.x + (int32_t)a->extent.width &&
+	    a->offset.y < b->offset.y + (int32_t)b->extent.height && b->offset.y < a->offset.y + (int32_t)a->extent.height;
+}
+
+/* 1 when recording a barrier on levels [first, first + count) of t to layout would emit one */
+static int
+svk_barrier_due(const struct sweet_vk_tex *t, int layout, uint32_t first, uint32_t count)
+{
+	if (t->levels <= 1) {
+		return first == 0 && count > 0 && t->layout != layout;
+	}
+	for (uint32_t l = first; l < first + count && l < t->levels; l++) {
+		if (t->llayout[l] != layout) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
 static int
 sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 {
@@ -3287,6 +3561,8 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	VkFramebuffer fb = VK_NULL_HANDLE;
 	VkCommandBuffer cb;
 	uint32_t lvl, lw, lh;	/* the mip level drawn and its size */
+	int mergeable, fetch_ok, defer_fetch;
+	VkRect2D fr = { { 0, 0 }, { 0, 0 } };	/* the fetch copy region */
 	int ret = -1;
 
 	if (d->target == NULL || d->target->view == VK_NULL_HANDLE || d->pipeline == VK_NULL_HANDLE) {
@@ -3618,29 +3894,21 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	vp.y = (float)d->viewport_y - vp.height;	/* = y + h */
 	vp.minDepth = 0.0f;
 	vp.maxDepth = 1.0f;
-	if (d->var && d->fetch && lvl == 0 && vk->CmdCopyImage != NULL && ca_shadow.image != VK_NULL_HANDLE) {
-		/* M7: framebuffer fetch reads the target as it was before this draw (each draw is its own pass) */
-		VkImageCopy ic = { 0 };
-
-		sweet_vk_image_barrier(vk, cb, d->target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		sweet_vk_image_barrier(vk, cb, &ca_shadow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		ic.srcSubresource.layerCount = 1;
-		ic.dstSubresource = ic.srcSubresource;
-		/*
-		 * only what the draw can touch: the fragment shader reads the copy at its own pixel, and no pixel outside
-		 * the scissor runs. Copying the whole 1125x2436 target before each of ~2400 fetch draws per minute was a
-		 * large part of their cost (SMTL_PERF_DRAWS, run cycle-20261218T182838Z: luma_boost 15 ms per draw).
-		 */
-		ic.srcOffset.x = sc.offset.x;
-		ic.srcOffset.y = sc.offset.y;
-		ic.extent.width = sc.extent.width;
-		ic.extent.height = sc.extent.height;
+	/*
+	 * Merged passes (svk_pend): may this draw join the open pass? Only if nothing has to be recorded before it. A fetch draw
+	 * whose copy can be deferred (defer_fetch) joins a fetch group (see SVK_NOSPLIT) instead of ending the pass.
+	 */
+	mergeable = svk_merge_on() && svk_pass_loads(d->pass) && d->push_len <= SVK_PEND_PUSH && !d->perf_cookie;
+	fetch_ok = d->var && d->fetch && lvl == 0 && vk->CmdCopyImage != NULL && ca_shadow.image != VK_NULL_HANDLE;
+	defer_fetch = mergeable && fetch_ok;
+	if (fetch_ok) {
+		/* the copy region: only what the draw can touch (the scissor, and its vertex bounds when known) */
+		fr = sc;
 		if (d->fetch_w && d->fetch_h) {
 			/*
-			 * and only what its vertices cover: CA's fetch draws (blend modes reading the destination) are small
-			 * quads under a full-screen scissor, and copying 1125x2436 before each was ~half of all GPU time
-			 * (SMTL_PERF_GPU, run cycle-20261221T202702Z: 2.4 of 4.9 s per 10 s in copies, 1 ms each).
+			 * CA's fetch draws (blend modes reading the destination) are small quads under a full-screen scissor, and
+			 * copying 1125x2436 before each was ~half of all GPU time (SMTL_PERF_GPU, run cycle-20261221T202702Z: 2.4 of
+			 * 4.9 s per 10 s in copies, 1 ms each).
 			 */
 			int32_t x0 = sc.offset.x > (int32_t)d->fetch_x ? sc.offset.x : (int32_t)d->fetch_x;
 			int32_t y0 = sc.offset.y > (int32_t)d->fetch_y ? sc.offset.y : (int32_t)d->fetch_y;
@@ -3650,21 +3918,95 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			x1 = x1 < fx1 ? x1 : fx1;
 			y1 = y1 < fy1 ? y1 : fy1;
 			if (x1 > x0 && y1 > y0) {
-				ic.srcOffset.x = x0;
-				ic.srcOffset.y = y0;
-				ic.extent.width = (uint32_t)(x1 - x0);
-				ic.extent.height = (uint32_t)(y1 - y0);
+				fr.offset.x = x0;
+				fr.offset.y = y0;
+				fr.extent.width = (uint32_t)(x1 - x0);
+				fr.extent.height = (uint32_t)(y1 - y0);
 			} else {
-				ic.extent.width = 0;	/* the draw covers nothing of the scissor: no copy */
+				fr.extent.width = fr.extent.height = 0;	/* the draw covers nothing of the scissor: no copy */
 			}
 		}
+	}
+	if (svk_pend.n != 0) {
+		int join = mergeable && svk_pend.cb == cb && svk_pend.fb == fb && svk_pend.n < SVK_PEND_MAX &&
+		    svk_pass_compatible(svk_pend.pass, d->pass) && !d->clear && (!(d->var && d->fetch) || defer_fetch) &&
+		    !svk_barrier_due(d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, lvl, 1);
+		int fetch_conflict = 0;
+
+		for (unsigned i = 0; join && i < d->tex_count && i < 16; i++) {
+			if (d->tex[i] == d->target) {
+				join = 0;	/* reads its own target (a mip chain built by draws, or a feedback loop) */
+			} else if (d->var && d->tex[i] != NULL &&
+			    svk_barrier_due(d->tex[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, d->tex[i]->levels ? d->tex[i]->levels : 1)) {
+				join = 0;
+			}
+		}
+		if (join && defer_fetch && svk_pend.split != SVK_NOSPLIT) {
+			/* a second fetch draw of the group: its region must be as the group's copy saw it */
+			if (svk_pend.ndirty >= SVK_PEND_DIRTY || svk_pend.ncp >= SVK_PEND_COPIES) {
+				fetch_conflict = 1;
+			}
+			for (unsigned i = 0; !fetch_conflict && fr.extent.width && i < svk_pend.ndirty; i++) {
+				fetch_conflict = svk_rect_overlap(&fr, &svk_pend.dirty[i]);
+			}
+			join = !fetch_conflict;
+		}
+		if (join && !(d->var && d->fetch) && svk_pend.split != SVK_NOSPLIT && svk_pend.ndirty >= SVK_PEND_DIRTY) {
+			join = 0;	/* no room to note what this draw writes in the group */
+		}
+		if (!join) {
+			unsigned w = 8;
+
+			if (svk_pend.cb != cb) {
+				w = 1;
+			} else if (svk_pend.fb != fb) {
+				w = 0;
+			} else if (!svk_pass_loads(d->pass) || !svk_pass_compatible(svk_pend.pass, d->pass)) {
+				w = 2;
+			} else if (d->clear) {
+				w = 3;
+			} else if (d->var && d->fetch) {
+				w = 4;
+			} else if (svk_barrier_due(d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, lvl, 1)) {
+				w = 5;
+			} else {
+				for (unsigned i = 0; i < d->tex_count && i < 16; i++) {
+					if (d->tex[i] == d->target) {
+						w = 6;
+						break;
+					}
+					if (d->var && d->tex[i] != NULL) {
+						w = 7;
+					}
+				}
+			}
+			svk_pend_why[w]++;
+			svk_pend_close();
+		} else if (defer_fetch) {
+			svk_pend_why[9]++;
+		}
+	}
+	if (fetch_ok && !defer_fetch) {
+		/* M7: framebuffer fetch reads the target as it was before this draw (each draw is its own pass) */
+		VkImageCopy ic = { 0 };
+
+		svk_barriers2(vk, cb, d->target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, d->target->levels ? d->target->levels : 1,
+		    &ca_shadow, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+		ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		ic.srcSubresource.layerCount = 1;
+		ic.dstSubresource = ic.srcSubresource;
+		ic.srcOffset.x = fr.offset.x;
+		ic.srcOffset.y = fr.offset.y;
+		ic.extent.width = fr.extent.width;
+		ic.extent.height = fr.extent.height;
 		ic.dstOffset = ic.srcOffset;
 		ic.extent.depth = 1;
 		if (ic.extent.width) {
 			vk->CmdCopyImage(cb, d->target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ca_shadow.image,
 			    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
 		}
-		sweet_vk_image_barrier(vk, cb, &ca_shadow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		svk_barriers2(vk, cb, &ca_shadow, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1,
+		    d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, lvl, 1);
 		if (d->perf_cookie) {
 			(void)svk_ts_write(vk, cb, d->perf_cookie, 1);
 		}
@@ -3695,34 +4037,111 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		vk->CmdClearColorImage(cb, d->target->image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &c,
 		    1, &range);
 	}
-	vk->CmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
-	smtl_log("%s: ca_draw recording (pipeline %p layout %p)", SWEET_VK_TAG, d->pipeline, d->layout);
-	vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipeline);
-	vk->CmdSetViewport(cb, 0, 1, &vp);
-	vk->CmdSetScissor(cb, 0, 1, &sc);
-	if (d->app) {	/* M6: no push constants, set 0, buffers through descriptors (no vertex input) */
-		vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 0, 1, &set, 0, NULL);
+	{
+		/* SMTL_VK_SEQ=N: the 400 CA draws from the N-th on, one line each (pass merging diagnostic) */
+		static long seq_from = -2, seq_i;
+
+		if (seq_from == -2) {
+			const char *e = getenv("SMTL_VK_SEQ");
+
+			seq_from = e != NULL ? atol(e) : -1;
+		}
+		if (seq_from >= 0 && seq_i >= seq_from && seq_i < seq_from + 400) {
+			smtl_log("%s: SEQ %ld fb %p L%u %ux%u pipe %p var %d fetch %d clear %d tex %u [%p %p] sc %d,%d %ux%u fetchrc %u,%u %ux%u pend %u",
+			    SWEET_VK_TAG, seq_i, (void *)fb, lvl, lw, lh, (void *)d->pipeline, d->var, d->fetch, d->clear, d->tex_count,
+			    d->tex_count > 0 ? (void *)d->tex[0] : NULL, d->tex_count > 1 ? (void *)d->tex[1] : NULL, sc.offset.x, sc.offset.y,
+			    sc.extent.width, sc.extent.height, d->fetch_x, d->fetch_y, d->fetch_w, d->fetch_h, svk_pend.n);
+		}
+		seq_i++;
+	}
+	if (mergeable) {
+		struct svk_pdraw *p;
+
+		if (svk_pend.n == 0) {
+			svk_pend.vk = vk;
+			svk_pend.cb = cb;
+			svk_pend.fb = fb;
+			svk_pend.pass = d->pass;
+			svk_pend.target = d->target;
+			svk_pend.split = SVK_NOSPLIT;
+		}
+		if (defer_fetch) {
+			if (svk_pend.split == SVK_NOSPLIT) {
+				svk_pend.split = svk_pend.n;	/* the draws so far go out before the group's copy */
+				svk_pend.ncp = 0;
+				svk_pend.ndirty = 0;
+			}
+			if (fr.extent.width && fr.extent.height) {
+				VkImageCopy *ic = &svk_pend.cp[svk_pend.ncp++];
+
+				memset(ic, 0, sizeof(*ic));
+				ic->srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				ic->srcSubresource.layerCount = 1;
+				ic->dstSubresource = ic->srcSubresource;
+				ic->srcOffset.x = fr.offset.x;
+				ic->srcOffset.y = fr.offset.y;
+				ic->dstOffset = ic->srcOffset;
+				ic->extent.width = fr.extent.width;
+				ic->extent.height = fr.extent.height;
+				ic->extent.depth = 1;
+			}
+		}
+		if (svk_pend.split != SVK_NOSPLIT) {
+			svk_pend.dirty[svk_pend.ndirty++] = sc;	/* what this draw may write, for the group's later fetch draws */
+		}
+		p = &svk_pend.d[svk_pend.n++];
+		p->pipe = d->pipeline;
+		p->layout = d->layout;
+		p->set = set;
+		p->app = d->app;
+		p->push_len = d->push != NULL && !d->app ? d->push_len : 0;
+		if (p->push_len) {
+			memcpy(p->push, d->push, p->push_len);
+		}
+		p->vbo_count = d->app ? 0 : d->vbo_count;
+		for (unsigned i = 0; i < p->vbo_count && i < 8; i++) {
+			p->vb[i] = d->vbo[i].buf;
+			p->vboff[i] = d->vbo[i].offset;
+		}
+		p->ibo = d->ibo;
+		p->ibo_off = d->ibo_offset;
+		p->index_type = d->index_type;
+		p->index_count = d->index_count;
+		p->vertex_count = d->vertex_count;
+		p->vp = vp;
+		p->sc = sc;
 	} else {
-	if (d->push != NULL && d->push_len > 0) {
-		vk->CmdPushConstants(cb, d->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-		    0, d->push_len, d->push);
+		vk->CmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+		smtl_log("%s: ca_draw recording (pipeline %p layout %p)", SWEET_VK_TAG, d->pipeline, d->layout);
+		vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipeline);
+		vk->CmdSetViewport(cb, 0, 1, &vp);
+		vk->CmdSetScissor(cb, 0, 1, &sc);
+		if (d->app) {	/* M6: no push constants, set 0, buffers through descriptors (no vertex input) */
+			vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 0, 1, &set, 0, NULL);
+		} else {
+		if (d->push != NULL && d->push_len > 0) {
+			vk->CmdPushConstants(cb, d->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			    0, d->push_len, d->push);
+		}
+		vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 1, 1, &set, 0, NULL);
+		}
+		for (unsigned i = 0; !d->app && i < d->vbo_count; i++) {
+			vb[i] = d->vbo[i].buf;
+			vboff[i] = d->vbo[i].offset;
+		}
+		if (d->vbo_count && !d->app) {
+			vk->CmdBindVertexBuffers(cb, 0, d->vbo_count, vb, vboff);
+		}
+		if (d->index_count) {
+			vk->CmdBindIndexBuffer(cb, d->ibo, d->ibo_offset, (VkIndexType)d->index_type);
+			vk->CmdDrawIndexed(cb, d->index_count, 1, 0, 0, 0);
+		} else {
+			vk->CmdDraw(cb, d->vertex_count, 1, 0, 0);
+		}
+		vk->CmdEndRenderPass(cb);
+		svk_pend_passes++;
+		svk_pend_draws++;
 	}
-	vk->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->layout, 1, 1, &set, 0, NULL);
-	}
-	for (unsigned i = 0; !d->app && i < d->vbo_count; i++) {
-		vb[i] = d->vbo[i].buf;
-		vboff[i] = d->vbo[i].offset;
-	}
-	if (d->vbo_count && !d->app) {
-		vk->CmdBindVertexBuffers(cb, 0, d->vbo_count, vb, vboff);
-	}
-	if (d->index_count) {
-		vk->CmdBindIndexBuffer(cb, d->ibo, d->ibo_offset, (VkIndexType)d->index_type);
-		vk->CmdDrawIndexed(cb, d->index_count, 1, 0, 0, 0);
-	} else {
-		vk->CmdDraw(cb, d->vertex_count, 1, 0, 0);
-	}
-	vk->CmdEndRenderPass(cb);
 	if (d->perf_cookie) {
 		(void)svk_ts_write(vk, cb, d->perf_cookie, 0);
 	}
@@ -4174,6 +4593,7 @@ int sweet_vk_tex_gen_mips(struct sweet_vk *vk, struct sweet_vk_tex *t)
 				svk_batch_draws = 0;
 				svk_ts_begin(vk, svk_batch_cb);
 			}
+			svk_pend_close();	/* the mip chain goes after the merged draws before it */
 			cb = svk_batch_cb;
 		}
 		if (cb != VK_NULL_HANDLE && !own) {
@@ -4252,6 +4672,7 @@ int sweet_vk_tex_blit_scaled(struct sweet_vk *vk, struct sweet_vk_tex *src, stru
 	svk_entry_fn = __func__;
 	if (svk_batch_cb != VK_NULL_HANDLE && svk_batch_vk == vk) {
 		/* the panel twin of a commit: recorded into the commit's open batch, in order after its draws (2026-12-26) */
+		svk_pend_close();
 		cb = svk_batch_cb;
 		sweet_vk_image_barrier(vk, cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		sweet_vk_image_barrier(vk, cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -4362,6 +4783,7 @@ svk_tex_upload_batched(struct sweet_vk *vk, struct sweet_vk_tex *t, const void *
 		memcpy((uint8_t *)svk_bstage.map + off + (VkDeviceSize)row * t->width * t->bpp,
 		    (const uint8_t *)pixels + (VkDeviceSize)row * bpr, (size_t)t->width * t->bpp);
 	}
+	svk_pend_close();	/* the upload goes after the merged draws before it */
 	cb = svk_batch_cb;
 	sweet_vk_image_barrier(vk, cb, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	region.bufferOffset = off;
@@ -4580,6 +5002,11 @@ void sweet_vk_settle(struct sweet_vk *vk)
 void sweet_vk_perf_take(struct sweet_vk_perf *out)
 {
 	svk_lock_keep();
+	svk_perf.rpasses = svk_pend_passes;
+	svk_perf.rdraws = svk_pend_draws;
+	svk_pend_passes = svk_pend_draws = 0;
+	memcpy(svk_perf.rwhy, svk_pend_why, sizeof(svk_pend_why));
+	memset(svk_pend_why, 0, sizeof(svk_pend_why));
 	*out = svk_perf;
 	memset(&svk_perf, 0, sizeof(svk_perf));
 	svk_unlock();

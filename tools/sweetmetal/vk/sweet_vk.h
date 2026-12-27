@@ -200,6 +200,8 @@ struct sweet_vk_perf {
 	unsigned long flush[6];	/* batch submits by cause: other entry point, cmd_begin, framebuffer, descriptor pool, fetch copy, pass end */
 	unsigned long batched;	/* draws that went out in those batches */
 	unsigned long batched_uploads;	/* texture uploads recorded into the open draw batch (no submit of their own) */
+	unsigned long rwhy[10];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped */
+	unsigned long rpasses, rdraws;	/* render passes begun for CA draws and the draws in them (merged passes, SMTL_VK_MERGE) */
 	/* submits by the entry point that caused them (a batch flushed by svk_lock counts for the entry point taking
 	 * the lock); names are static strings, NULL = unused slot */
 	const char *by_fn[12];

@@ -1547,7 +1547,26 @@ smtl_host_seconds(void)
 			/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
 			cd.var = 1;
 			cd.fetch = dr->fetch;
-			if (smtl_fetch_bounds(p, dr, &cd)) {
+			int have_bounds = smtl_fetch_bounds(p, dr, &cd);
+
+			if (dr->fetch && !have_bounds) {
+				/* a fetch draw without vertex bounds copies its whole scissor (often the whole target) */
+				static const void *seen[32];
+				static unsigned nseen;
+				unsigned k;
+
+				for (k = 0; k < nseen && seen[k] != (const void *)p; k++) {
+				}
+				if (k == nseen && nseen < 32) {
+					seen[nseen++] = p;
+					smtl_log("fetch without bounds: %s + %s, %lu vertices, scissor %lu,%lu %lux%lu of %ux%u",
+					    p->vertex_name != nil ? [p->vertex_name UTF8String] : "?",
+					    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+					    (unsigned long)(dr->index_count ? dr->index_count : dr->vertex_count), (unsigned long)dr->scissor[0],
+					    (unsigned long)dr->scissor[1], (unsigned long)dr->scissor[2], (unsigned long)dr->scissor[3],
+					    cd.target->width, cd.target->height);
+				}
+			} else if (have_bounds) {
 				/*
 				 * The scissor cut to the vertex bounds as well: CA sets a full-screen scissor for small quads, and
 				 * the render area (= scissor) decides which tiles the GPU loads and stores for the draw's own pass;
@@ -1972,6 +1991,22 @@ smtl_host_seconds(void)
  * mirrors). For the slow-animation work (2026-12-18): which part of a frame costs what.
  */
 static unsigned long smtl_perf_commits;
+/*
+ * Frame timing of asynchronous commits (2026-12-27): submit -> fence done (GPU incl. queueing), fence -> handlers done, and the
+ * gap between two commit starts. Run cycle-20261227T011940Z: 19 distinct frames/s in swipes with backboardd 40 ms busy and 26 ms
+ * GPU wait per 2 s, and no gain at a fixed 572 MHz (cycle-20261227T015047Z): where does a frame's time go?
+ */
+static volatile uint64_t smtl_ft_n, smtl_ft_gpu_ns, smtl_ft_gpu_max, smtl_ft_hd_ns, smtl_ft_hd_max, smtl_ft_gap_ns, smtl_ft_gap_max, smtl_ft_gap_n;
+static uint64_t smtl_ft_last_start;
+
+static void
+smtl_ft_max(volatile uint64_t *m, uint64_t v)
+{
+	uint64_t o = __atomic_load_n(m, __ATOMIC_RELAXED);
+
+	while (v > o && !__atomic_compare_exchange_n(m, &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
 static unsigned long long smtl_perf_commit_ns, smtl_perf_commit_max_ns, smtl_perf_t0;
 
 static unsigned long smtl_perf_flushes;
@@ -2376,9 +2411,26 @@ smtl_perf_commit(uint64_t ns)
 	    v.submit_max_ns / 1e6, v.uploads, v.upload_ns / 1e6, v.upload_bytes / 1048576.0, v.downloads,
 	    v.download_ns / 1e6, v.download_bytes / 1048576.0);
 	smtl_log("%s", line);
+	{
+		uint64_t n = __atomic_exchange_n(&smtl_ft_n, 0, __ATOMIC_RELAXED);
+		uint64_t g = __atomic_exchange_n(&smtl_ft_gpu_ns, 0, __ATOMIC_RELAXED), gm = __atomic_exchange_n(&smtl_ft_gpu_max, 0, __ATOMIC_RELAXED);
+		uint64_t h = __atomic_exchange_n(&smtl_ft_hd_ns, 0, __ATOMIC_RELAXED), hm = __atomic_exchange_n(&smtl_ft_hd_max, 0, __ATOMIC_RELAXED);
+		uint64_t gn = smtl_ft_gap_n, gp = smtl_ft_gap_ns, gpm = smtl_ft_gap_max;
+
+		smtl_ft_gap_n = smtl_ft_gap_ns = smtl_ft_gap_max = 0;
+		if (n != 0 && gn != 0) {
+			smtl_log("perf frames: %llu async commits: submit->fence avg %.1f max %.1f ms, fence->handlers avg %.1f max %.1f ms; "
+			    "commit start gap avg %.1f max %.1f ms", (unsigned long long)n, g / 1e6 / n, gm / 1e6, h / 1e6 / n, hm / 1e6,
+			    gp / 1e6 / gn, gpm / 1e6);
+		}
+	}
 	smtl_log("perf batches: %lu cache flushes %.1f ms; %lu draws in %lu submits; cause: entry %lu, begin %lu, "
-	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu; %lu uploads in the batch", smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
-	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads);
+	    "framebuffer %lu, pool %lu, fetch copy %lu, pass end %lu; %lu uploads in the batch; %lu draws in %lu render passes",
+	    smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
+	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads, v.rdraws, v.rpasses);
+	smtl_log("perf pass ends: target %lu, batch %lu, pass %lu, clear %lu, fetch %lu, target barrier %lu, reads target %lu, "
+	    "texture barrier %lu, other %lu; fetch draws grouped %lu", v.rwhy[0], v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5],
+	    v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9]);
 	{
 		char by[640];
 		size_t o = 0;
@@ -2460,6 +2512,16 @@ smtl_perf_commit(uint64_t ns)
 		}
 		smtl_commit_thread = self_port;
 		smtl_commit_start_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+		if (smtl_ft_last_start != 0 && smtl_commit_start_ns - smtl_ft_last_start < 1000000000ull) {	/* animation only: idle gaps are not frames */
+			uint64_t d = smtl_commit_start_ns - smtl_ft_last_start;
+
+			smtl_ft_gap_n++;
+			smtl_ft_gap_ns += d;
+			if (d > smtl_ft_gap_max) {
+				smtl_ft_gap_max = d;
+			}
+		}
+		smtl_ft_last_start = smtl_commit_start_ns;
 	}
 	smtl_memmark("commit enter");
 	sweet_vk_serialize(1);	/* the whole GPU part of a commit, against other threads' commits (see sweet_vk.c svk_lock) */
@@ -2575,11 +2637,25 @@ smtl_perf_commit(uint64_t ns)
 			[self runScheduled];
 		}
 		[self retain];
-		dispatch_async(smtl_complete_queue(), ^{
-			sweet_vk_wait_ticket(vk, ticket);	/* this commit's batch only, without holding the GPU lock */
-			[self finishCommit];
-			[self release];
-		});
+		{
+			uint64_t t_sub = perf_t0 != 0 ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+
+			dispatch_async(smtl_complete_queue(), ^{
+				sweet_vk_wait_ticket(vk, ticket);	/* this commit's batch only, without holding the GPU lock */
+				uint64_t t_f = t_sub != 0 ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+				[self finishCommit];
+				if (t_sub != 0) {
+					uint64_t t_h = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+
+					__atomic_add_fetch(&smtl_ft_n, 1, __ATOMIC_RELAXED);
+					__atomic_add_fetch(&smtl_ft_gpu_ns, t_f - t_sub, __ATOMIC_RELAXED);
+					__atomic_add_fetch(&smtl_ft_hd_ns, t_h - t_f, __ATOMIC_RELAXED);
+					smtl_ft_max(&smtl_ft_gpu_max, t_f - t_sub);
+					smtl_ft_max(&smtl_ft_hd_max, t_h - t_f);
+				}
+				[self release];
+			});
+		}
 		return;
 	}
 	if (vk != NULL && sweet_vk_flush(vk) != 0) {	/* passes left open in the batch (runCaPass) */
