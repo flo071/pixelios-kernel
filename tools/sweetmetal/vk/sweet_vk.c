@@ -3509,6 +3509,8 @@ struct svk_pdraw {
 	uint32_t index_count, vertex_count;
 	VkViewport vp;
 	VkRect2D sc;
+	int cover;			/* opaque cover rectangle (ca_draw cover_*), clipped to sc */
+	int32_t cx0, cy0, cx1, cy1;
 };
 /*
  * Fetch groups (2026-12-27): a framebuffer-fetch draw needs the target as it was just before it, copied into ca_shadow, so it
@@ -3607,6 +3609,82 @@ sweet_vk_dump_active(void)
 	return svk_dump_on();
 }
 
+/*
+ * Load skip (2026-12-27, SMTL_LOAD_SKIP=0 = off): a merged pass whose first draw is an opaque cover of the whole render
+ * area need not load the target there: it begins with a compatible render pass whose loadOp is DONT_CARE. A full-target pass
+ * loads 11 MB (SMTL_PASS_TIME: 1.2-2.7 ms each); CA starts the home screen and the display composite with such draws.
+ */
+static unsigned long svk_load_skips;
+static unsigned long long svk_load_skip_px;
+static struct { VkRenderPass load, dc; } svk_dc[16];
+static unsigned svk_dc_n;
+
+static int
+svk_load_skip_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_LOAD_SKIP");
+
+		on = e == NULL || *e != '0';
+	}
+	return on;
+}
+
+/* the DONT_CARE twin of a CA render pass (same attachment and subpass, so compatible), or VK_NULL_HANDLE */
+static VkRenderPass
+svk_pass_dontcare(struct sweet_vk *vk, VkRenderPass load)
+{
+	VkAttachmentDescription att = { 0 };
+	VkAttachmentReference ref = { 0 };
+	VkSubpassDescription sub = { 0 };
+	VkRenderPassCreateInfo rpci = { 0 };
+	VkRenderPass dc = VK_NULL_HANDLE;
+	int fmt = -1;
+
+	for (unsigned i = 0; i < svk_dc_n; i++) {
+		if (svk_dc[i].load == load) {
+			return svk_dc[i].dc;
+		}
+	}
+	for (unsigned i = svk_pass_formats; i-- > 0; ) {
+		if (svk_pass_format[i].pass == load) {
+			fmt = svk_pass_format[i].format;
+			break;
+		}
+	}
+	if (fmt < 0 || svk_dc_n >= sizeof(svk_dc) / sizeof(svk_dc[0])) {
+		return VK_NULL_HANDLE;
+	}
+	att.format = (VkFormat)fmt;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	ref.attachment = 0;
+	ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sub.colorAttachmentCount = 1;
+	sub.pColorAttachments = &ref;
+	rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpci.attachmentCount = 1;
+	rpci.pAttachments = &att;
+	rpci.subpassCount = 1;
+	rpci.pSubpasses = &sub;
+	if (vk->CreateRenderPass(vk->dev, &rpci, NULL, &dc) != VK_SUCCESS) {
+		dc = VK_NULL_HANDLE;
+	}
+	svk_dc[svk_dc_n].load = load;
+	svk_dc[svk_dc_n].dc = dc;
+	svk_dc_n++;
+	smtl_log("%s: load skip pass for format %d: %p", SWEET_VK_TAG, fmt, (void *)dc);
+	return dc;
+}
+
 /* draws [from, to) of the open merged pass as one render pass over the union of their scissors */
 static void
 svk_pend_emit(unsigned from, unsigned to)
@@ -3637,6 +3715,16 @@ svk_pend_emit(unsigned from, unsigned to)
 	rpbi.renderArea.extent.height = (uint32_t)(y1 - y0);
 	rpbi.clearValueCount = 1;
 	rpbi.pClearValues = &cv;	/* not used: only loading passes are merged */
+	if (svk_load_skip_on() && svk_pend.d[from].cover && svk_pend.d[from].cx0 <= x0 && svk_pend.d[from].cy0 <= y0 &&
+	    svk_pend.d[from].cx1 >= x1 && svk_pend.d[from].cy1 >= y1) {
+		VkRenderPass dc = svk_pass_dontcare(vk, svk_pend.pass);
+
+		if (dc != VK_NULL_HANDLE) {
+			rpbi.renderPass = dc;
+			svk_load_skips++;
+			svk_load_skip_px += (unsigned long long)(x1 - x0) * (unsigned long long)(y1 - y0);
+		}
+	}
 	vk->CmdBeginRenderPass(svk_pend.cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 	for (unsigned i = from; i < to; i++) {
 		struct svk_pdraw *p = &svk_pend.d[i];
@@ -4402,6 +4490,16 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			svk_pend.dirty[svk_pend.ndirty++] = sc;	/* what this draw may write, for the group's later fetch draws */
 		}
 		p = &svk_pend.d[svk_pend.n++];
+		p->cover = 0;
+		if (d->cover) {
+			int64_t sx1 = (int64_t)sc.offset.x + sc.extent.width, sy1 = (int64_t)sc.offset.y + sc.extent.height;
+
+			p->cx0 = (int32_t)(d->cover_x0 > (uint32_t)sc.offset.x ? d->cover_x0 : (uint32_t)sc.offset.x);
+			p->cy0 = (int32_t)(d->cover_y0 > (uint32_t)sc.offset.y ? d->cover_y0 : (uint32_t)sc.offset.y);
+			p->cx1 = (int32_t)(d->cover_x1 < sx1 ? d->cover_x1 : sx1);
+			p->cy1 = (int32_t)(d->cover_y1 < sy1 ? d->cover_y1 : sy1);
+			p->cover = p->cx1 > p->cx0 && p->cy1 > p->cy0;
+		}
 		p->pipe = d->pipeline;
 		p->layout = d->layout;
 		p->set = set;
@@ -5441,6 +5539,10 @@ void sweet_vk_perf_take(struct sweet_vk_perf *out)
 	svk_lock_keep();
 	svk_perf.tile_bytes = svk_tile_bytes;
 	svk_tile_bytes = 0;
+	svk_perf.load_skips = svk_load_skips;
+	svk_perf.load_skip_px = svk_load_skip_px;
+	svk_load_skips = 0;
+	svk_load_skip_px = 0;
 	for (unsigned b = 0; b < SVK_PT_BUCKETS; b++) {
 		svk_perf.pt_n[b] = svk_pt_n[b];
 		svk_perf.pt_ns[b] = svk_pt_ns[b];

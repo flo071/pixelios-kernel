@@ -219,6 +219,8 @@ struct sweet_vk_perf {
 	unsigned long long tile_bytes;	/* copied between tiled images and their surfaces (sweet_vk_tex_tile_xfer) */
 	unsigned long rwhy[11];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped, [10] side passes */
 	unsigned long rpasses, rdraws;	/* render passes begun for CA draws and the draws in them (merged passes, SMTL_VK_MERGE) */
+	unsigned long load_skips;	/* merged passes begun without loading their target (SMTL_LOAD_SKIP) */
+	unsigned long long load_skip_px;	/* their render area */
 	unsigned long pt_n[5];		/* SMTL_PASS_TIME: merged passes by render area bucket, their GPU time and area */
 	unsigned long long pt_ns[5], pt_px[5];
 	/* submits by the entry point that caused them (a batch flushed by svk_lock counts for the entry point taking
@@ -310,6 +312,10 @@ struct ca_draw {
 	/* framebuffer fetch: the part of the target the draw can cover (its vertices' bounding box); fetch_w 0 = the
 	 * whole scissor. Only that part is copied into the fetch shadow before the draw. */
 	uint32_t fetch_x, fetch_y, fetch_w, fetch_h;
+	/* opaque cover: the draw writes every pixel of [cover_x0, cover_x1) x [cover_y0, cover_y1) without blending and its
+	 * shader never discards (SweetMetal.m smtl_cover_test); a merged pass it starts and covers skips its load */
+	int cover;
+	uint32_t cover_x0, cover_y0, cover_x1, cover_y1;
 };
 /*
  * SMTL_PERF_GPU: cb(cookie, draw_ns, copy_ns) for each timed draw once its batch has run. draw_ns = GPU timestamp

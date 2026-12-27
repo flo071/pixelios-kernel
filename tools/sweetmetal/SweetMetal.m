@@ -1036,6 +1036,63 @@ smtl_var_frag(struct sweet_vk *vk, const struct ca_var_entry *var, unsigned *siz
 }
 
 /*
+ * Opaque cover (sweet_vk.c svk_pend_emit, SMTL_LOAD_SKIP): a draw without blending (CA's fragment variants never discard: none of the
+ * 90 translated ones has OpKill / OpTerminateInvocation / OpDemoteToHelperInvocation) whose vertices form one axis-aligned
+ * rectangle as two triangles that share a diagonal writes every pixel whose centre lies inside it. A 4-vertex strip
+ * (0 1 2, 1 2 3) or a 6-vertex list (0 1 2, 3 4 5) only; each vertex must sit on a corner of the bounding box (0.01 px).
+ */
+static void
+smtl_cover_test(struct ca_draw *cd, unsigned n, const float *qx, const float *qy, float x0, float y0, float x1, float y1,
+    uint32_t tw, uint32_t th)
+{
+	static const unsigned strip[6] = { 0, 1, 2, 1, 2, 3 }, list[6] = { 0, 1, 2, 3, 4, 5 };
+	const unsigned *tri = n == 4 && cd->topology == 4 ? strip : n == 6 && cd->topology == 3 ? list : NULL;
+	unsigned corner[6], miss[2];
+	float cx0, cy0, cx1, cy1;
+
+	if (tri == NULL || !(x1 - x0 >= 1.0f) || !(y1 - y0 >= 1.0f)) {
+		return;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		int ox = fabsf(qx[i] - x0) < 0.01f ? 0 : fabsf(qx[i] - x1) < 0.01f ? 1 : -1;
+		int oy = fabsf(qy[i] - y0) < 0.01f ? 0 : fabsf(qy[i] - y1) < 0.01f ? 1 : -1;
+
+		if (ox < 0 || oy < 0) {
+			return;
+		}
+		corner[i] = (unsigned)ox | (unsigned)oy << 1;
+	}
+	for (unsigned t = 0; t < 2; t++) {
+		unsigned a = corner[tri[3 * t]], b = corner[tri[3 * t + 1]], c = corner[tri[3 * t + 2]];
+
+		if (a == b || b == c || a == c) {
+			return;
+		}
+		miss[t] = 6 - a - b - c;	/* corners 0..3 sum to 6 */
+	}
+	if ((miss[0] ^ miss[1]) != 3) {	/* the two missing corners must be opposite: the triangles share a diagonal */
+		return;
+	}
+	/* pixel i is drawn when x0 <= i + 0.5 < x1: i in [ceil(x0 - 0.5), ceil(x1 - 0.5)); 0.01 px inwards for rounding */
+	cx0 = ceilf(x0 - 0.49f);
+	cy0 = ceilf(y0 - 0.49f);
+	cx1 = ceilf(x1 - 0.51f);
+	cy1 = ceilf(y1 - 0.51f);
+	cx0 = cx0 < 0 ? 0 : cx0;
+	cy0 = cy0 < 0 ? 0 : cy0;
+	cx1 = cx1 > (float)tw ? (float)tw : cx1;
+	cy1 = cy1 > (float)th ? (float)th : cy1;
+	if (!(cx1 > cx0) || !(cy1 > cy0)) {
+		return;
+	}
+	cd->cover = 1;
+	cd->cover_x0 = (uint32_t)cx0;
+	cd->cover_y0 = (uint32_t)cy0;
+	cd->cover_x1 = (uint32_t)cx1;
+	cd->cover_y1 = (uint32_t)cy1;
+}
+
+/*
  * Vertex bounds (the framebuffer fetch copy and, since the scissor cut, every CA draw's render area): the target
  * rectangle a CA fixed_vert draw can cover, from its vertices on the CPU. CA's fixed_vert_* take a float4 (or float2) pixel position at location 0 and a float4x4 (column-major) in vertex
  * buffer field 2 that maps it to clip space (vdump, run cycle-20261218T145630Z: 2/1125, -2/2436, -1, 1 for a
@@ -1051,8 +1108,10 @@ smtl_fetch_bounds(SweetMTLRenderPipeline *p, const struct smtl_draw *dr, struct 
 	SweetMTLBuffer *vbuf, *ibuf = nil;
 	unsigned stride, n;
 	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+	float qx[6], qy[6];	/* the pixel positions of a quad's vertices, for the opaque cover test */
 	uint32_t tw, th;
 
+	cd->cover = 0;
 	if (on < 0) {
 		const char *e = getenv("SMTL_FETCH_BOUNDS");
 
@@ -1121,10 +1180,17 @@ smtl_fetch_bounds(SweetMTLRenderPipeline *p, const struct smtl_draw *dr, struct 
 			x1 = px > x1 ? px : x1;
 			y0 = py < y0 ? py : y0;
 			y1 = py > y1 ? py : y1;
+			if (i < 6) {
+				qx[i] = px;
+				qy[i] = py;
+			}
 		}
 	}
 	tw = cd->target->width >> cd->target_level;
 	th = cd->target->height >> cd->target_level;
+	if (p->blend == 0) {
+		smtl_cover_test(cd, n, qx, qy, x0, y0, x1, y1, tw, th);
+	}
 	/* 2 pixels of margin for rasterisation rounding; then clamp to the target */
 	x0 -= 2.0f;
 	y0 -= 2.0f;
@@ -2732,9 +2798,9 @@ smtl_perf_commit(uint64_t ns)
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads, v.rdraws, v.rpasses);
 	smtl_log("perf pass ends: target %lu, batch %lu, pass %lu, clear %lu, fetch %lu, target barrier %lu, reads target %lu, "
 	    "texture barrier %lu, other %lu; fetch draws grouped %lu, side passes %lu; tiled surface copies %.1f MB, "
-	    "left out %lu, late %lu", v.rwhy[0],
+	    "left out %lu, late %lu; passes without load %lu (%.1f Mpx)", v.rwhy[0],
 	    v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5], v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9], v.rwhy[10],
-	    v.tile_bytes / 1e6, smtl_tile_lazy_skips, smtl_tile_lazy_late);
+	    v.tile_bytes / 1e6, smtl_tile_lazy_skips, smtl_tile_lazy_late, v.load_skips, v.load_skip_px / 1e6);
 	smtl_tile_lazy_skips = smtl_tile_lazy_late = 0;
 	smtl_abl_report();
 	if (v.pt_n[0] + v.pt_n[1] + v.pt_n[2] + v.pt_n[3] + v.pt_n[4]) {
