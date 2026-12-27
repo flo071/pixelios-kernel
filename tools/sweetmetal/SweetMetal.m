@@ -136,6 +136,26 @@ smtl_tile_on(void)
 	return on;
 }
 
+/*
+ * SMTL_TILE_LAZY=0: copy every tiled display surface back to its IOSurface at each commit again. Default: a surface that has a
+ * panel twin is not copied back, because the twin is scaled from the tiled image and the kernel shows the twin; what changed
+ * stays recorded and goes to the surface when something does read it (CPU access, eviction, the twin dropped or turned off).
+ * Swipes copied ~11 MB per frame (run cycle-20261227T064533Z: 680 MB per 2 s at 32 commits/s).
+ */
+static int
+smtl_tile_lazy_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_TILE_LAZY");
+
+		on = e == NULL || e[0] != '0';
+	}
+	return on;
+}
+static unsigned long smtl_tile_lazy_skips, smtl_tile_lazy_late;	/* perf: copies left out at commit; late copies (CPU read, twin gone) */
+
 /* M6 memory witness (FitnessWidget's 30 MB jetsam limit): footprint and malloc use at a named point, first 80 calls */
 static void
 smtl_memmark(const char *where)
@@ -2494,9 +2514,11 @@ smtl_perf_commit(uint64_t ns)
 	    smtl_perf_flushes, smtl_perf_flush_ns / 1e6, v.batched, v.flush[0] + v.flush[1] + v.flush[2] + v.flush[3] + v.flush[4] +
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads, v.rdraws, v.rpasses);
 	smtl_log("perf pass ends: target %lu, batch %lu, pass %lu, clear %lu, fetch %lu, target barrier %lu, reads target %lu, "
-	    "texture barrier %lu, other %lu; fetch draws grouped %lu, side passes %lu; tiled surface copies %.1f MB", v.rwhy[0],
+	    "texture barrier %lu, other %lu; fetch draws grouped %lu, side passes %lu; tiled surface copies %.1f MB, "
+	    "left out %lu, late %lu", v.rwhy[0],
 	    v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5], v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9], v.rwhy[10],
-	    v.tile_bytes / 1e6);
+	    v.tile_bytes / 1e6, smtl_tile_lazy_skips, smtl_tile_lazy_late);
+	smtl_tile_lazy_skips = smtl_tile_lazy_late = 0;
 	{
 		char by[640];
 		size_t o = 0;
@@ -4181,6 +4203,16 @@ static unsigned long long smtl_evict_idle(struct sweet_vk *vk, unsigned long lon
 /* Before the CPU reads or partly writes `pixels`: fetch what the GPU drew since the last read-back. */
 - (void)syncCpu
 {
+	if (gpu_ready && gpu_direct && gpu.tiled && tile_x0 < tile_x1 && tile_y0 < tile_y1) {
+		/* the CPU reads the surface: what only the tiled image holds goes there first (left out at commit, smtl_tile_flush) */
+		struct sweet_vk *vk = sweet_device_vk(dev);
+
+		if (vk != NULL) {
+			smtl_tile_push(vk, self);
+			(void)sweet_vk_flush(vk);
+			smtl_tile_lazy_late++;
+		}
+	}
 	if (cpu_stale) {
 		[self syncFromGpu];
 		cpu_stale = 0;
@@ -4343,12 +4375,39 @@ static unsigned smtl_twin_next, smtl_twin_refused[64], smtl_twin_nref;	/* refuse
 static SweetMTLTexture *smtl_twin_pending[SMTL_TWINS];
 static unsigned smtl_twin_npending;
 
+/* a display surface whose panel twin is registered with the kernel: the panel shows the twin, not the surface */
+static int
+smtl_twin_has(SweetMTLTexture *t)
+{
+	if (smtl_twin_state != 1 || t->surface_id == 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < SMTL_TWINS; i++) {
+		if (smtl_twin[i].disp == t->surface_id && smtl_twin[i].src == t) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* a twin goes away: the kernel shows the surface itself again, so it gets what only the tiled image holds */
+static void
+smtl_twin_late_push(SweetMTLTexture *t)
+{
+	if (t != nil && t->gpu_ready && t->gpu.tiled && t->tile_x0 < t->tile_x1 && t->tile_y0 < t->tile_y1) {
+		smtl_tile_push(sweet_device_vk(t->dev), t);
+		smtl_tile_lazy_late++;
+	}
+}
+
 static void
 smtl_twin_off(const char *why, int e)
 {
 	for (unsigned i = 0; i < SMTL_TWINS; i++) {	/* the kernel must not keep copying twins nobody refreshes */
 		if (smtl_twin[i].disp != 0) {
 			uint64_t in[2] = { smtl_twin[i].disp, 0 };
+
+			smtl_twin_late_push(smtl_twin[i].src);
 
 			(void)IOConnectCallMethod(smtl_twin_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
 			smtl_twin[i].disp = 0;	/* the GPU image and IOSurface stay: cheaper than a racy teardown */
@@ -4468,13 +4527,19 @@ smtl_tile_note(id tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 	}
 }
 
+static int smtl_twin_has(SweetMTLTexture *t);
+
 static void
 smtl_tile_flush(struct sweet_vk *vk)
 {
 	for (unsigned i = 0; i < smtl_tile_npending; i++) {
 		SweetMTLTexture *t = smtl_tile_pending[i];
 
-		smtl_tile_push(vk, t);
+		if (smtl_tile_lazy_on() && smtl_twin_has(t)) {
+			smtl_tile_lazy_skips++;	/* the rectangle stays recorded; the twin is scaled from the tiled image */
+		} else {
+			smtl_tile_push(vk, t);
+		}
 		t->tile_listed = 0;
 		[t release];
 	}
@@ -4504,6 +4569,7 @@ smtl_twin_for(struct sweet_vk *vk, SweetMTLTexture *t)
 	}
 	if (tw == NULL) {	/* CA made new display surfaces: drop the oldest pair, the kernel's side first */
 		tw = &smtl_twin[smtl_twin_next++ % SMTL_TWINS];
+		smtl_twin_late_push(tw->src);
 		in[0] = tw->disp;
 		in[1] = 0;
 		(void)IOConnectCallMethod(smtl_twin_conn, 121, in, 2, NULL, 0, NULL, NULL, NULL, NULL);
