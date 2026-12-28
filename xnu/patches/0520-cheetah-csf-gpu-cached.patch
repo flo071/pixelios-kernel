@@ -1,0 +1,128 @@
+cheetah: CSF user mappings cached in the GPU L2 (boot-arg sweetcsfcached=1, default off)
+
+Every user page of the Mali CSF client was mapped with MEMATTR index 5 (non-cacheable), so texture fetches,
+render-target tile loads/stores and register spills went past the GPU L2: single CA draws of a few hundred
+instructions took 17..47 ms at G3D 400 MHz (SweetMetal SMTL_PERF_DRAWS, runs cycle-20261219T075506Z and
+T080324Z). With sweetcsfcached=1 sweet_csf_vm_map adds FW_S_CACHED (index 0, IMPL_DEF, the policy of the firmware's
+cached sections) to user mappings, as Linux panthor does by default (IOMMU_CACHE unless MAP_UNCACHED). Coherency rests
+on the flushes already in place: FLUSH_CACHE2 clean+invalidate at the start of every job (cs_job) and PanVK's L2/LSC
+clean at the end of every command buffer. Writes only GPU page-table entries the driver already writes; no register,
+no firmware change. With caching on, a host cache flush (GPU_CMD_FLUSH_ALL) precedes every submit doorbell (iTensor does the same). Cached pages are outer shareable (PTE_SH_OS, new FW_S_OSH; finding of the iTensor Pixel 9 Pro port). Mappings the client asks to keep uncached (new flag SWEET_CSF_MAP_UC, from DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED via sweet_drm_csf) stay non-cacheable. Unreviewed: local wip only (rule 8).
+--- a/bsd/dev/gpufw.h
++++ b/bsd/dev/gpufw.h
+@@ -28,6 +28,7 @@
+ #define FW_S_CACHE_MASK		(3u << 3)
+ #define FW_S_CACHED		(1u << 3)
+ #define FW_S_PROT		(1u << 5)
++#define FW_S_OSH		(1u << 6)	/* user mappings only (patch 0520): outer shareable, never a firmware section flag */
+ #define FW_S_SHARED		(1u << 30)
+ #define FW_S_ZERO		(1u << 31)
+ #define FW_S_SUPPORTED		(FW_S_RD | FW_S_WR | FW_S_EX | FW_S_CACHE_MASK | FW_S_PROT | FW_S_SHARED | FW_S_ZERO)
+@@ -47,6 +48,7 @@
+ #define PTE_RO			(3ull << 6)	/* ENTRY_ACCESS_RO */
+ #define PTE_AF			(1ull << 10)	/* ENTRY_ACCESS_BIT */
+ #define PTE_NX			(1ull << 54)	/* ENTRY_NX_BIT */
++#define PTE_SH_OS		(2ull << 8)	/* outer shareable: Linux io-pgtable-arm ARM_LPAE_PTE_SH_OS */
+ #define MEMATTR_IDX_CACHED	0u		/* KBASE_MEMATTR_INDEX_IMPL_DEF_CACHE_POLICY */
+ #define MEMATTR_IDX_NC		5u		/* KBASE_MEMATTR_INDEX_NON_CACHEABLE */
+ 
+@@ -182,6 +184,8 @@
+ 		e |= PTE_RO;
+ 	if (!(flags & FW_S_EX))
+ 		e |= PTE_NX;
++	if (flags & FW_S_OSH)
++		e |= PTE_SH_OS;
+ 	return e;
+ }
+ 
+--- a/bsd/dev/sweet_mali_csf.h
++++ b/bsd/dev/sweet_mali_csf.h
+@@ -11,6 +11,7 @@
+ #define SWEET_CSF_MAP_RD	(1u << 0)
+ #define SWEET_CSF_MAP_WR	(1u << 1)
+ #define SWEET_CSF_MAP_EX	(1u << 2)
++#define SWEET_CSF_MAP_UC	(1u << 3)	/* keep this mapping out of the GPU L2 (DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED; patch 0520) */
+ #define SWEET_CSF_VA_LIMIT	0xFFFF00000000ull	/* user VAs below this (the core keeps rings + sync objects above) */
+ 
+ struct sweet_csf_info {
+--- a/bsd/dev/sweet_mali_csf.c
++++ b/bsd/dev/sweet_mali_csf.c
+@@ -484,6 +484,7 @@
+ static unsigned csf_glb_idle_acks;	/* GLB_IDLE events acknowledged (csf_service_csgs) */
+ static unsigned csf_csg_events, csf_kicks;	/* CSG events serviced, 20 ms kicks (csf_wait) */
+ static unsigned csf_host_flushes;	/* d3 diagnostics: host cache flushes and when the last one ran (kick line) */
++static int csf_gpu_cached;		/* boot-arg sweetcsfcached=1: user mappings cached in the GPU's L2 (patch 0520) */
+ static int csf_loud;			/* boot-arg sweetcsfloud=1: one line per real wait (start/done) and all CS slots in a stuck dump */
+ static uint64_t csf_host_flush_at;
+ 
+@@ -1037,6 +1038,15 @@
+ 		sh_wr64(blk + G_RING + c * 0x2000 + pos + 8 * i, w[i]);
+ 	}
+ 	cs->insert += CS_JOB_WORDS * 8;
++	/*
++	 * Cached user mappings (patch 0520): a host cache flush before the doorbell, as the iTensor Pixel 9 Pro port does before every
++	 * wake (appmeloncreator/iTensor kernel branch, drivers/board/zuma_mali.c CMD_FLUSH_L2_LSC 0x23304: it also invalidates the command
++	 * stream's own fetches). The FLUSH_CACHE2 at the head of cs_job runs only after the CS has fetched; without this the CS ran stale
++	 * lines of a reused command-stream slab: CS_INSTR_INVALID (fatal 0x3549) after ~2 min of swipes, run cycle-20261219T095847Z.
++	 */
++	if (csf_gpu_cached) {
++		(void)csf_gpu_flush();
++	}
+ 	__builtin_arm_dmb(0x3);
+ 	sh_wr64(blk + G_IO_IN + c * 0x40, cs->insert);
+ 	__builtin_arm_dmb(0x3);
+@@ -1533,6 +1543,30 @@
+ 	uint32_t f = ((flags & SWEET_CSF_MAP_RD) ? FW_S_RD : 0) | ((flags & SWEET_CSF_MAP_WR) ? FW_S_WR : 0) | ((flags & SWEET_CSF_MAP_EX) ? FW_S_EX : 0);
+ 	int rc;
+ 
++	/*
++	 * Patch 0520: every user page was mapped non-cacheable (MEMATTR index 5), so every texture fetch, render-target load/store and
++	 * register spill of a shader went past the GPU's L2 to DRAM: SweetMetal measured 17..47 ms for single CA draws of a few hundred
++	 * instructions on G3D 400 MHz (SMTL_PERF_DRAWS, runs cycle-20261219T075506Z / T080324Z). Linux maps user memory cached in the GPU by
++	 * default (panthor_vm_map_pages: IOMMU_CACHE unless DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED) on non-coherent systems too; correctness rests
++	 * on the same two flushes this driver already has: every job starts with FLUSH_CACHE2 clean+invalidate of L2/LSC (cs_job, panthor
++	 * prepare_job_instrs), and PanVK ends every command buffer with an L2/LSC clean (panvk_vX_cmd_buffer.c finish_cs). Index 0 is the
++	 * IMPL_DEF policy the firmware's own cached sections already use (fw_pte, FW_S_CACHED). Default off: boot-arg sweetcsfcached=1.
++	 */
++	/*
++	 * ... except what the client asks to keep uncached (SWEET_CSF_MAP_UC = DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED): PanVK's rw_nc pool holds
++	 * sync objects and queue contexts that the CPU and the CS poll while a job runs, between the job-start flushes. Caching those too hung
++	 * the first run (cycle-20261219T083140Z: CS 0/1 blocked on a sync wait for good, 168 stuck reports).
++	 */
++	/*
++	 * Cached pages are outer shareable, as Linux's io-pgtable maps a Mali's pages: Mali's inner domain is the GPU's own cores,
++	 * and non-shareable cached memory is not coherent among them -- the tiler reads stale what the shader cores wrote (the
++	 * iTensor Pixel 9 Pro port found this on a Mali-G715: appmeloncreator/iTensor kernel branch, drivers/board/zuma_mali.c,
++	 * PTE_SH_OS). Without it caching hung the CS and drew garbage here (runs cycle-20261219T084833Z / T090152Z).
++	 */
++	if (csf_gpu_cached && pa4k != NULL && !(flags & SWEET_CSF_MAP_UC)) {
++		f |= FW_S_CACHED | FW_S_OSH;
++	}
++
+ 	if (vm == NULL || vm < csf_vms || vm >= csf_vms + CORE_VMS || !vm->used || n4k == 0 || (va & 0xFFF) ||
+ 	    va + (uint64_t)n4k * FW_PG > SWEET_CSF_VA_LIMIT || va + (uint64_t)n4k * FW_PG < va || (pa4k != NULL && f == 0)) {
+ 		return EINVAL;
+@@ -1779,6 +1813,11 @@
+ 		int loud = 0;
+ 
+ 		csf_loud = PE_parse_boot_argn("sweetcsfloud", &loud, sizeof(loud)) && loud != 0;
++		loud = 0;
++		csf_gpu_cached = PE_parse_boot_argn("sweetcsfcached", &loud, sizeof(loud)) && loud != 0;
++		if (csf_gpu_cached) {
++			printf("SWEET CSF: user mappings cached in the GPU L2 (sweetcsfcached=1, patch 0520)\n");
++		}
+ 	}
+ 	if (!PE_parse_boot_argn("sweetcsf", &on, sizeof(on)) || on < 1 || on > 4) {
+ 		printf("SWEET CSF: off (boot-arg sweetcsf=1 boots the Mali-G710 firmware), zero writes\n");
+--- a/iokit/Kernel/arm/SweetMaliCSF.cpp
++++ b/iokit/Kernel/arm/SweetMaliCSF.cpp
+@@ -349,7 +349,8 @@
+ 	int e;
+ 
+ 	if (h == 0 || h > CSF_MAX_BOS || fBo[h - 1].md == NULL || ((off | va | size) & 0xFFF) || size == 0 || off + size > fBo[h - 1].len ||
+-	    off + size < off || va + size > SWEET_CSF_VA_LIMIT || va + size < va || (flags & ~(SWEET_CSF_MAP_RD | SWEET_CSF_MAP_WR | SWEET_CSF_MAP_EX)) || flags == 0) {
++	    off + size < off || va + size > SWEET_CSF_VA_LIMIT || va + size < va || (flags & ~(SWEET_CSF_MAP_RD | SWEET_CSF_MAP_WR | SWEET_CSF_MAP_EX | SWEET_CSF_MAP_UC)) ||
++	    (flags & ~SWEET_CSF_MAP_UC) == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	for (unsigned i = 0; i < CSF_MAX_BINDS; i++) {
