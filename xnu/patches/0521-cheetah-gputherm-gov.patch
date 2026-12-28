@@ -1,0 +1,645 @@
+SWEET GTHERM / GPUGOV (patch 0521): SoC temperatures over the APM and an opt-in GPU clock governor with a thermal guard. New bsd/dev/sweet_gputherm.c: a kernel thread reads the 7 TMU zones (BIG MID LITTLE G3D ISP TPU AUR) with TMU_IPC_READ_TEMP on ACPM channel 9 every sweetgputherm_ms (default 2000) and G3D's clock with DVFS FREQ_GET on channel 1; logs SWEET GTHERM lines every 10 s and on a G3D change of 3 C (observed ca99, 2026-12-19: G3D 60-68 C, peak 77 C at 572 MHz under scripted swipes). Boot-arg sweetgpugov=1 (default off): utilisation sampled every 10 ms from sweet_csf_seq_peek (patch 0447), level picked every 100 ms (>=50 % busy: top; <25 % for 1 s: one down). Levels (G3D/G3DL2 MHz): 762/996 and 701/885 = stock DT gpu_dvfs_table_v2 rows 1-2 (gpu_dvfs_max_freq 900000; user OK 2026-12-19 for clocks above 572 under the guard), boot pin 572/603, 471/603, 400/603, 302/470; sweetgpugov_top=N (0..2) caps the highest level. DVFS FREQ_REQ per change (G3DL2 first going up, G3D first going down), every rate checked against the table; thermal cap with HOT = sweetgpugov_hot (50..90, default 85): >=HOT one level down per 2 s, >=HOT+10 lowest at once, <=HOT-7 one up per 4 s. Sources: google-modules/soc/gs 057ab18a exynos_acpm_tmu.c/.h, captured cheetah DT (acpm_tmu channel 9, zone ids, thermal-zones/G3D trips, mali gpu_dvfs_table_v2), soc.json acpm.dvfs, shim/acpm.c dvfs words. sweet_acpm.h gains sacpm_xfer4, the 4-word form of the existing queue transaction. Writes: ACPM queue words of channels 9 and 1; with sweetgpugov=1 also G3D/G3DL2 FREQ_REQ (clock changes within the ceilings). Hardware-writing, unreviewed: local wip only. Boot-arg sweetgputherm=0 off. Touch boost (2026-12-19 evening): for sweetgpugov_boost_ms (default 1500, 0 = off) after a finger-down (sweet_touch_down_ns, SweetHID.cpp) the level is held at the cap, so a swipe after an idle spell does not start at 302 MHz; the GPUGOV line gains boosts.
+diff --git a/bsd/dev/sweet_acpm.h b/bsd/dev/sweet_acpm.h
+index d44d89f..e44af60 100644
+--- a/bsd/dev/sweet_acpm.h
++++ b/bsd/dev/sweet_acpm.h
+@@ -230,6 +230,92 @@ sacpm_pmic_read(const struct sacpm_cfg *c, const struct sacpm_io *io, uint32_t *
+ 	return SACPM_OK;
+ }
+ 
++/*
++ * One request of 4 words on the configured channel, waiting for its reply (patch 0521). w[0] bits 16..21 are replaced by the 6-bit
++ * sequence number, the way acpm_ipc.c acpm_ipc_send_data sets it (:756). rep gets the 4 reply words; the caller judges their
++ * meaning (TMU: exynos_acpm_tmu.h tmu_ipc_response; DVFS: acpm_dvfs.c). Same queue protocol and the same writes as
++ * sacpm_pmic_read: request slot, request front, doorbell bit, reply rear, INTCR0 bit. The channel's descriptor must validate
++ * (16-byte elements), both queues must be empty, and the reply must carry our sequence number and be the only one queued.
++ */
++static inline int
++sacpm_xfer4(const struct sacpm_cfg *c, const struct sacpm_io *io, uint32_t *seq, const uint32_t w_in[4], uint32_t rep[4],
++    int *published)
++{
++	struct sacpm_chan h;
++	uint32_t s, nf, slot, w[4], sf = 0, sr = 0, cnt, i;
++	uint64_t t0, lim;
++	unsigned polls = 0;
++	int e;
++
++	if (published) {
++		*published = 0;
++	}
++	if (!io->tick_hz) {
++		return SACPM_E_ARG;
++	}
++	e = sacpm_describe(c, io, &h);
++	if (e) {
++		return e;
++	}
++	if (h.rf != h.rr || h.sf != h.sr) {
++		return SACPM_E_BUSY;
++	}
++	nf = (h.rf + 1u) % h.qlen;
++	if ((h.rf + 2u) % h.qlen == h.sf || nf == h.rr) {
++		return SACPM_E_BUSY;
++	}
++	s = *seq % 63u + 1u;
++	*seq = s;
++	w[0] = (w_in[0] & ~(0x3fu << 16)) | (s << 16);
++	w[1] = w_in[1];
++	w[2] = w_in[2];
++	w[3] = w_in[3];
++	slot = h.req_base + SACPM_ELEM_BYTES * h.rf;
++	for (i = 0; i < 4; i++) {
++		if (!io->wr(io->ctx, SACPM_SRAM, slot + 4u * i, w[i])) {
++			return SACPM_E_FAULT;
++		}
++	}
++	if (!io->wr(io->ctx, SACPM_SRAM, h.req_front, nf)) {
++		return SACPM_E_FAULT;
++	}
++	if (published) {
++		*published = 1;
++	}
++	t0 = io->ticks(io->ctx);
++	if (!io->wr(io->ctx, SACPM_MBOX, c->intgr1, 1u << c->ch_id)) {
++		return SACPM_E_FAULT;
++	}
++	lim = io->tick_hz * c->timeout_us / 1000000u;
++	for (;;) {
++		if (!sacpm_rd(io, SACPM_SRAM, h.rsp_front, &sf) || !sacpm_rd(io, SACPM_SRAM, h.rsp_rear, &sr)) {
++			return SACPM_E_FAULT;
++		}
++		if (sf != sr) {
++			break;
++		}
++		if (++polls > SACPM_MAX_POLLS || io->ticks(io->ctx) - t0 > lim) {
++			return SACPM_E_TIMEOUT;
++		}
++	}
++	if (sf >= h.qlen || sr >= h.qlen) {
++		return SACPM_E_REPLY;
++	}
++	for (i = 0; i < 4; i++) {
++		if (!sacpm_rd(io, SACPM_SRAM, h.rsp_base + SACPM_ELEM_BYTES * sr + 4u * i, &rep[i])) {
++			return SACPM_E_FAULT;
++		}
++	}
++	cnt = (sf + h.qlen - sr) % h.qlen;
++	if (!io->wr(io->ctx, SACPM_SRAM, h.rsp_rear, sf) || !io->wr(io->ctx, SACPM_MBOX, c->intcr0, 1u << c->ch_id)) {
++		return SACPM_E_FAULT;
++	}
++	if (((rep[0] >> 16) & 0x3fu) != s || cnt != 1u) {
++		return SACPM_E_REPLY;
++	}
++	return SACPM_OK;
++}
++
+ /*
+  * Power key edge tracking (pure): feed every STATUS1 read; returns -1 no change, 0 released, 1 pressed. The first read only sets
+  * the state (a key held at boot reports nothing until it changes).
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6a7d93c..4bc0d2f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@ bsd/dev/sweet_restart.c			standard
+ bsd/dev/sweet_wdt.c			standard
+ bsd/dev/sweet_touch_tcm.c		standard
+ bsd/dev/sweet_pwrkey_acpm.c		standard
++bsd/dev/sweet_gputherm.c		standard
+ bsd/dev/sweet_max77759.c		standard
+ bsd/dev/sweet_wdt_keepalive.c		standard
+ bsd/dev/sweet_stall.c			standard
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index ddd8a30..2d8839d 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -14,6 +14,7 @@
+ 
+ extern "C" void sweet_touch_tcm_start(void); /* bsd/dev/sweet_touch_tcm.c, no-op without ADT /sweet-tcm */
+ extern "C" void sweet_pwrkey_acpm_start(void); /* bsd/dev/sweet_pwrkey_acpm.c, no-op without ADT /sweet-pwrkey */
++extern "C" void sweet_gputherm_start(void); /* bsd/dev/sweet_gputherm.c (patch 0521), no-op without ADT /sweet-pwrkey */
+ extern "C" void sweet_restart_start(void);   /* bsd/dev/sweet_restart.c */
+ extern "C" void sweet_wdt_keepalive_start(void);   /* bsd/dev/sweet_wdt_keepalive.c (gs201: only with ADT /sweet-wdt-keepalive) */
+ extern "C" void sweet_wlan_registry_publish(void);   /* iokit/Kernel/arm/SweetWlanRegistry.cpp (patch 0200) */
+@@ -149,6 +150,7 @@ SweetPlatformExpert::start(IOService *provider)
+ 	sweet_wdt_keepalive_start();
+ 	sweet_touch_tcm_start();
+ 	sweet_pwrkey_acpm_start();
++	sweet_gputherm_start();
+ 	registerService();
+ 	{
+ 		/*
+diff --git a/bsd/dev/sweet_gputherm.c b/bsd/dev/sweet_gputherm.c
+new file mode 100644
+index 0000000..18bc7bc
+--- /dev/null
++++ b/bsd/dev/sweet_gputherm.c
+@@ -0,0 +1,509 @@
++/*
++ * SWEET GTHERM (patch 0521, stage A: measure only): the SoC's own temperatures over the APM, so a GPU clock governor and a thermal
++ * guard have numbers to start from. Until now the kernel knew only the battery temperature (patch 0336) and the GPU clock is a fixed
++ * boot-time request of the shim (DVFS201_REQ); nothing watches the GPU die.
++ *
++ * Every period (boot-arg sweetgputherm_ms, default 2000) one TMU_IPC_READ_TEMP per thermal zone on the ACPM TMU channel, and every
++ * 5th period one DVFS FREQ_GET of G3D on the DVFS channel. Logged: `SWEET GTHERM: t_ms T BIG b MID m LITTLE l G3D g ISP i TPU t
++ * AUR a C g3d_khz K` every 10 s and whenever G3D moved by 3 C or more; errors as `SWEET GTHERM GAP:` lines.
++ *
++ * Read from source (google-modules/soc/gs 057ab18a): drivers/thermal/samsung/exynos_acpm_tmu.c exynos_acpm_tmu_set_read_temp
++ * (request type TMU_IPC_READ_TEMP 0x02 in byte 4, tzid in byte 6, response = true) and exynos_acpm_tmu.h struct tmu_ipc_response
++ * (ret s8 byte 5, temp u8 byte 7 in degrees C, stat byte 8). DVFS FREQ_GET as shim/acpm.c acpm_dvfs_get (cal-if acpm_dvfs.c
++ * :173-196): word 0 = domain, word 2 = FREQ_GET (1), word 3 = AP ms; reply word 1 = kHz, reply word 3 = 0.
++ * Captured cheetah DT (device/google/cheetah/hardware/kernel-devicetree.dts): acpm_tmu acpm-ipc-channel = <0x09> (l. 15803); TMU zone
++ * ids BIG 0 (l. 11262), MID 1, LITTLE 2, G3D 3 (l. 5929), ISP 4, TPU 5 (l. 13145), AUR 6 (l. 2350). DVFS channel 1 and G3D domain 5:
++ * soc/google/gs201/soc.json acpm.dvfs. The G3D zone's Linux trips (same DT, thermal-zones/G3D): switch-on 80 C, control 100 C,
++ * alert0 102 C, dfs 110 C, hot 120 C.
++ *
++ * Writes: only the ACPM queue words of sweet_acpm.h sacpm_xfer4 (request slot, request front, doorbell bit, reply rear, INTCR0 bit)
++ * of channels 9 and 1; no clock is requested and no TMU setting changed. The mailbox/SRAM windows and queue layout come from ADT
++ * /sweet-pwrkey (patch 0415), whose channel validation (sacpm_describe) runs before every request. A busy channel is skipped; a
++ * timeout or 8 errors in a row stop that channel for good. Hardware-writing (ACPM SRAM/mailbox), unreviewed: local wip only.
++ * Boot-arg sweetgputherm=0 off.
++ *
++ * Stage B (boot-arg sweetgpugov=1, default off): a GPU clock governor with a thermal guard. Every 10 ms the thread samples whether
++ * the CSF queues hold unfinished jobs (sweet_csf_seq_peek, patch 0447: submitted > done = busy); every 100 ms it picks a level:
++ * busy 50 % or more jumps to the top level allowed, under 25 % for 1 s steps one level down (ca100 with 70 % / 30 % / 500 ms: 3 % fewer
++ * commits than the fixed 572 MHz clock, 63 % of the time at 302 MHz). The thermal guard reads G3D every
++ * second: at HOT C (boot-arg sweetgpugov_hot, 50..90, default 85) or more it lowers the cap one level every 2 s, at HOT+10 C or more
++ * it drops the cap to the lowest level at once, at HOT-7 C or less it raises the cap one level every 4 s (never above the top level).
++ * Levels (G3D kHz / G3DL2 kHz): 762000/996000 and 701000/885000 = stock pairs of the captured DT mali@28000000 gpu_dvfs_table_v2
++ * (rows 1 and 2; gpu_dvfs_max_freq 900000, kernel-devicetree.dts l. 8722, 8735; user OK 2026-12-19 for clocks above 572 MHz under
++ * this guard), then our boot pin 572000/603000 (level 2; stock pairs 572000 with 750000), 471000/603000, 400000/603000,
++ * 302000/470000; every rate is a row of the observed fvmap (soc.json acpm.dvfs). Boot-arg sweetgpugov_top=N (0..2, default 0)
++ * makes level N the highest one allowed. Touch boost: for sweetgpugov_boost_ms (default 1500, 0 = off) after a finger-down
++ * (sweet_touch_down_ns, SweetHID.cpp) the level is held at the cap, checked every 10 ms, so a swipe after an idle spell does not
++ * start at 302 MHz (the busy decision needs 100 ms). Linux trips for G3D: control 100 C, dfs 110 C. A level change sends DVFS FREQ_REQ (word 0 domain,
++ * word 1 kHz, word 2 FREQ_REQ = 0, word 3 AP ms; shim/acpm.c dvfs_set) for G3DL2 before G3D when going up and G3D before G3DL2
++ * when going down; a FREQ_GET reads G3D back. Every rate is checked against the level table before it is sent. Logged every 10 s:
++ * `SWEET GPUGOV: level L cap C util U% changes N boosts B ms_at_level a/b/c/d/e/f`.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <stdint.h>
++#include "sweet_acpm.h"
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++
++void sweet_gputherm_start(void);
++
++#define GT_TMU_CH       9u      /* DT acpm_tmu acpm-ipc-channel */
++#define GT_DVFS_CH      1u      /* soc.json acpm.dvfs.ch_id */
++#define GT_G3D_DOM      5u      /* soc.json acpm.dvfs G3D idx */
++#define GT_NTZ          7u
++#define GT_TZ_G3D       3u
++#define GT_MAX_ERRORS   8
++#define TMU_IPC_READ_TEMP 0x02u /* exynos_acpm_tmu.h:30 */
++#define DVFS_FREQ_GET   1u      /* acpm_dvfs.h:23 */
++
++#define GT_G3DL2_DOM    6u      /* soc.json acpm.dvfs G3DL2 idx */
++#define DVFS_FREQ_REQ   0u      /* acpm_dvfs.h:22 */
++#define GOV_NLV         6
++#define GOV_BOOT_LV     2       /* the shim's boot pin (CHEETAH_DVFS G3D 572000 / G3DL2 603000) */
++#define GOV_TICK_MS     10u
++
++/* { G3D kHz, G3DL2 kHz }, top first: see the header for where each pair comes from */
++static const uint32_t gov_lv[GOV_NLV][2] = {
++	{ 762000, 996000 }, { 701000, 885000 }, { 572000, 603000 }, { 471000, 603000 }, { 400000, 603000 }, { 302000, 470000 },
++};
++
++extern int sweet_csf_seq_peek(uint64_t *submitted, uint64_t *done);
++extern uint64_t sweet_touch_down_ns;    /* SweetHID.cpp: last finger-down, ns on the mach_absolute_time clock (as gt_ms) */
++
++static const char gt_name[GT_NTZ][8] = { "BIG", "MID", "LITTLE", "G3D", "ISP", "TPU", "AUR" };
++
++struct gt_chan {
++	struct sacpm_cfg cfg;
++	uint32_t seq;
++	int errors, dead;
++};
++
++static struct {
++	volatile uint32_t *mbox, *sram;
++	uint32_t mbox_size, sram_size;
++	struct sacpm_io io;
++	struct gt_chan tmu, dvfs;
++	uint32_t period_ms;
++	int ev;
++	int gov_on, lv, cap, changes, top, hot, boosts;
++	uint32_t boost_ms;
++	uint64_t ms_at[GOV_NLV];
++} gt;
++
++/* the channel whose doorbell / clear bit a mailbox write may carry: set around each transaction (one thread does them all) */
++static uint32_t gt_cur_ch;
++
++static int
++gt_rd(void *ctx, int sp, uint32_t off, uint32_t *v)
++{
++	(void)ctx;
++	if (off & 3u) {
++		return 0;
++	}
++	if (sp == SACPM_SRAM && off <= gt.sram_size - 4u) {
++		*v = gt.sram[off / 4u];
++		return 1;
++	}
++	if (sp == SACPM_MBOX && off <= gt.mbox_size - 4u) {
++		*v = gt.mbox[off / 4u];
++		return 1;
++	}
++	return 0;
++}
++
++static int
++gt_wr(void *ctx, int sp, uint32_t off, uint32_t v)
++{
++	(void)ctx;
++	if (off & 3u) {
++		return 0;
++	}
++	if (sp == SACPM_SRAM && off <= gt.sram_size - 4u) {
++		__builtin_arm_dmb(0xf);
++		gt.sram[off / 4u] = v;
++		__builtin_arm_dmb(0xf);
++		return 1;
++	}
++	/* mailbox: only the doorbell and the status clear, only the current channel's bit */
++	if (sp == SACPM_MBOX && (off == gt.tmu.cfg.intgr1 || off == gt.tmu.cfg.intcr0) && v == (1u << gt_cur_ch) &&
++	    off <= gt.mbox_size - 4u) {
++		__builtin_arm_dmb(0xf);
++		gt.mbox[off / 4u] = v;
++		__builtin_arm_dmb(0xf);
++		return 1;
++	}
++	return 0;
++}
++
++static uint64_t
++gt_ticks(void *ctx)
++{
++	(void)ctx;
++	return mach_absolute_time();
++}
++
++static uint64_t
++gt_ms(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000u;
++}
++
++/* one transaction on ch; 0 = ok. Counts errors, stops the channel after a timeout or GT_MAX_ERRORS in a row. */
++static int
++gt_xfer(struct gt_chan *ch, const char *what, const uint32_t w[4], uint32_t rep[4])
++{
++	int pub = 0, e;
++
++	if (ch->dead) {
++		return -1;
++	}
++	gt_cur_ch = ch->cfg.ch_id;
++	e = sacpm_xfer4(&ch->cfg, &gt.io, &ch->seq, w, rep, &pub);
++	if (e == SACPM_OK) {
++		ch->errors = 0;
++		return 0;
++	}
++	if (e == SACPM_E_BUSY) {
++		return -1;      /* someone else's request is queued: skip this one */
++	}
++	ch->errors++;
++	if (ch->errors <= 3) {
++		printf("SWEET GTHERM GAP: %s on channel %u: error %d (published %d)\n", what, ch->cfg.ch_id, e, pub);
++	}
++	if (e == SACPM_E_TIMEOUT || ch->errors >= GT_MAX_ERRORS) {
++		ch->dead = 1;
++		printf("SWEET GTHERM GAP: channel %u stopped (%s)\n", ch->cfg.ch_id, e == SACPM_E_TIMEOUT ? "timeout" : "errors");
++	}
++	return -1;
++}
++
++static void
++gt_sleep_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&gt.ev, THREAD_UNINT, ms, 1000 * NSEC_PER_USEC);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++gov_rate_ok(uint32_t dom, uint32_t khz)
++{
++	for (int i = 0; i < GOV_NLV; i++) {
++		if (gov_lv[i][dom == GT_G3D_DOM ? 0 : 1] == khz) {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static int
++gov_req(uint32_t dom, uint32_t khz)
++{
++	uint32_t w[4] = { dom, khz, DVFS_FREQ_REQ, (uint32_t)gt_ms() }, rep[4];
++
++	if ((dom != GT_G3D_DOM && dom != GT_G3DL2_DOM) || !gov_rate_ok(dom, khz)) {
++		printf("SWEET GPUGOV GAP: refused %u kHz for domain %u (not a level)\n", khz, dom);
++		return -1;
++	}
++	if (gt_xfer(&gt.dvfs, "freq req", w, rep) != 0) {
++		return -1;
++	}
++	return 0;
++}
++
++/* move to level nl (index into gov_lv); 0 = done */
++static int
++gov_set(int nl)
++{
++	int up = nl < gt.lv, e;
++
++	if (nl == gt.lv || nl < 0 || nl >= GOV_NLV) {
++		return 0;
++	}
++	if (up) {
++		e = gov_req(GT_G3DL2_DOM, gov_lv[nl][1]);
++		e = e ? e : gov_req(GT_G3D_DOM, gov_lv[nl][0]);
++	} else {
++		e = gov_req(GT_G3D_DOM, gov_lv[nl][0]);
++		e = e ? e : gov_req(GT_G3DL2_DOM, gov_lv[nl][1]);
++	}
++	if (e == 0) {
++		gt.lv = nl;
++		gt.changes++;
++	}
++	return e;
++}
++
++/* read the zones in mask into temp[] (-1 = no value) */
++static void
++gt_read_temps(int temp[GT_NTZ], uint32_t mask)
++{
++	static int bad_ret_logged;
++
++	for (uint32_t tz = 0; tz < GT_NTZ; tz++) {
++		uint32_t w[4] = { 0, TMU_IPC_READ_TEMP | (tz << 16), 0, 0 }, rep[4];
++
++		if (!(mask & (1u << tz))) {
++			continue;
++		}
++		temp[tz] = -1;
++		if (gt_xfer(&gt.tmu, "tmu read", w, rep) == 0) {
++			int8_t ret = (int8_t)((rep[1] >> 8) & 0xffu);
++
++			if (ret != 0 || ((rep[1] >> 16) & 0xffu) != tz) {
++				if (bad_ret_logged++ < 4) {
++					printf("SWEET GTHERM GAP: tz %u reply %08x %08x %08x %08x\n", tz, rep[0], rep[1], rep[2], rep[3]);
++				}
++			} else {
++				temp[tz] = (int)(rep[1] >> 24);
++			}
++		}
++	}
++}
++
++static void
++sweet_gputherm_thread(void *arg, wait_result_t wr)
++{
++	int temp[GT_NTZ], last_g3d = -100, n = 0;
++	int boost = 0;
++	uint32_t khz = 0, busy = 0, samples = 0, lowrun = 0, ubusy = 0, usamples = 0;
++	uint64_t last_log = 0, last_full = 0, last_guard = 0, last_cap_move = 0, last_dec = 0, last_gov_log = 0, last_tick;
++
++	(void)arg;
++	(void)wr;
++	for (int i = 0; i < GT_NTZ; i++) {
++		temp[i] = -1;
++	}
++	last_tick = gt_ms();
++	for (;;) {
++		uint64_t now = gt_ms();
++
++		if (gt.gov_on) {
++			uint64_t sub = 0, done = 0;
++
++			gt.ms_at[gt.lv] += now - last_tick;
++			if (sweet_csf_seq_peek(&sub, &done) == 0) {
++				busy += sub > done;
++				samples++;
++			}
++			if (now - last_guard >= 1000u) {
++				int g;
++
++				last_guard = now;
++				gt_read_temps(temp, 1u << GT_TZ_G3D);
++				g = temp[GT_TZ_G3D];
++				if (g >= gt.hot + 10 && gt.cap != GOV_NLV - 1) {
++					gt.cap = GOV_NLV - 1;
++					last_cap_move = now;
++					printf("SWEET GPUGOV: G3D %d C: cap to the lowest level\n", g);
++				} else if (g >= gt.hot && gt.cap < GOV_NLV - 1 && now - last_cap_move >= 2000u) {
++					gt.cap++;
++					last_cap_move = now;
++					printf("SWEET GPUGOV: G3D %d C: cap down to level %d\n", g, gt.cap);
++				} else if (g >= 0 && g <= gt.hot - 7 && gt.cap > gt.top && now - last_cap_move >= 4000u) {
++					gt.cap--;
++					last_cap_move = now;
++					printf("SWEET GPUGOV: G3D %d C: cap up to level %d\n", g, gt.cap);
++				}
++			}
++			{
++				uint64_t td = sweet_touch_down_ns / 1000000u;
++
++				boost = gt.boost_ms != 0 && td != 0 && now >= td && now - td < gt.boost_ms;
++			}
++			if (boost && gt.lv != gt.cap && gov_set(gt.cap) == 0) {
++				gt.boosts++;
++			}
++			if (now - last_dec >= 100u && samples > 0) {
++				uint32_t u = busy * 100u / samples;
++				int nl = gt.lv;
++
++				last_dec = now;
++				ubusy += busy;
++				usamples += samples;
++				busy = samples = 0;
++				if (u >= 50u || boost) {
++					nl = 0;
++					lowrun = 0;
++				} else if (u < 25u) {
++					if (++lowrun >= 10u) {
++						nl = gt.lv + 1;
++						lowrun = 0;
++					}
++				} else {
++					lowrun = 0;
++				}
++				if (nl < gt.cap) {
++					nl = gt.cap;
++				}
++				if (nl >= GOV_NLV) {
++					nl = GOV_NLV - 1;
++				}
++				(void)gov_set(nl);
++				if (gt.dvfs.dead) {
++					gt.gov_on = 0;
++					printf("SWEET GPUGOV: DVFS channel stopped, governor off (clock stays %u kHz)\n", gov_lv[gt.lv][0]);
++				}
++			}
++			if (now - last_gov_log >= 10000u) {
++				printf("SWEET GPUGOV: level %d cap %d util %u%% changes %d boosts %d ms_at_level %llu/%llu/%llu/%llu/%llu/%llu\n", gt.lv, gt.cap,
++				    usamples ? ubusy * 100u / usamples : 0u, gt.changes, gt.boosts, gt.ms_at[0], gt.ms_at[1], gt.ms_at[2], gt.ms_at[3], gt.ms_at[4],
++				    gt.ms_at[5]);
++				last_gov_log = now;
++				ubusy = usamples = 0;
++			}
++		}
++		last_tick = now;
++		if (now - last_full >= gt.period_ms) {
++			last_full = now;
++			gt_read_temps(temp, (1u << GT_NTZ) - 1u);
++			if (n % 5 == 0) {
++				uint32_t w[4] = { GT_G3D_DOM, 0, DVFS_FREQ_GET, (uint32_t)gt_ms() }, rep[4];
++
++				if (gt_xfer(&gt.dvfs, "g3d freq get", w, rep) == 0 && rep[3] == 0) {
++					khz = rep[1];
++				}
++			}
++			n++;
++			{
++				int g = temp[GT_TZ_G3D];
++
++				if (now - last_log >= 10000u || (g >= 0 && (g - last_g3d >= 3 || last_g3d - g >= 3))) {
++					printf("SWEET GTHERM: t_ms %llu BIG %d MID %d LITTLE %d G3D %d ISP %d TPU %d AUR %d C g3d_khz %u\n",
++					    now, temp[0], temp[1], temp[2], temp[3], temp[4], temp[5], temp[6], khz);
++					last_log = now;
++					if (g >= 0) {
++						last_g3d = g;
++					}
++				}
++			}
++		}
++		if (gt.tmu.dead && gt.dvfs.dead) {
++			printf("SWEET GTHERM: both channels stopped, thread ends\n");
++			return;
++		}
++		gt_sleep_ms(gt.gov_on ? GOV_TICK_MS : gt.period_ms);
++	}
++}
++
++static int
++prop(DTEntry node, const char *name, uint64_t *out, unsigned n)
++{
++	const void *p;
++	unsigned int len;
++
++	if (SecureDTGetProperty(node, name, &p, &len) != kSuccess || len != n * sizeof(uint64_t)) {
++		return 0;
++	}
++	memcpy(out, p, len);
++	return 1;
++}
++
++static volatile uint32_t *
++map(uint64_t pa, uint64_t size)
++{
++	if ((pa & PAGE_MASK) || size == 0 || size > 0x100000u) {
++		return NULL;
++	}
++	vm_offset_t va = ml_io_map((vm_offset_t)pa, (vm_size_t)round_page(size));
++	return va ? (volatile uint32_t *)va : NULL;
++}
++
++void
++sweet_gputherm_start(void)
++{
++	static int started;
++	DTEntry node;
++	uint64_t mbox[2], sram[2], ch[7];
++	uint32_t on = 1;
++	thread_t thread;
++
++	if (started) {
++		return;
++	}
++	started = 1;
++	if (SecureDTLookupEntry(NULL, "/sweet-pwrkey", &node) != kSuccess) {
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetgputherm", &on, sizeof(on));
++	if (!on) {
++		printf("SWEET GTHERM: sweetgputherm=0, off\n");
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetgpugov", &gt.gov_on, sizeof(gt.gov_on));
++	gt.gov_on = gt.gov_on == 1;
++	gt.lv = GOV_BOOT_LV;
++	gt.top = 0;
++	(void)PE_parse_boot_argn("sweetgpugov_top", &gt.top, sizeof(gt.top));
++	if (gt.top < 0 || gt.top > GOV_BOOT_LV) {
++		gt.top = 0;
++	}
++	gt.cap = gt.top;
++	gt.boost_ms = 1500;
++	(void)PE_parse_boot_argn("sweetgpugov_boost_ms", &gt.boost_ms, sizeof(gt.boost_ms));
++	if (gt.boost_ms > 10000u) {
++		gt.boost_ms = 1500;
++	}
++	gt.hot = 85;
++	(void)PE_parse_boot_argn("sweetgpugov_hot", &gt.hot, sizeof(gt.hot));
++	if (gt.hot < 50 || gt.hot > 90) {
++		gt.hot = 85;
++	}
++	gt.period_ms = 2000;
++	(void)PE_parse_boot_argn("sweetgputherm_ms", &gt.period_ms, sizeof(gt.period_ms));
++	if (gt.period_ms < 200 || gt.period_ms > 60000) {
++		gt.period_ms = 2000;
++	}
++	if (!prop(node, "acpm-mbox", mbox, 2) || !prop(node, "acpm-sram", sram, 2) || !prop(node, "acpm-chan", ch, 7) ||
++	    mbox[1] < 0x100 || sram[1] < 0x100 || ch[4] > mbox[1] - 4 || ch[5] > mbox[1] - 4) {
++		printf("SWEET GTHERM GAP: /sweet-pwrkey is incomplete, not started\n");
++		return;
++	}
++	/* the same windows as the power-key driver: ml_io_map gives a second mapping of the same pages */
++	gt.mbox = map(mbox[0], mbox[1]);
++	gt.sram = map(sram[0], sram[1]);
++	if (!gt.mbox || !gt.sram) {
++		printf("SWEET GTHERM GAP: ml_io_map failed\n");
++		return;
++	}
++	gt.mbox_size = (uint32_t)mbox[1];
++	gt.sram_size = (uint32_t)sram[1];
++	gt.tmu.cfg.sram_size = (uint32_t)sram[1];
++	gt.tmu.cfg.initdata_off = (uint32_t)ch[0];
++	gt.tmu.cfg.ch_id = GT_TMU_CH;
++	gt.tmu.cfg.intgr1 = (uint32_t)ch[4];
++	gt.tmu.cfg.intcr0 = (uint32_t)ch[5];
++	gt.tmu.cfg.desc_stride = (uint32_t)ch[6];
++	gt.tmu.cfg.timeout_us = 50000;  /* shim/acpm.h ACPM_TIMEOUT_US */
++	gt.dvfs.cfg = gt.tmu.cfg;
++	gt.dvfs.cfg.ch_id = GT_DVFS_CH;
++	gt.io.ctx = NULL;
++	gt.io.rd = gt_rd;
++	gt.io.wr = gt_wr;
++	gt.io.ticks = gt_ticks;
++	{
++		mach_timebase_info_data_t tb;
++		clock_timebase_info(&tb);
++		gt.io.tick_hz = tb.numer ? (uint64_t)NSEC_PER_SEC * tb.denom / tb.numer : 0;
++	}
++	if (kernel_thread_start(sweet_gputherm_thread, NULL, &thread) != KERN_SUCCESS) {
++		printf("SWEET GTHERM GAP: no thread\n");
++		return;
++	}
++	thread_deallocate(thread);
++	printf("SWEET GTHERM: reading %u TMU zones on ACPM channel %u and G3D's clock on channel %u every %u ms; governor %s, top %u MHz, guard %d/%d C, touch boost %u ms\n",
++	    GT_NTZ, GT_TMU_CH, GT_DVFS_CH, gt.period_ms, gt.gov_on ? "ON (levels 762/701/572/471/400/302 MHz)" : "off (measure only)",
++	    gov_lv[gt.top][0] / 1000u, gt.hot, gt.hot + 10, gt.boost_ms);
++}
