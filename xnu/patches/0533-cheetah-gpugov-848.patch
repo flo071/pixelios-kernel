@@ -1,0 +1,79 @@
+GPU governor: the stock top level 848 MHz (patch 0533), opt-in. Row 0 of the captured DT mali@28000000 gpu_dvfs_table_v2
+(kernel-devicetree.dts l. 8722: G3DL2 0xf32a0 = 996000, G3D 0xcf080 = 848000; gpu_dvfs_max_freq 0xdbba0 = 900000) goes on top of
+the level table; both rates are rows of the observed fvmap (soc/google/gs201/soc.json acpm.dvfs G3D, G3DL2). The default top
+stays 762 MHz (GOV_TOP_DEFAULT 1); boot-arg sweetgpugov_top=0 allows 848 MHz. Same thermal guard (cap steps down from
+sweetgpugov_hot). Why: CA renders on the 60 Hz display tick and its swipe frames take ~17.5 ms of GPU time (runs
+cycle-20261227T134007Z, 135847Z), just over the 16.7 ms tick, so every frame waits for the next one (~30 fps).
+Hardware-writing through the existing ACPM DVFS requests of stage B, unreviewed: local wip only.
+
+--- a/bsd/dev/sweet_gputherm.c
++++ b/bsd/dev/sweet_gputherm.c
+@@ -28,10 +28,12 @@
+  * commits than the fixed 572 MHz clock, 63 % of the time at 302 MHz). The thermal guard reads G3D every
+  * second: at HOT C (boot-arg sweetgpugov_hot, 50..90, default 85) or more it lowers the cap one level every 2 s, at HOT+10 C or more
+  * it drops the cap to the lowest level at once, at HOT-7 C or less it raises the cap one level every 4 s (never above the top level).
+- * Levels (G3D kHz / G3DL2 kHz): 762000/996000 and 701000/885000 = stock pairs of the captured DT mali@28000000 gpu_dvfs_table_v2
++ * Levels (G3D kHz / G3DL2 kHz): patch 0533 puts 848000/996000 on top (row 0 of the same table: 0xcf080 / 0xf32a0, l. 8722;
++ * G3D 848000 and G3DL2 996000 are rows of the observed fvmap), allowed only with boot-arg sweetgpugov_top=0 (the default top is
++ * now level 1, 762 MHz, as before). Then 762000/996000 and 701000/885000 = stock pairs of the captured DT mali@28000000 gpu_dvfs_table_v2
+  * (rows 1 and 2; gpu_dvfs_max_freq 900000, kernel-devicetree.dts l. 8722, 8735; user OK 2026-12-19 for clocks above 572 MHz under
+  * this guard), then our boot pin 572000/603000 (level 2; stock pairs 572000 with 750000), 471000/603000, 400000/603000,
+- * 302000/470000; every rate is a row of the observed fvmap (soc.json acpm.dvfs). Boot-arg sweetgpugov_top=N (0..2, default 0)
++ * 302000/470000; every rate is a row of the observed fvmap (soc.json acpm.dvfs). Boot-arg sweetgpugov_top=N (0..3, default 1)
+  * makes level N the highest one allowed. Touch boost: for sweetgpugov_boost_ms (default 1500, 0 = off) after a finger-down
+  * (sweet_touch_down_ns, SweetHID.cpp) the level is held at the cap, checked every 10 ms, so a swipe after an idle spell does not
+  * start at 302 MHz (the busy decision needs 100 ms). Linux trips for G3D: control 100 C, dfs 110 C. A level change sends DVFS FREQ_REQ (word 0 domain,
+@@ -77,8 +79,9 @@
+ 
+ #define GT_G3DL2_DOM    6u      /* soc.json acpm.dvfs G3DL2 idx */
+ #define DVFS_FREQ_REQ   0u      /* acpm_dvfs.h:22 */
+-#define GOV_NLV         6
+-#define GOV_BOOT_LV     2       /* the shim's boot pin (CHEETAH_DVFS G3D 572000 / G3DL2 603000) */
++#define GOV_NLV         7
++#define GOV_BOOT_LV     3       /* the shim's boot pin (CHEETAH_DVFS G3D 572000 / G3DL2 603000) */
++#define GOV_TOP_DEFAULT 1       /* 762 MHz: level 0 (848 MHz, patch 0533) only with sweetgpugov_top=0 */
+ #define GOV_TICK_MS     10u
+ 
+ #define CG_NDOM         3
+@@ -99,7 +102,7 @@
+ 
+ /* { G3D kHz, G3DL2 kHz }, top first: see the header for where each pair comes from */
+ static const uint32_t gov_lv[GOV_NLV][2] = {
+-	{ 762000, 996000 }, { 701000, 885000 }, { 572000, 603000 }, { 471000, 603000 }, { 400000, 603000 }, { 302000, 470000 },
++	{ 848000, 996000 }, { 762000, 996000 }, { 701000, 885000 }, { 572000, 603000 }, { 471000, 603000 }, { 400000, 603000 }, { 302000, 470000 },
+ };
+ 
+ extern int sweet_csf_seq_peek(uint64_t *submitted, uint64_t *done);
+@@ -506,9 +509,9 @@
+ 				n_seqbusy = n_swapbusy = n_samp = 0;
+ 				log_sub0 = last_sub;
+ 				log_done0 = last_done;
+-				printf("SWEET GPUGOV: level %d cap %d util %u%% changes %d boosts %d ms_at_level %llu/%llu/%llu/%llu/%llu/%llu\n", gt.lv, gt.cap,
++				printf("SWEET GPUGOV: level %d cap %d util %u%% changes %d boosts %d ms_at_level %llu/%llu/%llu/%llu/%llu/%llu/%llu\n", gt.lv, gt.cap,
+ 				    usamples ? ubusy * 100u / usamples : 0u, gt.changes, gt.boosts, gt.ms_at[0], gt.ms_at[1], gt.ms_at[2], gt.ms_at[3], gt.ms_at[4],
+-				    gt.ms_at[5]);
++				    gt.ms_at[5], gt.ms_at[6]);
+ 				last_gov_log = now;
+ 				ubusy = usamples = 0;
+ 			}
+@@ -593,10 +596,10 @@
+ 	(void)PE_parse_boot_argn("sweetgpugov", &gt.gov_on, sizeof(gt.gov_on));
+ 	gt.gov_on = gt.gov_on == 1;
+ 	gt.lv = GOV_BOOT_LV;
+-	gt.top = 0;
++	gt.top = GOV_TOP_DEFAULT;
+ 	(void)PE_parse_boot_argn("sweetgpugov_top", &gt.top, sizeof(gt.top));
+ 	if (gt.top < 0 || gt.top > GOV_BOOT_LV) {
+-		gt.top = 0;
++		gt.top = GOV_TOP_DEFAULT;
+ 	}
+ 	gt.cap = gt.top;
+ 	gt.boost_ms = 1500;
+@@ -659,6 +662,6 @@
+ 	}
+ 	thread_deallocate(thread);
+ 	printf("SWEET GTHERM: reading %u TMU zones on ACPM channel %u and G3D's clock on channel %u every %u ms; governor %s, top %u MHz, guard %d/%d C, touch boost %u ms\n",
+-	    GT_NTZ, GT_TMU_CH, GT_DVFS_CH, gt.period_ms, gt.gov_on ? "ON (levels 762/701/572/471/400/302 MHz)" : "off (measure only)",
++	    GT_NTZ, GT_TMU_CH, GT_DVFS_CH, gt.period_ms, gt.gov_on ? "ON (levels 848/762/701/572/471/400/302 MHz)" : "off (measure only)",
+ 	    gov_lv[gt.top][0] / 1000u, gt.hot, gt.hot + 10, gt.boost_ms);
+ }
