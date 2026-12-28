@@ -1,0 +1,77 @@
+GPU governor: CoreAnimation swaps count as load (patch 0532, boot-arg sweetgpugov_swapbusy=0 off). The CSF job totals of patch 0447 did
+not see SweetMetal's Vulkan jobs (util 0% in every Metal run; 302 MHz in 63 of 78 GTHERM rows of run cycle-20261227T010608Z while the
+user scrolled), so animations away from a finger-down ran at the lowest GPU clock. A 10 ms sample is now also busy when the panel
+framebuffer took a swap in the last 15 ms. A 10 s row names the busy source and how far the CSF totals moved. Changes only which allowed level the governor picks (same table, same thermal guard);
+hardware-writing through the existing ACPM DVFS requests of stage B, unreviewed: local wip only.
+
+--- a/bsd/dev/sweet_gputherm.c	2026-12-27 04:18:00.136322411 +0100
++++ b/bsd/dev/sweet_gputherm.c	2026-12-27 05:16:48.534592185 +0100
+@@ -104,6 +104,16 @@
+ 
+ extern int sweet_csf_seq_peek(uint64_t *submitted, uint64_t *done);
+ extern uint64_t sweet_touch_down_ns;    /* SweetHID.cpp: last finger-down, ns on the mach_absolute_time clock (as gt_ms) */
++/*
++ * Patch 0532: CoreAnimation swaps count as GPU load. The CSF totals of patch 0447 did not see the Vulkan (SweetMetal) jobs: the
++ * governor logged util 0% in every Metal run and spent 561 of 650 s at 302 MHz in run cycle-20261227T010608Z (GTHERM g3d_khz
++ * 302000 in 63 of 78 rows while the user scrolled and opened apps), so every animation not right after a finger-down rendered at
++ * the lowest clock. A 10 ms sample now also counts as busy when the panel framebuffer took a swap (sweet_fb_swap_count,
++ * SweetFramebuffer.cpp, patch 0254) in the last SWAP_BUSY_MS: CA only swaps while something on screen changes. Boot-arg
++ * sweetgpugov_swapbusy=0 turns it off.
++ */
++extern uint64_t sweet_fb_swap_count;
++#define SWAP_BUSY_MS 15u	/* 15 ms: with the CSF samples (~50 % in animation) a 25-30 fps animation stays over 50 % (top level); the ~10 idle swaps per second of the home screen (runs cycle-20261227T035923Z, 040936Z: 1-9 distinct frames; 40 ms held 762 MHz at 45 %, 20 ms sat at 24 %) give ~17 % and let the clock step down */
+ 
+ static const char gt_name[GT_NTZ][8] = { "BIG", "MID", "LITTLE", "G3D", "ISP", "TPU", "AUR" };
+ 
+@@ -380,7 +390,11 @@
+ 	uint32_t khz = 0, busy = 0, samples = 0, lowrun = 0, ubusy = 0, usamples = 0;
+ 	uint64_t last_log = 0, last_full = 0, last_guard = 0, last_cap_move = 0, last_dec = 0, last_gov_log = 0, last_tick;
+ 	uint64_t last_cg = 0, last_cg_log = 0;
++	uint64_t seen_swaps = 0, last_swap_ms = 0;
++	uint32_t swapbusy = 1, n_seqbusy = 0, n_swapbusy = 0, n_samp = 0;
++	uint64_t log_sub0 = 0, log_done0 = 0, last_sub = 0, last_done = 0;
+ 
++	(void)PE_parse_boot_argn("sweetgpugov_swapbusy", &swapbusy, sizeof(swapbusy));
+ 	(void)arg;
+ 	(void)wr;
+ 	if (cg.on) {
+@@ -406,9 +420,24 @@
+ 			uint64_t sub = 0, done = 0;
+ 
+ 			gt.ms_at[gt.lv] += now - last_tick;
++			if (swapbusy) {
++				uint64_t sc = __atomic_load_n(&sweet_fb_swap_count, __ATOMIC_RELAXED);
++
++				if (sc != seen_swaps) {
++					seen_swaps = sc;
++					last_swap_ms = now;
++				}
++			}
+ 			if (sweet_csf_seq_peek(&sub, &done) == 0) {
+-				busy += sub > done;
++				int sq = sub > done, sw = swapbusy && last_swap_ms != 0 && now - last_swap_ms < SWAP_BUSY_MS;
++
++				busy += sq || sw;
+ 				samples++;
++				n_seqbusy += sq;
++				n_swapbusy += sw;
++				n_samp++;
++				last_sub = sub;
++				last_done = done;
+ 			}
+ 			if (now - last_guard >= 1000u) {
+ 				int g;
+@@ -470,6 +499,13 @@
+ 				}
+ 			}
+ 			if (now - last_gov_log >= 10000u) {
++				/* patch 0532 witness: which source made the samples busy, and how far the CSF totals moved */
++				printf("SWEET GPUGOV: busy samples %u of %u: csf %u swaps %u; csf submitted +%llu done +%llu (now %llu/%llu)\n",
++				    n_seqbusy + n_swapbusy, n_samp, n_seqbusy, n_swapbusy, last_sub - log_sub0, last_done - log_done0, last_sub,
++				    last_done);
++				n_seqbusy = n_swapbusy = n_samp = 0;
++				log_sub0 = last_sub;
++				log_done0 = last_done;
+ 				printf("SWEET GPUGOV: level %d cap %d util %u%% changes %d boosts %d ms_at_level %llu/%llu/%llu/%llu/%llu/%llu\n", gt.lv, gt.cap,
+ 				    usamples ? ubusy * 100u / usamples : 0u, gt.changes, gt.boosts, gt.ms_at[0], gt.ms_at[1], gt.ms_at[2], gt.ms_at[3], gt.ms_at[4],
+ 				    gt.ms_at[5]);
