@@ -1,0 +1,51 @@
+Cheetah speaker (patch 0535): the amps' digital volume is clamped to -6 dB instead of 0 dB.
+
+Review of the publish branch (2026-12-28, B2): the runtime speaker path (0514 sweet_aoc_audio start, also the 0491/0492 test
+paths) set both CS35L41 amps to 817 = 0 dB digital, with PCM Source ASP (no Halo DSP, no speaker protection firmware) and the
+2.5 A boost peak current of the vendor speaker path. User decision 2026-12-28: cap at -6 dB. sweet_amp_volume() and the
+sweetampvol boot-arg now clamp to SWEET_AMP_VOL_MAX 769 (1/8 dB steps, 817 = 0 dB: 817 - 6 * 8; cs35l41.c c:1225-1233 as
+cited in 0491). The boot default (657 = -20 dB) is unchanged. Writes the same AMP_DIG_VOL field as before, only a lower value.
+
+--- a/bsd/dev/sweet_amp.c
++++ b/bsd/dev/sweet_amp.c
+@@ -23,6 +23,9 @@
+ #include <pexpert/pexpert.h>
+ #include <mach/vm_param.h>
+ 
++/* patch 0535: highest digital volume, -6 dB (817 = 0 dB, 1/8 dB steps: 817 - 6 * 8) */
++#define SWEET_AMP_VOL_MAX 769u
++
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void IOSleep(unsigned int);
+ extern void IODelay(unsigned int);
+@@ -405,8 +408,8 @@
+ {
+ 	uint32_t vol = 657;
+ 	PE_parse_boot_argn("sweetampvol", &vol, sizeof(vol));
+-	if (vol > 817) {
+-		vol = 817;	/* never above 0 dB digital without the speaker protection firmware */
++	if (vol > SWEET_AMP_VOL_MAX) {
++		vol = SWEET_AMP_VOL_MAX;	/* patch 0535: never above -6 dB without the speaker protection firmware */
+ 	}
+ 	uint32_t volf = (vol == 0) ? 0 : (vol < 817 ? vol + 0x4CF : vol - 817);
+ 	amp_err = 0;
+@@ -535,13 +538,16 @@
+ 	}
+ }
+ 
+-/* patch 0492: set the digital volume of both amps (1/8 dB steps, 817 = 0 dB, clamped to 0 dB; c:1225-1233) */
++/*
++ * patch 0492: set the digital volume of both amps (1/8 dB steps, 817 = 0 dB; c:1225-1233). Patch 0535: clamped to -6 dB
++ * (SWEET_AMP_VOL_MAX), since the amps run without the speaker protection firmware and with the 2.5 A boost peak current.
++ */
+ void sweet_amp_volume(uint32_t vol);
+ void
+ sweet_amp_volume(uint32_t vol)
+ {
+-	if (vol > 817) {
+-		vol = 817;
++	if (vol > SWEET_AMP_VOL_MAX) {
++		vol = SWEET_AMP_VOL_MAX;
+ 	}
+ 	uint32_t volf = (vol == 0) ? 0 : (vol < 817 ? vol + 0x4CF : vol - 817);
+ 	for (int amp = 0; amp < 2; amp++) {
