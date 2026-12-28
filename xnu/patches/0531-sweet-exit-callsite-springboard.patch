@@ -1,0 +1,20 @@
+Exit call-site witness for SpringBoard and backboardd: the SWEET EXIT rv row and, for exit(N) with N != 0, the CRASH lines of the exit
+svc (pc lr sp fp, fp-chain backtrace, slide; sweet_crash_log of patch 0043) that bluetoothd already had. SpringBoard ended with exit(1)
+by itself in run cycle-20261226T235611Z (patch 0528 row: xstat 0x100 code 1 signal 0 by SpringBoard[26]); the call site names the reason.
+Read-only: printf and copyin of the user stack, no state change, no hardware access.
+
+--- a/bsd/kern/kern_exit.c	2026-12-27 00:58:01.816616866 +0100
++++ b/bsd/kern/kern_exit.c	2026-12-27 00:58:01.840089846 +0100
+@@ -1474,8 +1474,10 @@
+ 	int error = 0;
+ 	bool proc_exiting = false;
+ 
+-	/* SWEET EXIT (T-652c, BT-S4c): witness how bluetoothd exits (status word rv: 0x7f = signal in low bits, exit code in bits 8..15); log only */
+-	if (strncmp(p->p_name, "bluetoothd", 10) == 0) {
++	/* SWEET EXIT (T-652c, BT-S4c): witness how bluetoothd exits (status word rv: 0x7f = signal in low bits, exit code in bits 8..15); log only.
++	 * Patch 0531 (2026-12-27): SpringBoard and backboardd too; SpringBoard ended with exit(1) by itself in run cycle-20261226T235611Z
++	 * (patch 0528 row: code 1 signal 0 by SpringBoard), so the call site of the exit svc is what names the reason. */
++	if (strncmp(p->p_name, "bluetoothd", 10) == 0 || strcmp(p->p_name, "SpringBoard") == 0 || strcmp(p->p_name, "backboardd") == 0) {
+ 		printf("SWEET EXIT: %s[%d] rv=0x%x\n", p->p_name, proc_getpid(p), rv);
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 		/*
