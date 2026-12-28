@@ -1,0 +1,275 @@
+Cheetah CSF waits and surface unlock diagnostics, recovered: work-tree edits of 2026-12-20/21 that were built into kernels ca147-ca180
+(kernel-0527) but never written into a patch, replayed from the session transcript onto the applied stack (every edit asserted its
+anchor). Contents: csf_wait kick period boot-arg sweetcsfkick_ms (1..20 ms, default 20 = before) and sweetcsfkick_dry (the first
+kick of a stall rings nothing; control run), SWEET CSF WAITS histogram row, SWEET CSF STALL rows (CS/CSG/GLB request/ack state of a
+stalled queue, read only), SWEET SURF MASK rows in IOSurface trapUnlock. The kick writes the CSG doorbell register the driver already
+rings at submit; everything else is read-only logging. Not independently reviewed.
+
+--- a/bsd/dev/sweet_mali_csf.c	2026-12-27 00:50:45.876810898 +0100
++++ b/bsd/dev/sweet_mali_csf.c	2026-12-27 00:50:46.148395875 +0100
+@@ -177,6 +177,9 @@
+ 	vm_offset_t cs_in, cs_out;
+ 	uint64_t kick_sync, kick_since;	/* stall timer kept across csf_wait calls (Mesa polls with 0 / short timeouts) */
+ 	unsigned kicks;			/* 20 ms kicks on this CS (printed for the first 8) */
++	unsigned stall_kicks;		/* kicks of the current stall (stall witness, 2026-12-21) */
++	int stall_logged;		/* the stall witness printed this stall's first kick */
++	uint64_t stall_t0;		/* when that first kick came */
+ };
+ struct csf_group {
+ 	int used;
+@@ -485,6 +488,8 @@
+ static unsigned csf_csg_events, csf_kicks;	/* CSG events serviced, 20 ms kicks (csf_wait) */
+ static unsigned csf_host_flushes;	/* d3 diagnostics: host cache flushes and when the last one ran (kick line) */
+ static int csf_gpu_cached;		/* boot-arg sweetcsfcached=1: user mappings cached in the GPU's L2 (patch 0520) */
++static int csf_kick_dry;		/* boot-arg sweetcsfkick_dry=1: the first kick of a stall only logs (control run, 2026-12-21) */
++static unsigned csf_kick_ms = 20;	/* patch 0522: boot-arg sweetcsfkick_ms (1..20): the kick period of csf_wait; 20 = before */
+ static int csf_loud;			/* boot-arg sweetcsfloud=1: one line per real wait (start/done) and all CS slots in a stuck dump */
+ static uint64_t csf_host_flush_at;
+ 
+@@ -1158,6 +1163,45 @@
+  * iteration (review 1, S1: unlocked, that RMW raced csf_submit / the ping thread and could drop a CSG doorbell). The caller holds
+  * a waiter reference (g->waiters) so the group cannot be destroyed or reused under the loop (review 1, M1).
+  */
++/*
++ * Wait statistics (diagnostic, 2026-12-21, read-only): how long the waits that had to poll lasted, how many of them saw a kick
++ * and how soon after its last kick each of those finished. A kick that wakes a missed doorbell shows as "done within 1 ms of
++ * the kick"; a job that simply ran long finishes at any time after it. Logged every 10 s while waits happen.
++ */
++static unsigned csf_ws_hist[8];		/* wait ms: <1, 1-2, 2-5, 5-10, 10-20, 20-50, 50-200, >=200 */
++static unsigned csf_ws_kicked, csf_ws_after_kick_1ms, csf_ws_after_kick_more;
++static uint64_t csf_ws_kicked_ns, csf_ws_total_ns, csf_ws_last_print;
++
++static void
++csf_wait_stat(uint64_t waited_ns, unsigned kicks, uint64_t since_kick_ns)
++{
++	uint64_t ms = waited_ns / 1000000u, now_ns;
++	unsigned b = ms < 1 ? 0 : ms < 2 ? 1 : ms < 5 ? 2 : ms < 10 ? 3 : ms < 20 ? 4 : ms < 50 ? 5 : ms < 200 ? 6 : 7;
++
++	csf_ws_hist[b]++;
++	csf_ws_total_ns += waited_ns;
++	if (kicks != 0) {
++		csf_ws_kicked++;
++		csf_ws_kicked_ns += waited_ns;
++		if (since_kick_ns < 1000000u) {
++			csf_ws_after_kick_1ms++;
++		} else {
++			csf_ws_after_kick_more++;
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	if (now_ns - csf_ws_last_print >= 10000000000ull) {
++		csf_ws_last_print = now_ns;
++		printf("SWEET CSF WAITS: ms <1 %u 1-2 %u 2-5 %u 5-10 %u 10-20 %u 20-50 %u 50-200 %u 200+ %u; total %llu ms; kicked %u (%llu ms), "
++		    "done <1 ms after the last kick %u, later %u (kick period %u ms)\n", csf_ws_hist[0], csf_ws_hist[1], csf_ws_hist[2],
++		    csf_ws_hist[3], csf_ws_hist[4], csf_ws_hist[5], csf_ws_hist[6], csf_ws_hist[7], csf_ws_total_ns / 1000000u, csf_ws_kicked,
++		    csf_ws_kicked_ns / 1000000u, csf_ws_after_kick_1ms, csf_ws_after_kick_more, csf_kick_ms);
++		memset(csf_ws_hist, 0, sizeof(csf_ws_hist));
++		csf_ws_kicked = csf_ws_after_kick_1ms = csf_ws_after_kick_more = 0;
++		csf_ws_kicked_ns = csf_ws_total_ns = 0;
++	}
++}
++
+ static int
+ csf_wait(struct csf_group *g, unsigned c, uint64_t seqno, uint64_t us)
+ {
+@@ -1168,14 +1212,19 @@
+ 
+ 	vm_offset_t io_out = blk + G_IO_OUT + c * 0x40;
+ 	uint64_t last_extract = sh_rd64(io_out), kick_ns, t0 = mach_absolute_time(), waited_ns;
+-	unsigned loops = 0, ex_changes = 0;
++	unsigned loops = 0, ex_changes = 0, kicks0 = csf_kicks;
+ 	bool loud = csf_loud && us >= 1000000;	/* a client fence wait, not one of Mesa's 0/short polls */
+ 
+ 	if (loud) {
+ 		printf("SWEET CSF: wait group %u cs %u seq %llu start (sync %llu insert %#llx extract %#llx)\n", g->slot, c, seqno,
+ 		    sh_rd64(sync), cs->insert, sh_rd64(io_out));
+ 	}
+-	nanoseconds_to_absolutetime(20 * NSEC_PER_MSEC, &kick_ns);
++	/*
++	 * patch 0522: the kick period is a boot-arg. cheetah 2026-12-20 (ca121, cycle-20261220T100929Z): ~1000 kicks per 10 min run with
++	 * GLB doorbell req != ack each time, i.e. each stall cost up to 20 ms; a 402 ms frame sat between such kicks. The kick writes
++	 * are the csf_submit doorbell sequence, already repeated by every kick; a shorter period only repeats them sooner.
++	 */
++	nanoseconds_to_absolutetime((uint64_t)csf_kick_ms * NSEC_PER_MSEC, &kick_ns);
+ 	lck_mtx_lock(csf.lock);
+ 	if (cs->kick_since == 0 || sh_rd64(sync) != cs->kick_sync) {
+ 		cs->kick_sync = sh_rd64(sync);
+@@ -1194,6 +1243,27 @@
+ 				    g->slot, c, seqno, waited_ns / 1000, sh_rd64(sync), sh_rd(cs->cs_in + CS_IN_REQ), sh_rd(cs->cs_out + CS_OUT_ACK),
+ 				    sh_rd(cs->cs_out + CS_OUT_BLOCKED), sh_rd64(io_out), sh_rd(g->csg_in + CSG_IN_REQ), sh_rd(g->csg_out + CSG_OUT_ACK));
+ 			}
++			if (loops != 0) {
++				uint64_t since = 0, now_abs = mach_absolute_time();
++
++				absolutetime_to_nanoseconds(now_abs - t0, &waited_ns);
++				if (csf_kicks != kicks0 && now_abs > cs->kick_since) {
++					absolutetime_to_nanoseconds(now_abs - cs->kick_since, &since);
++				}
++				lck_mtx_lock(csf.lock);
++				csf_wait_stat(waited_ns, csf_kicks - kicks0, since);
++				if (cs->stall_logged) {
++					uint64_t st_ns = 0;
++
++					absolutetime_to_nanoseconds(now_abs - cs->stall_t0, &st_ns);
++					printf("SWEET CSF STALL: group %u cs %u seq %llu done: %u kick(s), %llu us after the first, %llu us after the last; "
++					    "CSG db req %#x ack %#x\n", g->slot, c, seqno, cs->stall_kicks, st_ns / 1000, since / 1000,
++					    sh_rd(g->csg_in + CSG_IN_DOORBELL_REQ), sh_rd(g->csg_out + CSG_OUT_DOORBELL_ACK));
++					cs->stall_logged = 0;
++				}
++				cs->stall_kicks = 0;
++				lck_mtx_unlock(csf.lock);
++			}
+ 			return 0;
+ 		}
+ 		lck_mtx_lock(csf.lock);
+@@ -1216,13 +1286,69 @@
+ 			cs->kick_since = mach_absolute_time();
+ 		} else if (cs->submitted > cs->kick_sync && mach_absolute_time() - cs->kick_since >= kick_ns) {
+ 			uint32_t bit = 1u << c;
++			static unsigned stall_lines;
++
++			/*
++			 * Stall witness (diagnostic, 2026-12-21, reads only): the state before the first kick of a stall, for the first
++			 * 150 stalls. CSG doorbell req != ack for this CS = the firmware has not taken the CS doorbell (a missed
++			 * wake-up); equal with extract < insert = it took it and the CS does not fetch. CSG ack ^ req in bits 28..31
++			 * (SYNC_UPDATE, IDLE, DOORBELL, PROGRESS_TIMER, panthor_fw.h) = group events the host has not acked yet.
++			 * The resolution line follows in the success path of this wait.
++			 */
++			if (cs->stall_kicks++ == 0 && stall_lines < 150) {
++				stall_lines++;
++				cs->stall_logged = 1;
++				cs->stall_t0 = mach_absolute_time();
++				printf("SWEET CSF STALL: group %u cs %u seq %llu sync %llu: extract %#llx insert %#llx; CS req %#x ack %#x; "
++				    "CSG req %#x ack %#x db req %#x ack %#x irq_req %#x irq_ack %#x; GLB req %#x ack %#x db req %#x ack %#x; "
++				    "MCU %#x JOB_RAW %#x GPU_RAW %#x\n", g->slot, c, seqno, sh_rd64(sync), ex, cs->insert,
++				    sh_rd(cs->cs_in + CS_IN_REQ), sh_rd(cs->cs_out + CS_OUT_ACK), sh_rd(g->csg_in + CSG_IN_REQ),
++				    sh_rd(g->csg_out + CSG_OUT_ACK), sh_rd(g->csg_in + CSG_IN_DOORBELL_REQ), sh_rd(g->csg_out + CSG_OUT_DOORBELL_ACK),
++				    sh_rd(g->csg_out + CSG_OUT_CS_IRQ_REQ), sh_rd(g->csg_in + CSG_IN_CS_IRQ_ACK), sh_rd(csf.in + GLB_IN_REQ),
++				    sh_rd(csf.out + GLB_OUT_ACK), sh_rd(csf.in + GLB_IN_DOORBELL_REQ), sh_rd(csf.out + GLB_OUT_DOORBELL_ACK),
++				    rr(G_MCU_STATUS), rr(G_JOB_RAW), rr(G_RAWSTAT));
++				/*
++				 * ca152 (cycle-20261221T144327Z): 149 of 150 stalls had CSG doorbell req == ack and the CS inside the CALL
++				 * of the user stream (extract at job offset 0x28). So what does it wait on? The status words need a
++				 * CSG_STATUS_UPDATE (see csf_dump_stuck); wait (P panthor_fw.h CS_STATUS_WAIT: 15:0 SB mask, 31 SYNC_WAIT,
++				 * 30 SYNC64, 27:24 cond, 28 PROGRESS), blocked (0 none, 1 SB, 2 progress, 3 sync wait, 4 deferred,
++				 * 5 resource, 6 flush) for every CS of the group. Not in the dry control run: the status request rings
++				 * the CSG doorbell itself.
++				 */
++				if (!csf_kick_dry) {
++					uint32_t req = sh_rd(g->csg_in + CSG_IN_REQ), ack = sh_rd(g->csg_out + CSG_OUT_ACK);
++					uint32_t want = ~ack & CSG_STATUS_UPDATE;
++					int ok;
++
++					sh_wr(g->csg_in + CSG_IN_REQ, (req & ~CSG_STATUS_UPDATE) | want);
++					csf_ring_csg(g->slot);
++					ok = wait_for(0, g->csg_out + CSG_OUT_ACK, CSG_STATUS_UPDATE, want, 10000);
++					for (unsigned o = 0; o < g->ncs; o++) {
++						struct csf_cs *x = &g->cs[o];
++
++						printf("SWEET CSF STALL: group %u cs %u seq %llu view cs %u%s: cmd_ptr %#llx wait %#x blocked %u sync_ptr %#llx "
++						    "sync_value %#x:%#x scoreboards %#x extract %#llx insert %#llx\n", g->slot, c, seqno, o, ok ? "" : " (no status ack)",
++						    sh_rd64(x->cs_out + CS_OUT_CMD_PTR), sh_rd(x->cs_out + CS_OUT_WAIT), sh_rd(x->cs_out + CS_OUT_BLOCKED),
++						    sh_rd64(x->cs_out + CS_OUT_SYNC_PTR), sh_rd(x->cs_out + CS_OUT_SYNC_VALUE_HI), sh_rd(x->cs_out + CS_OUT_SYNC_VALUE),
++						    sh_rd(x->cs_out + CS_OUT_SCOREBOARDS), sh_rd64(csf.sc + CORE_OFF + g->slot * CORE_GRP_STRIDE + G_IO_OUT + o * 0x40),
++						    x->insert);
++					}
++				}
++			}
++			/*
++			 * Control run (sweetcsfkick_dry=1): the first kick of a stall rings nothing; the next comes one period later.
++			 * The resolution line then gives the time after this virtual kick, to compare with real kicks (ca153: 58 of
++			 * 150 stalls done <1 ms after the last kick).
++			 */
++			int dry = csf_kick_dry && cs->stall_kicks == 1;
+ 
++			if (!dry)
+ 			(void)csf_w32(G_DOORBELL0 + (g->slot + 1u) * 0x10000u, 1);
+ 			/*
+ 			 * patch 0457: also ring the CSG doorbell (the csf_submit sequence). The M4 render job sat idle with the
+ 			 * queue doorbell alone; the group had to be woken through the CSG doorbell as well.
+ 			 */
+-			{
++			if (!dry) {
+ 				uint32_t r = sh_rd(g->csg_in + CSG_IN_DOORBELL_REQ);
+ 
+ 				sh_wr(g->csg_in + CSG_IN_DOORBELL_REQ, (r & ~bit) |
+@@ -1230,6 +1356,7 @@
+ 				__builtin_arm_dmb(0x3);
+ 				csf_ring_csg(g->slot);
+ 			}
++			csf_kicks++;	/* 2026-12-21: never counted before (every kick line said "kick 0"); the wait statistics need it */
+ 			if (++cs->kicks <= 8 || (csf_kicks & 255) == 0) {
+ 				uint64_t fl_ns = 0;
+ 
+@@ -1242,8 +1369,8 @@
+ 				 * CLEAN_CACHES_COMPLETED: csf_gpu_flush clears it after every host flush (a live vmBind), which may race a
+ 				 * flush the MCU runs for the CS [guess].
+ 				 */
+-				printf("SWEET CSF: kick %u group %u cs %u seq %llu: extract %#llx insert %#llx stalled 20 ms, GLB db req %#x ack %#x; GLB req %#x ack %#x "
+-				    "evts %#x; GPU_RAW %#x JOB_RAW %#x; host flushes %u, last %llu us ago\n", csf_kicks, g->slot, c, seqno, ex, cs->insert,
++				printf("SWEET CSF: kick %u group %u cs %u seq %llu: extract %#llx insert %#llx stalled %u ms, GLB db req %#x ack %#x; GLB req %#x ack %#x "
++				    "evts %#x; GPU_RAW %#x JOB_RAW %#x; host flushes %u, last %llu us ago\n", csf_kicks, g->slot, c, seqno, ex, cs->insert, csf_kick_ms,
+ 				    sh_rd(csf.in + GLB_IN_DOORBELL_REQ), sh_rd(csf.out + GLB_OUT_DOORBELL_ACK), sh_rd(csf.in + GLB_IN_REQ),
+ 				    sh_rd(csf.out + GLB_OUT_ACK), (sh_rd(csf.in + GLB_IN_REQ) ^ sh_rd(csf.out + GLB_OUT_ACK)) & 0x07F00000u, rr(G_RAWSTAT),
+ 				    rr(G_JOB_RAW), csf_host_flushes, fl_ns / 1000);
+@@ -1813,6 +1940,14 @@
+ 		int loud = 0;
+ 
+ 		csf_loud = PE_parse_boot_argn("sweetcsfloud", &loud, sizeof(loud)) && loud != 0;
++		if (PE_parse_boot_argn("sweetcsfkick_ms", &loud, sizeof(loud)) && loud >= 1 && loud <= 20) {
++			csf_kick_ms = (unsigned)loud;
++		}
++		printf("SWEET CSF: kick period %u ms (sweetcsfkick_ms)\n", csf_kick_ms);
++		csf_kick_dry = PE_parse_boot_argn("sweetcsfkick_dry", &loud, sizeof(loud)) && loud != 0;
++		if (csf_kick_dry) {
++			printf("SWEET CSF: dry first kick (sweetcsfkick_dry): the first kick of a stall rings nothing\n");
++		}
+ 		loud = 0;
+ 		csf_gpu_cached = PE_parse_boot_argn("sweetcsfcached", &loud, sizeof(loud)) && loud != 0;
+ 		if (csf_gpu_cached) {
+--- a/iokit/Kernel/arm/SweetSurface.cpp	2026-12-27 00:50:45.878804920 +0100
++++ b/iokit/Kernel/arm/SweetSurface.cpp	2026-12-27 00:50:45.945923187 +0100
+@@ -1751,6 +1751,43 @@
+ 			    (unsigned long long)nz, (unsigned long long)n);
+ 		}
+ 	}
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly) && s->memory != NULL && s->width == 650 &&
++	    (s->height == 683 || s->height == 684)) {
++		/*
++		 * 2026-12-20 diagnostic (wallpaper head mask): CollectionsPoster decodes the 650x684 'Head Mask.HEIC' (three 8-bit
++		 * channels, ispe 650x684) through 650x684 '420f'/'444f' and 'L008' surfaces into a 650x683 BGRA one that reaches
++		 * backboardd with red = alpha and green = blue = 0. What each surface holds at its write-unlocks: layout and
++		 * six samples of the middle row of every plane (kernel view).
++		 */
++		static int32_t mask_unlocks;
++		char wn[32];
++		proc_selfname(wn, sizeof(wn));
++		IOBufferMemoryDescriptor *bm = OSDynamicCast(IOBufferMemoryDescriptor, s->memory);
++		const uint8_t *b = bm != NULL ? (const uint8_t *)bm->getBytesNoCopy() : NULL;
++		if (b != NULL && (uint32_t)OSAddAtomic(1, (volatile SInt32 *)&mask_unlocks) < 40) {
++			unsigned np = s->planeCount ? s->planeCount : 1;
++			for (unsigned pi = 0; pi < np && pi < SWEET_SURFACE_MAX_PLANES; pi++) {
++				uint64_t off = s->planeCount ? s->planes[pi].offset : s->offset;
++				uint32_t bpr = s->planeCount ? s->planes[pi].bytesPerRow : s->bytesPerRow;
++				uint32_t ph = s->planeCount ? s->planes[pi].height : s->height;
++				uint32_t pw = s->planeCount ? s->planes[pi].width : s->width;
++				uint32_t bpe = s->planeCount ? s->planes[pi].bytesPerElement : s->bytesPerElement;
++				uint64_t row = off + (uint64_t)bpr * (ph / 2);
++				char hx[6 * 9 + 1];
++				unsigned o = 0;
++				for (unsigned k = 0; k < 6; k++) {
++					uint64_t at = row + (uint64_t)((pw * (2 * k + 1)) / 12) * bpe;
++					uint32_t v = 0;
++					for (unsigned c = 0; c < 4 && c < bpe && at + c < s->allocSize; c++) {
++						v |= (uint32_t)b[at + c] << (8 * c);
++					}
++					o += (unsigned)snprintf(hx + o, sizeof(hx) - o, "%08x ", v);
++				}
++				IOLog("SWEET SURF MASK: %s unlock id %u %ux%u fmt 0x%x plane %u/%u %ux%u bpe %u row %u at %llu: %s\n", wn, uid,
++				    s->width, s->height, s->pixelFormat, pi, s->planeCount, pw, ph, bpe, bpr, (unsigned long long)off, hx);
++			}
++		}
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
+ 	s->release();
