@@ -217,7 +217,7 @@ struct sweet_vk_perf {
 	unsigned long batched;	/* draws that went out in those batches */
 	unsigned long batched_uploads;	/* texture uploads recorded into the open draw batch (no submit of their own) */
 	unsigned long long tile_bytes;	/* copied between tiled images and their surfaces (sweet_vk_tex_tile_xfer) */
-	unsigned long rwhy[11];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped, [10] side passes */
+	unsigned long rwhy[17];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped, [10] side passes, [11]-[13] target causes, [14] barrier joins, [15]/[16] renames (new images) */
 	unsigned long rpasses, rdraws;	/* render passes begun for CA draws and the draws in them (merged passes, SMTL_VK_MERGE) */
 	unsigned long load_skips;	/* merged passes begun without loading their target (SMTL_LOAD_SKIP) */
 	unsigned long long load_skip_px;	/* their render area */

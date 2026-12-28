@@ -2799,9 +2799,11 @@ smtl_perf_commit(uint64_t ns)
 	    v.flush[5], v.flush[0], v.flush[1], v.flush[2], v.flush[3], v.flush[4], v.flush[5], v.batched_uploads, v.rdraws, v.rpasses);
 	smtl_log("perf pass ends: target %lu, batch %lu, pass %lu, clear %lu, fetch %lu, target barrier %lu, reads target %lu, "
 	    "texture barrier %lu, other %lu; fetch draws grouped %lu, side passes %lu; tiled surface copies %.1f MB, "
-	    "left out %lu, late %lu; passes without load %lu (%.1f Mpx)", v.rwhy[0],
+	    "left out %lu, late %lu; passes without load %lu (%.1f Mpx); target ends: other reads it %lu, samples other %lu, "
+	    "third target %lu; barrier joins %lu; renamed targets %lu (%lu new)", v.rwhy[0],
 	    v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5], v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9], v.rwhy[10],
-	    v.tile_bytes / 1e6, smtl_tile_lazy_skips, smtl_tile_lazy_late, v.load_skips, v.load_skip_px / 1e6);
+	    v.tile_bytes / 1e6, smtl_tile_lazy_skips, smtl_tile_lazy_late, v.load_skips, v.load_skip_px / 1e6, v.rwhy[11], v.rwhy[12],
+	    v.rwhy[13], v.rwhy[14], v.rwhy[15], v.rwhy[16]);
 	smtl_tile_lazy_skips = smtl_tile_lazy_late = 0;
 	smtl_abl_report();
 	if (v.pt_n[0] + v.pt_n[1] + v.pt_n[2] + v.pt_n[3] + v.pt_n[4]) {

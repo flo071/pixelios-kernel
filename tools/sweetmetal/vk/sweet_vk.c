@@ -1125,6 +1125,23 @@ static void sweet_vk_tex_destroy_unlocked(struct sweet_vk *vk, struct sweet_vk_t
 static void sweet_vk_buffer_destroy_unlocked(struct sweet_vk *vk, VkBuffer buf, VkDeviceMemory mem);
 static int svk_zombie_add(int is_tex, const struct sweet_vk_tex *t, VkBuffer buf, VkDeviceMemory mem);
 
+/* old images of renamed targets (SMTL_VK_RENAME), reused for the next rename of the same size */
+#define SVK_SPARES 6	/* a frame renames 1125x1344 up to 3 times (6 MB each), two batches can be in flight */
+static struct sweet_vk_tex svk_spare[SVK_SPARES];
+static unsigned svk_nspare;
+
+/* a full pool lets its oldest spare go: spares of a size no longer renamed must not block the pool */
+static void
+svk_spare_put(struct sweet_vk *vk, const struct sweet_vk_tex *t)
+{
+	if (svk_nspare >= SVK_SPARES) {
+		sweet_vk_tex_destroy_unlocked(vk, &svk_spare[0]);
+		memmove(&svk_spare[0], &svk_spare[1], (SVK_SPARES - 1) * sizeof(svk_spare[0]));
+		svk_nspare--;
+	}
+	svk_spare[svk_nspare++] = *t;
+}
+
 static void
 svk_note_done(uint64_t serial)
 {
@@ -1145,7 +1162,9 @@ svk_zombies_reap(struct sweet_vk *vk)
 		struct svk_zombie *z = &svk_zombie[i];
 
 		if (z->tag <= svk_serial_done) {
-			if (z->is_tex) {
+			if (z->is_tex == 2) {
+				svk_spare_put(vk, &z->t);	/* a renamed target's old image waits for the next rename (svk_rename) */
+			} else if (z->is_tex) {
 				sweet_vk_tex_destroy_unlocked(vk, &z->t);
 			} else {
 				sweet_vk_buffer_destroy_unlocked(vk, z->buf, z->mem);
@@ -3586,7 +3605,10 @@ static unsigned long svk_pend_passes, svk_pend_draws;
 static unsigned long long svk_tile_bytes;	/* copied between tiled images and their surfaces (perf) */
 /* why an open merged pass was ended by a draw (perf): 0 other target, 1 other batch, 2 pass, 3 clear, 4 fetch, 5 target barrier,
  * 6 reads its target, 7 texture barrier, 8 full or perf; ends by uploads, mips, twins and batch ends are not counted */
-static unsigned long svk_pend_why[11];	/* [9]: fetch draws that joined a group, [10]: draws that opened a side pass (no pass end) */	/* render passes begun for CA draws, and the draws in them (perf) */
+/* [9]: fetch draws that joined a group, [10]: draws that opened a side pass (no pass end); the "target" ends [0] split by cause:
+ * [11] the other open pass reads this draw's target, [12] this draw samples the other pass's target, [13] a third target (the
+ * older pass goes out); [14]: draws that joined their pass with a barrier on a texture the pass does not read (SMTL_VK_BARJOIN) */
+static unsigned long svk_pend_why[17];	/* [15]: targets renamed at a clear (SMTL_VK_RENAME), [16]: of them from a new image */	/* render passes begun for CA draws, and the draws in them (perf) */
 
 static int
 svk_merge_on(void)
@@ -3860,6 +3882,25 @@ svk_side_on(void)
 	return on;
 }
 
+/*
+ * SMTL_VK_BARJOIN=1 (2026-12-28, default off until checked by eye): a draw whose texture needs a barrier joins the open pass of
+ * its target when that pass samples nothing of the texture. The barrier is recorded at once, the open pass only when it ends, so
+ * the barrier still lies before all of the pass's draws, none of which reads the texture. "texture barrier" ended 570-750 passes
+ * per 2 s in swipes (perf pass ends, runs cycle-20261228T012101Z and T014332Z). The other open pass is already checked this way.
+ */
+static int
+svk_barjoin_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_VK_BARJOIN");
+
+		on = e != NULL && *e == '1';
+	}
+	return on;
+}
+
 static int
 svk_pp_reads(const struct svk_pendpass *q, const struct sweet_vk_tex *t)
 {
@@ -3885,6 +3926,105 @@ svk_pp_note_read(struct svk_pendpass *q, struct sweet_vk_tex *t)
 		return;
 	}
 	q->reads[q->nreads++] = t;
+}
+
+/*
+ * SMTL_VK_RENAME=1 (2026-12-28, default off until checked by eye): CA renders a folder icon or backdrop into a small target,
+ * samples it in the big target, clears it and renders the next one: each clear ended the open pass of the big target, which
+ * still sampled the old contents, and the big target was loaded and stored again (SMTL_PASS_DUMP of a swipe frame, run
+ * cycle-20261228T023313Z: 5 passes on 1125x2436 a frame, 3 of them cut by clears of 1125x1344). A clear throws the whole
+ * level away (CmdClearColorImage), so the target may take a new image there: the open pass keeps sampling the old image,
+ * which waits as a zombie until its batch has run and then becomes a spare for the next rename of that size. Only plain
+ * single-level images of 4 bytes a pixel (no IOSurface memory, no tiled twin, not the fetch shadow) whose own target pass is
+ * not open; the open passes forget that they read the texture, since what they read is no longer it.
+ */
+static int
+svk_rename_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_VK_RENAME");
+
+		on = e != NULL && *e == '1';
+	}
+	return on;
+}
+
+static void
+svk_rename(struct sweet_vk *vk, struct sweet_vk_tex *t)
+{
+	struct sweet_vk_tex nt, old;
+	int read = 0, fresh = 0;
+	unsigned i;
+
+	if (t->levels > 1 || t->tiled || t->lin_image != VK_NULL_HANDLE || t == &ca_shadow || t->bpp != 4 ||
+	    t->image == VK_NULL_HANDLE || sweet_vk_tex_imported(t)) {
+		return;
+	}
+	for (int k = 0; k < 2; k++) {
+		const struct svk_pendpass *q = &svk_pp[k];
+
+		if (q->n == 0) {
+			continue;
+		}
+		if (q->target == t || q->reads_full) {
+			return;
+		}
+		read |= svk_pp_reads(q, t);
+	}
+	if (!read) {
+		return;
+	}
+	for (i = 0; i < svk_nspare; i++) {
+		if (svk_spare[i].width == t->width && svk_spare[i].height == t->height && svk_spare[i].vk_format == t->vk_format &&
+		    svk_spare[i].levels <= 1) {
+			break;
+		}
+	}
+	if (i < svk_nspare) {
+		nt = svk_spare[i];
+		svk_spare[i] = svk_spare[--svk_nspare];
+	} else {
+		memset(&nt, 0, sizeof(nt));
+		if (sweet_vk_tex_create_unlocked(vk, t->vk_format, t->bpp, t->width, t->height, 1, &nt) != 0) {
+			return;
+		}
+		fresh = 1;
+	}
+	old = *t;
+	/* the staging buffer belongs to the texture, not to its image */
+	nt.stage = old.stage;
+	nt.stage_mem = old.stage_mem;
+	nt.stage_map = old.stage_map;
+	nt.stage_size = old.stage_size;
+	old.stage = VK_NULL_HANDLE;
+	old.stage_mem = VK_NULL_HANDLE;
+	old.stage_map = NULL;
+	old.stage_size = 0;
+	if (!svk_zombie_add(2, &old, VK_NULL_HANDLE, VK_NULL_HANDLE)) {
+		/* nothing in flight or no room: keep the image (and give the new one back) */
+		nt.stage = VK_NULL_HANDLE;
+		nt.stage_mem = VK_NULL_HANDLE;
+		nt.stage_map = NULL;
+		nt.stage_size = 0;
+		svk_spare_put(vk, &nt);
+		return;
+	}
+	*t = nt;
+	for (int k = 0; k < 2; k++) {
+		struct svk_pendpass *q = &svk_pp[k];
+		unsigned m = 0;
+
+		for (unsigned r = 0; r < q->nreads; r++) {
+			if (q->reads[r] != t) {
+				q->reads[m++] = q->reads[r];
+			}
+		}
+		q->nreads = m;
+	}
+	svk_pend_why[15]++;
+	svk_pend_why[16] += (unsigned long)fresh;
 }
 
 static int
@@ -3944,6 +4084,9 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 	 * target many times per frame, and destroying it per draw was the first suspect for the abort after
 	 * the pass (run cycle-20261207T030905Z). */
 	lvl = d->target_level < d->target->levels ? d->target_level : 0;
+	if (d->clear && lvl == 0 && svk_rename_on() && svk_merge_on() && svk_side_on()) {
+		svk_rename(vk, d->target);
+	}
 	lw = d->target->width >> lvl ? d->target->width >> lvl : 1;
 	lh = d->target->height >> lvl ? d->target->height >> lvl : 1;
 	if (lvl > 0) {
@@ -4324,6 +4467,16 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 			}
 			if (dep) {
 				svk_pend_why[0]++;
+				if (q->cb == cb && q->target != d->target && svk_pp_reads(q, d->target)) {
+					svk_pend_why[11]++;
+				} else {
+					for (unsigned k = 0; k < d->tex_count && k < 16; k++) {
+						if (d->tex[k] != NULL && d->tex[k] == q->target) {
+							svk_pend_why[12]++;
+							break;
+						}
+					}
+				}
 				svk_pcur = q;
 				svk_pend_close_cur();
 			}
@@ -4335,6 +4488,7 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 				/* both open for other targets: the older one goes out */
 				svk_pcur = svk_pp[0].order < svk_pp[1].order ? &svk_pp[0] : &svk_pp[1];
 				svk_pend_why[0]++;
+				svk_pend_why[13]++;
 				svk_pend_close_cur();
 				freep = svk_pcur;
 			} else if ((freep == &svk_pp[0] ? svk_pp[1].n : svk_pp[0].n) != 0) {
@@ -4348,15 +4502,22 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		int join = mergeable && svk_pend.cb == cb && svk_pend.fb == fb && svk_pend.n < SVK_PEND_MAX &&
 		    svk_pass_compatible(svk_pend.pass, d->pass) && !d->clear && (!(d->var && d->fetch) || defer_fetch) &&
 		    !svk_barrier_due(d->target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, lvl, 1);
-		int fetch_conflict = 0;
+		int fetch_conflict = 0, barjoin = 0;
 
 		for (unsigned i = 0; join && i < d->tex_count && i < 16; i++) {
 			if (d->tex[i] == d->target) {
 				join = 0;	/* reads its own target (a mip chain built by draws, or a feedback loop) */
 			} else if (d->var && d->tex[i] != NULL &&
 			    svk_barrier_due(d->tex[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, d->tex[i]->levels ? d->tex[i]->levels : 1)) {
-				join = 0;
+				if (svk_barjoin_on() && !svk_pp_reads(&svk_pend, d->tex[i])) {
+					barjoin = 1;
+				} else {
+					join = 0;
+				}
 			}
+		}
+		if (join && barjoin) {
+			svk_pend_why[14]++;
 		}
 		if (join && defer_fetch && svk_pend.split != SVK_NOSPLIT) {
 			/* a second fetch draw of the group: its region must be as the group's copy saw it */
