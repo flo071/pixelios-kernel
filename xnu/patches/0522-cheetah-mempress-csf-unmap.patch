@@ -1,0 +1,937 @@
+SWEET MEMPRESS / CSF UNMAP (patch 0522): memory pressure diagnosis and fixes on cheetah (runs ca104-ca119, 2026-12-19/20). (1) New bsd/dev/sweet_mempress.c, started from SweetPlatformExpert: an earlier VM pressure warning/critical (boot-arg sweetmempress_warn=percent available, default off = stock answers in vm_pageout.c) and a background kill step: at critical or compressor >= sweetmempress_kill_mib (default 768, 0 = off) at most every 2 s the biggest process below jetsam band 80 (UI_SUPPORT) with >= 16 MiB footprint is killed through memorystatus_kill_process_sync (kern_memorystatus.c sweet_memorystatus_kill_background; a name killed in the last 60 s is skipped, after the CollectionsPoster respawn loop of ca109). kern_memorystatus_notify.c logs pressure note recipients and listeners. (2) SweetMaliCSF.cpp boFree, boot-arg sweetcsfunmap=1 (default off): the client mappings of a freed BO are dropped. IOUserClient keeps each IOMemoryMap of clientMemoryForType in its mappings set until IOConnectUnmapMemory64 or client close; PanVK unmaps with plain munmap and the shim never unmaps, so ca116 held 920 MiB in 354 IOBufferMemoryDescriptors for this client while 300 MiB of BOs were open. Releasing such a map unmaps its range, a deallocate over a hole when the task had already unmapped it: EXC_GUARD kGUARD_EXC_DEALLOC_GAP in backboardd at the BO address on every respawn (ca117). Each map is therefore classified: no VM entry left in its range (mach_vm_region) -> taskDied then release, nothing unmapped; a resident page of the range is the BO page (pmap_find_phys against getPhysicalSegment) -> release, which unmaps as IOConnectUnmapMemory64 does; otherwise (range reused, nothing resident) the map is put back. ca119: wired at the end 1546 -> 785 MiB, pressure level 0, no guard exception; ca118 hung once at idle with no panic log (not seen again in ca119). (3) Diagnostics: sweet_cpustat.c per-process rows gain prio/state/iokit/wired, the vm row gains surfaces/gpu-own/gpu-imported/pressure, new CPUSTAT wired breakdown line (compressor gpu surfaces boot zones pagetables iomalloc pageable unmapped kept), every third window the top wired sites (vm_page_diagnose) and the top callers of big (>= 256 KiB) IOBufferMemoryDescriptor/IOMalloc/IOMallocAligned blocks (IOBufferMemoryDescriptor.cpp keeps the table, IOLib.cpp books into it); SweetMaliCSF own/import byte counters, SweetSurface wired bytes. SweetHID touch script 24 -> 32 steps, buffer 256 -> 768. Writes no hardware register. Sources: xnu IOUserClient.cpp is_io_connect_unmap_memory_from_task / removeMappingForDescriptor, IOMemoryDescriptor.cpp IOMemoryMap::taskDied/unmap, vm_map.c kGUARD_EXC_DEALLOC_GAP, kern_memorystatus.h bands, Mesa panvk_device_memory.c os_munmap.
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 4bc0d2f..ba5d0cb 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/sweet_wdt.c			standard
+ bsd/dev/sweet_touch_tcm.c		standard
+ bsd/dev/sweet_pwrkey_acpm.c		standard
+ bsd/dev/sweet_gputherm.c		standard
++bsd/dev/sweet_mempress.c		standard
+ bsd/dev/sweet_max77759.c		standard
+ bsd/dev/sweet_wdt_keepalive.c		standard
+ bsd/dev/sweet_stall.c			standard
+diff --git a/bsd/dev/sweet_cpustat.c b/bsd/dev/sweet_cpustat.c
+index fd3a80b..35aeb37 100644
+--- a/bsd/dev/sweet_cpustat.c
++++ b/bsd/dev/sweet_cpustat.c
+@@ -4,6 +4,7 @@
+  * Boot-arg sweetcpustat=N (seconds, default 60, 0 = off). Every N seconds one kernel thread prints
+  *   CPUSTAT --- up <ms> ms | ufs ios <n> cmds <n> KiB <n> busy <ms> lockwait <ms> maxcmd <us> (cumulative since boot)
+  *   CPUSTAT p <pid> <name> user <ms> sys <ms>        (cumulative CPU of every process with >= 100 ms)
++ *   CPUSTAT m <pid> <name> footprint <MiB> resident <MiB> compressed <MiB>   (TASK_VM_INFO, every process with a footprint >= 32 MiB)
+  *   CPUSTAT truncated <n> rows (cap <CS_MAX_LINES>; watched rows not capped)   (only when rows were dropped)
+  * Patch 0175 (AP-173): pid 1 and every process named in sweetcpuwatch get their CPUSTAT p row on every full sample,
+  * whatever their CPU and outside the CS_MAX_LINES cap; the cap now counts and reports what it drops, and a process
+@@ -31,6 +32,10 @@
+ #include <kern/counter.h>
+ #include <mach/task_info.h>
+ #include <pexpert/pexpert.h>
++#include <kern/kalloc.h>
++#include <mach_debug/zone_info.h>
++#include <mach/vm_statistics.h>
++#include <vm/vm_kern.h>
+ 
+ /* patch 0362: the VM page-movement counters, declared as osfmk/kern/host_statistics.h:45-57 declares them (that header is not an installed private header); defined in osfmk/kern/host.c:120-132 */
+ SCALABLE_COUNTER_DECLARE(vm_statistics_pageins);
+@@ -40,6 +45,24 @@ SCALABLE_COUNTER_DECLARE(vm_statistics_compressions);
+ SCALABLE_COUNTER_DECLARE(vm_statistics_swapins);
+ SCALABLE_COUNTER_DECLARE(vm_statistics_swapouts);
+ extern task_t proc_task(proc_t);
++extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_speculative_count, vm_page_wire_count;   /* osfmk/vm/vm_resident.c */
++extern uint32_t c_segment_pages_compressed;    /* osfmk/vm/vm_compressor.c: uncompressed pages held by the compressor */
++extern unsigned int memorystatus_vm_pressure_level;   /* bsd/kern/kern_memorystatus_notify.c: 0 normal, 1 warning, 2 urgent, 3 critical (vm_pressure_level_t) */
++extern uint64_t sweet_surface_wired_bytes(void);   /* iokit/Kernel/arm/SweetSurface.cpp (patch 0522): live buffer IOSurfaces */
++extern uint64_t sweet_csf_own_bytes_total(void);    /* iokit/Kernel/arm/SweetMaliCSF.cpp (patch 0522): GPU buffers of all clients */
++extern uint64_t sweet_csf_import_bytes_total(void); /* same, IOSurfaces imported as GPU buffers */
++extern unsigned sweet_csf_unmapped_total(void);       /* same: client mappings dropped with their BO */
++extern unsigned sweet_csf_unmap_kept_total(void);     /* same: mappings left in place (range reused or not resident) */
++/* wired breakdown (patch 0522): run cycle-20261219T222034Z had ~1.2 GiB wired outside compressor, GPU buffers and surfaces */
++extern size_t zone_pages_wired;                     /* osfmk/kern/zalloc.c */
++extern unsigned int inuse_pmap_pages_count;          /* osfmk/arm/pmap/pmap_data.c: page-table pages */
++extern unsigned int vm_page_wire_count_initial;     /* osfmk/vm/vm_page.h: wired at startup */
++extern size_t debug_iomalloc_size;                  /* iokit/Kernel/IOKitDebug.cpp */
++extern vm_size_t debug_iomallocpageable_size;       /* same */
++extern uint64_t get_task_iokit_mapped(task_t);      /* osfmk/kern/task.h */
++extern uint64_t get_task_wired_mem(task_t);
++#define CS_MIB(pages) ((uint64_t)(pages) * PAGE_SIZE_64 >> 20)
++#define CS_MEM_MIN_MIB 32ull
+ extern int hz;
+ extern uint64_t sweet_ufs_stat[10];    /* ios, cmds, bytes (r+w), busy abs, lockwait abs, max cmd abs, read bytes, write bytes, read ios, write ios (sweet_ufs.c) */
+ extern kern_return_t task_info(task_t, task_flavor_t, task_info_t, mach_msg_type_number_t *);
+@@ -102,6 +125,16 @@ cs_proc(proc_t p, __unused void *arg)
+ 			} else if (u + s >= 100) {
+ 				cs_dropped++;
+ 			}
++			{   /* memory row: processes with a phys_footprint of CS_MEM_MIN_MIB or more (read-only task_info TASK_VM_INFO) */
++				task_vm_info_data_t vi;
++				mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
++
++				if (task_info(task, TASK_VM_INFO, (task_info_t)&vi, &vcnt) == KERN_SUCCESS && (vi.phys_footprint >> 20) >= CS_MEM_MIN_MIB) {
++					printf("CPUSTAT m %d %s footprint %llu MiB resident %llu MiB compressed %llu MiB prio %d state 0x%x iokit %llu wired %llu MiB\n",
++					    pid, name, (uint64_t)vi.phys_footprint >> 20, (uint64_t)vi.resident_size >> 20, (uint64_t)vi.compressed >> 20,
++					    p->p_memstat_effectivepriority, p->p_memstat_state, get_task_iokit_mapped(task) >> 20, get_task_wired_mem(task) >> 20);
++				}
++			}
+ 		} else {
+ 			cs_skipped++;
+ 			if (watched) {
+@@ -149,8 +182,72 @@ cs_vm_row(uint64_t now)
+ 		counter_load(&vm_statistics_compressions), counter_load(&vm_statistics_decompressions),
+ 		counter_load(&vm_statistics_swapins), counter_load(&vm_statistics_swapouts),
+ 	};
+-	printf("CPUSTAT vm up %llu ms window %llu ms | pageins %llu pageouts %llu compressions %llu decompressions %llu swapins %llu swapouts %llu\n",
+-	    now, now - prev_ms, cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2], cur[3] - prev[3], cur[4] - prev[4], cur[5] - prev[5]);
++	printf("CPUSTAT vm up %llu ms window %llu ms | pageins %llu pageouts %llu compressions %llu decompressions %llu swapins %llu swapouts %llu"
++	    " | MiB free %llu active %llu inactive %llu spec %llu wired %llu in-compressor %llu surfaces %llu gpu-own %llu gpu-imported %llu | pressure %u\n",
++	    now, now - prev_ms, cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2], cur[3] - prev[3], cur[4] - prev[4], cur[5] - prev[5],
++	    CS_MIB(vm_page_free_count), CS_MIB(vm_page_active_count), CS_MIB(vm_page_inactive_count), CS_MIB(vm_page_speculative_count),
++	    CS_MIB(vm_page_wire_count), CS_MIB(c_segment_pages_compressed), sweet_surface_wired_bytes() >> 20,
++	    sweet_csf_own_bytes_total() >> 20, sweet_csf_import_bytes_total() >> 20,
++	    memorystatus_vm_pressure_level);
++	/* own line: the vm row is already near the log's line length (run cycle-20261219T224725Z cut it) */
++	printf("CPUSTAT wired MiB total %llu compressor %llu gpu %llu surfaces %llu boot %llu zones %llu pagetables %llu iomalloc %llu pageable %llu unmapped %u kept %u\n",
++	    CS_MIB(vm_page_wire_count), CS_MIB(c_segment_pages_compressed),
++	    (sweet_csf_own_bytes_total() + sweet_csf_import_bytes_total()) >> 20, sweet_surface_wired_bytes() >> 20,
++	    CS_MIB(vm_page_wire_count_initial), CS_MIB(zone_pages_wired), CS_MIB(inuse_pmap_pages_count),
++	    (uint64_t)debug_iomalloc_size >> 20, (uint64_t)debug_iomallocpageable_size >> 20, sweet_csf_unmapped_total(), sweet_csf_unmap_kept_total());
++	{   /* every third window: the biggest wired allocation sites (vm_page_diagnose, what zprint/mach_memory_info show) */
++		static unsigned n_rows;
++
++		if (n_rows++ % 3 == 0) {
++			uint32_t n = vm_page_diagnose_estimate();
++			mach_memory_info_t *mi = n ? kalloc_data(n * sizeof(*mi), Z_WAITOK) : NULL;
++
++			if (mi != NULL && vm_page_diagnose(mi, n, 0, false) == KERN_SUCCESS) {
++				delay(20000);
++				for (unsigned k = 0; k < 8; k++) {
++					unsigned best = n;
++
++					for (unsigned i = 0; i < n; i++) {
++						if ((mi[i].flags & VM_KERN_SITE_ZONE) || (mi[i].flags & VM_KERN_SITE_TYPE) == VM_KERN_SITE_COUNTER ||
++						    mi[i].size < (8ull << 20)) {
++							continue;
++						}
++						if (best == n || mi[i].size > mi[best].size) {
++							best = i;
++						}
++					}
++					if (best == n) {
++						break;
++					}
++					printf("CPUSTAT wsite %u: %llu MiB flags %#llx tag %u site %#llx %.*s\n", k, mi[best].size >> 20,
++					    mi[best].flags, mi[best].tag, mi[best].site, (int)MACH_MEMORY_INFO_NAME_MAX_LEN, mi[best].name);
++					mi[best].size = 0;
++					delay(2000);   /* the USB log drops lines that come too close together */
++				}
++			}
++			if (mi != NULL) {
++				kfree_data(mi, n * sizeof(*mi));
++			}
++		}
++	}
++	{   /* every third window: callers holding the big IOBufferMemoryDescriptors (IOBufferMemoryDescriptor.cpp, patch 0522) */
++		extern unsigned sweet_iobmd_top(uintptr_t *caller, uint64_t *bytes, uint32_t *count, unsigned n, unsigned *dropped);
++		static unsigned n_iob;
++		uintptr_t c[8];
++		uint64_t b[8];
++		uint32_t k[8];
++		unsigned dropped = 0, got;
++
++		if (n_iob++ % 3 == 1) {
++			got = sweet_iobmd_top(c, b, k, 8, &dropped);
++			delay(20000);   /* the first line right after the wired row got lost every time (run cycle-20261219T234729Z) */
++			for (unsigned i = 0; i < got; i++) {
++				printf("CPUSTAT iobmd %u: %llu MiB in %u from %#lx%s\n", i, b[i] >> 20, k[i], (unsigned long)c[i],
++				    i == 0 && dropped ? " (some not booked)" : "");
++				delay(2000);
++			}
++		}
++	}
+ 	memcpy(prev, cur, sizeof(prev));
+ 	prev_ms = now;
+ }
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 30ef1f7..130bb6c 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -4435,6 +4435,77 @@ proc_jetsam_state_is_active_locked(proc_t p)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET MEMPRESS (patch 0522): this kernel has no CONFIG_JETSAM, so nothing ends a background app when memory runs out
++ * (cheetah thrashed until the UI froze, runs of 2026-12-19). Called by bsd/dev/sweet_mempress.c on critical memory: kill ONE
++ * process, jetsam's order: the lowest effective priority band first (memorystatus_get_first/next_proc_locked walk the
++ * bands upward), only bands below max_prio (the caller passes JETSAM_PRIORITY_UI_SUPPORT, so SpringBoard 160, backboardd
++ * 170, launchd 180, the foreground app and the wallpaper posters are never candidates), no name killed in the last 60 s, and in that band the biggest phys_footprint of at
++ * least min_bytes. The kill goes through memorystatus_kill_process_sync (stock jetsam path, reason VM compressor space
++ * shortage). Returns the pid killed or 0; name/prio/footprint of the victim are written for the caller's log line.
++ */
++static boolean_t memorystatus_kill_process_sync(pid_t victim_pid, uint32_t cause, os_reason_t jetsam_reason);
++int sweet_memorystatus_kill_background(int32_t max_prio, uint64_t min_bytes, char *name, size_t name_len, int32_t *prio_out, uint64_t *bytes_out);
++int
++sweet_memorystatus_kill_background(int32_t max_prio, uint64_t min_bytes, char *name, size_t name_len, int32_t *prio_out, uint64_t *bytes_out)
++{
++	unsigned int b = 0;
++	proc_t p, best = PROC_NULL;
++	uint64_t best_bytes = 0, now = mach_absolute_time(), minute;
++	pid_t pid = 0;
++	os_reason_t reason;
++	static char recent[8][2 * MAXCOMLEN + 1];   /* names killed in the last 60 s: a respawning daemon is not killed in a loop */
++	static uint64_t recent_t[8];
++	static unsigned int recent_next;
++
++	nanoseconds_to_absolutetime(60 * NSEC_PER_SEC, &minute);
++
++	proc_list_lock();
++	for (p = memorystatus_get_first_proc_locked(&b, TRUE); p != PROC_NULL; p = memorystatus_get_next_proc_locked(&b, p, TRUE)) {
++		uint64_t bytes;
++
++		if (p->p_memstat_effectivepriority >= max_prio) {
++			break;
++		}
++		if (best != PROC_NULL && p->p_memstat_effectivepriority != best->p_memstat_effectivepriority) {
++			break;  /* the lowest band with a candidate wins */
++		}
++		if (proc_getpid(p) <= 1 || (p->p_memstat_state & (P_MEMSTAT_TERMINATED | P_MEMSTAT_ERROR | P_MEMSTAT_LOCKED)) || proc_task(p) == TASK_NULL) {
++			continue;
++		}
++		bytes = get_task_phys_footprint(proc_task(p));
++		for (unsigned int i = 0; i < 8 && bytes >= min_bytes; i++) {
++			if (recent_t[i] != 0 && now - recent_t[i] < minute && strcmp(recent[i], proc_best_name(p)) == 0) {
++				bytes = 0;
++			}
++		}
++		if (bytes >= min_bytes && bytes > best_bytes) {
++			best = p;
++			best_bytes = bytes;
++		}
++	}
++	if (best != PROC_NULL) {
++		pid = proc_getpid(best);
++		strlcpy(name, proc_best_name(best), name_len);
++		*prio_out = best->p_memstat_effectivepriority;
++		*bytes_out = best_bytes;
++		strlcpy(recent[recent_next], name, sizeof(recent[0]));
++		recent_t[recent_next] = now;
++		recent_next = (recent_next + 1) % 8;
++	}
++	proc_list_unlock();
++	if (pid == 0) {
++		return 0;
++	}
++	reason = os_reason_create(OS_REASON_JETSAM, JETSAM_REASON_MEMORY_VMCOMPRESSOR_SPACE_SHORTAGE);
++	if (memorystatus_kill_process_sync(pid, kMemorystatusKilledVMCompressorSpaceShortage, reason) != TRUE) {
++		return -pid;
++	}
++	return pid;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
++
+ static boolean_t
+ memorystatus_kill_process_sync(pid_t victim_pid, uint32_t cause, os_reason_t jetsam_reason)
+ {
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+index c8698c5..3fb3742 100644
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -396,6 +396,15 @@ memorystatus_knote_register(struct knote *kn)
+ {
+ 	int error = 0;
+ 
++	{   /* SWEET MEMPRESS (patch 0522): who listens, first 120 */
++		static int sweet_mp_regs;
++		if (sweet_mp_regs < 120) {
++			proc_t kp = knote_get_kq(kn)->kq_p;
++			sweet_mp_regs++;
++			printf("SWEET MEMPRESS: listener pid %d %s fflags 0x%x prio %d\n", proc_getpid(kp), proc_best_name(kp), kn->kn_sfflags,
++			    kp->p_memstat_effectivepriority);
++		}
++	}
+ 	memorystatus_klist_lock();
+ 
+ 	/*
+@@ -1639,6 +1648,13 @@ memorystatus_update_vm_pressure(boolean_t target_foreground_process)
+ 		}
+ 
+ 		KNOTE(&dispatch_klist, (level_snapshot != kVMPressureNormal) ? kMemorystatusPressure : kMemorystatusNoPressure);
++		{   /* SWEET MEMPRESS (patch 0522): who got the note, first 200 */
++			static int sweet_mp_notes;
++			if (sweet_mp_notes < 200) {
++				sweet_mp_notes++;
++				printf("SWEET MEMPRESS: note level %d to pid %d %s\n", (int)level_snapshot, target_pid, proc_best_name(target_proc));
++			}
++		}
+ 
+ 		SLIST_FOREACH_SAFE(kn_cur, &dispatch_klist, kn_selnext, kn_temp) {
+ 			KNOTE_DETACH(&dispatch_klist, kn_cur);
+diff --git a/iokit/Kernel/IOBufferMemoryDescriptor.cpp b/iokit/Kernel/IOBufferMemoryDescriptor.cpp
+index fd09db9..c24ea0c 100644
+--- a/iokit/Kernel/IOBufferMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOBufferMemoryDescriptor.cpp
+@@ -40,6 +40,115 @@
+ 
+ #include "IOKitKernelInternal.h"
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * SWEET MEMPRESS (patch 0522): which callers hold the big IOBufferMemoryDescriptors. Run cycle-20261219T233051Z had
++ * 993 MiB wired under VM_KERN_MEMORY_IOKIT, ~1 GiB of it outside the GPU buffers and buffer surfaces we count. Buffers of
++ * 256 KiB or more made by the factories below are booked to their caller (__builtin_return_address(0) of the factory)
++ * until free(); sweet_cpustat.c prints the top callers (unslid, symbolise against the kernel).
++ */
++#define SWEET_IOBMD_LIVE 8192
++#define SWEET_IOBMD_SITES 128
++static struct { const void *md; uint16_t site; } sweet_iobmd_live[SWEET_IOBMD_LIVE];
++static struct { uintptr_t caller; uint64_t bytes; uint32_t count; } sweet_iobmd_site[SWEET_IOBMD_SITES];
++static unsigned sweet_iobmd_n_sites, sweet_iobmd_dropped;
++static IOSimpleLock *sweet_iobmd_lock;
++
++extern "C" void sweet_iobmd_book(const void *md, uintptr_t caller, uint64_t bytes);
++extern "C" void
++sweet_iobmd_book(const void *md, uintptr_t caller, uint64_t bytes)
++{
++	if (md == NULL || bytes < (256u << 10)) {
++		return;
++	}
++	if (sweet_iobmd_lock == NULL) {
++		IOSimpleLock *l = IOSimpleLockAlloc();
++		if (l == NULL || !OSCompareAndSwapPtr(NULL, l, (void * volatile *)&sweet_iobmd_lock)) {
++			if (l != NULL) {
++				IOSimpleLockFree(l);
++			}
++		}
++		if (sweet_iobmd_lock == NULL) {
++			return;
++		}
++	}
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(sweet_iobmd_lock);
++	unsigned s, i;
++	for (s = 0; s < sweet_iobmd_n_sites && sweet_iobmd_site[s].caller != caller; s++) {
++	}
++	if (s == sweet_iobmd_n_sites && s < SWEET_IOBMD_SITES) {
++		sweet_iobmd_site[s].caller = caller;
++		sweet_iobmd_n_sites++;
++	}
++	for (i = 0; i < SWEET_IOBMD_LIVE && sweet_iobmd_live[i].md != NULL; i++) {
++	}
++	if (s < SWEET_IOBMD_SITES && i < SWEET_IOBMD_LIVE) {
++		sweet_iobmd_live[i].md = md;
++		sweet_iobmd_live[i].site = (uint16_t)s;
++		sweet_iobmd_site[s].bytes += bytes;
++		sweet_iobmd_site[s].count++;
++	} else {
++		sweet_iobmd_dropped++;
++	}
++	IOSimpleLockUnlockEnableInterrupt(sweet_iobmd_lock, is);
++}
++
++extern "C" void sweet_iobmd_unbook(const void *md, uint64_t bytes);
++extern "C" void
++sweet_iobmd_unbook(const void *md, uint64_t bytes)
++{
++	if (sweet_iobmd_lock == NULL || bytes < (256u << 10)) {
++		return;
++	}
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(sweet_iobmd_lock);
++	for (unsigned i = 0; i < SWEET_IOBMD_LIVE; i++) {
++		if (sweet_iobmd_live[i].md == md) {
++			unsigned s = sweet_iobmd_live[i].site;
++			sweet_iobmd_site[s].bytes -= bytes;
++			sweet_iobmd_site[s].count--;
++			sweet_iobmd_live[i].md = NULL;
++			break;
++		}
++	}
++	IOSimpleLockUnlockEnableInterrupt(sweet_iobmd_lock, is);
++}
++
++/* top n callers by live bytes, into out[] (caller unslid, bytes, count); returns how many */
++extern "C" unsigned sweet_iobmd_top(uintptr_t *caller, uint64_t *bytes, uint32_t *count, unsigned n, unsigned *dropped);
++extern "C" unsigned
++sweet_iobmd_top(uintptr_t *caller, uint64_t *bytes, uint32_t *count, unsigned n, unsigned *dropped)
++{
++	unsigned got = 0;
++	bool used[SWEET_IOBMD_SITES] = { false };
++
++	*dropped = sweet_iobmd_dropped;
++	if (sweet_iobmd_lock == NULL) {
++		return 0;
++	}
++	IOInterruptState is = IOSimpleLockLockDisableInterrupt(sweet_iobmd_lock);
++	for (; got < n; got++) {
++		unsigned best = SWEET_IOBMD_SITES;
++		for (unsigned s = 0; s < sweet_iobmd_n_sites; s++) {
++			if (!used[s] && sweet_iobmd_site[s].bytes != 0 && (best == SWEET_IOBMD_SITES || sweet_iobmd_site[s].bytes > sweet_iobmd_site[best].bytes)) {
++				best = s;
++			}
++		}
++		if (best == SWEET_IOBMD_SITES) {
++			break;
++		}
++		used[best] = true;
++		caller[got] = VM_KERNEL_UNSLIDE(sweet_iobmd_site[best].caller);
++		bytes[got] = sweet_iobmd_site[best].bytes;
++		count[got] = sweet_iobmd_site[best].count;
++	}
++	IOSimpleLockUnlockEnableInterrupt(sweet_iobmd_lock, is);
++	return got;
++}
++#define SWEET_IOBMD_BOOK(me, cap) sweet_iobmd_book((me).get(), (uintptr_t)__builtin_return_address(0), (uint64_t)(cap))
++#else
++#define SWEET_IOBMD_BOOK(me, cap) do { } while (0)
++#endif
++
+ #ifdef IOALLOCDEBUG
+ #include <libkern/c++/OSCPPDebug.h>
+ #endif
+@@ -503,6 +612,7 @@ IOBufferMemoryDescriptor::inTaskWithOptions(
+ 	if (me && !me->initWithPhysicalMask(inTask, options, capacity, alignment, 0)) {
+ 		me.reset();
+ 	}
++	SWEET_IOBMD_BOOK(me, capacity);
+ 	return me;
+ }
+ 
+@@ -524,6 +634,7 @@ IOBufferMemoryDescriptor::inTaskWithOptions(
+ 			me.reset();
+ 		}
+ 	}
++	SWEET_IOBMD_BOOK(me, capacity);
+ 	return me;
+ }
+ 
+@@ -539,6 +650,7 @@ IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+ 	if (me && !me->initWithPhysicalMask(inTask, options, capacity, 1, physicalMask)) {
+ 		me.reset();
+ 	}
++	SWEET_IOBMD_BOOK(me, capacity);
+ 	return me;
+ }
+ 
+@@ -578,6 +690,7 @@ IOBufferMemoryDescriptor::withOptions(
+ 	if (me && !me->initWithPhysicalMask(kernel_task, options, capacity, alignment, 0)) {
+ 		me.reset();
+ 	}
++	SWEET_IOBMD_BOOK(me, capacity);
+ 	return me;
+ }
+ 
+@@ -675,6 +788,9 @@ IOBufferMemoryDescriptor::free()
+ 	// after we call super::free()!
+ 	IOOptionBits     flags         = _flags;
+ 	IOOptionBits     internalFlags = _internalFlags;
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	sweet_iobmd_unbook(this, _capacity);
++#endif
+ 	IOOptionBits     options   = _options;
+ 	vm_size_t        size      = _capacity;
+ 	void *           buffer    = _buffer;
+diff --git a/iokit/Kernel/IOLib.cpp b/iokit/Kernel/IOLib.cpp
+index 7addbb3..a1623f3 100644
+--- a/iokit/Kernel/IOLib.cpp
++++ b/iokit/Kernel/IOLib.cpp
+@@ -62,6 +62,12 @@
+ #include <sys/msgbuf.h>
+ #include <console/serial_protos.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* patch 0522: big IOMalloc/IOMallocAligned blocks booked to their caller (IOBufferMemoryDescriptor.cpp keeps the table) */
++extern "C" void sweet_iobmd_book(const void *md, uintptr_t caller, uint64_t bytes);
++extern "C" void sweet_iobmd_unbook(const void *md, uint64_t bytes);
++#endif
++
+ #if IOKITSTATS
+ 
+ #define IOStatisticsAlloc(type, size) \
+@@ -320,6 +326,9 @@ zalloc_flags_t flags)
+ 
+ #if IOALLOCDEBUG
+ 		OSAddAtomicLong(size, &debug_iomalloc_size);
++#endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_iobmd_book(address, (uintptr_t)__builtin_return_address(0), size);
+ #endif
+ 		IOStatisticsAlloc(kIOStatisticsMalloc, size);
+ 	}
+@@ -333,6 +342,9 @@ IOFree_internal(struct kalloc_heap *kheap, void * inAddress, vm_size_t size)
+ 	void * address;
+ 
+ 	if ((address = inAddress)) {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_iobmd_unbook(inAddress, size);
++#endif
+ 		address = (typeof(address))(((uintptr_t) address) - sizeofIOLibMallocHeader);
+ 
+ #if IOTRACKING
+@@ -590,6 +602,9 @@ vm_size_t alignment, zalloc_flags_t flags)
+ 	if (address) {
+ #if IOALLOCDEBUG
+ 		OSAddAtomicLong(size, &debug_iomalloc_size);
++#endif
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		sweet_iobmd_book((void *)address, (uintptr_t)__builtin_return_address(0), size);
+ #endif
+ 		IOStatisticsAlloc(kIOStatisticsMallocAligned, size);
+ 	}
+@@ -600,6 +615,11 @@ vm_size_t alignment, zalloc_flags_t flags)
+ void
+ IOFreeAligned_internal(kalloc_heap_t kheap, void * address, vm_size_t size)
+ {
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (address) {
++		sweet_iobmd_unbook(address, size);
++	}
++#endif
+ 	vm_address_t            allocationAddress;
+ 	vm_size_t               adjustedSize;
+ 	IOLibPageMallocHeader * hdr;
+diff --git a/iokit/Kernel/arm/SweetMaliCSF.cpp b/iokit/Kernel/arm/SweetMaliCSF.cpp
+index a80238d..704999f 100644
+--- a/iokit/Kernel/arm/SweetMaliCSF.cpp
++++ b/iokit/Kernel/arm/SweetMaliCSF.cpp
+@@ -37,6 +37,96 @@
+ #include <pexpert/pexpert.h>
+ #include "../../../bsd/dev/sweet_mali_csf.h"
+ #include "SweetSurface.h"
++#include <libkern/OSAtomic.h>
++
++/* patch 0522: unmap a BO's client mappings when it is freed (boot-arg sweetcsfunmap=1), and how many were */
++static int sweet_csf_unmap_flag = -1;
++static unsigned sweet_csf_unmapped;
++static bool
++sweet_csf_unmap_on_close(void)
++{
++	if (sweet_csf_unmap_flag < 0) {
++		int v = 0;
++
++		sweet_csf_unmap_flag = PE_parse_boot_argn("sweetcsfunmap", &v, sizeof(v)) && v != 0;
++		IOLog("SWEET CSF uc: client mappings %s with their BO (sweetcsfunmap)\n", sweet_csf_unmap_flag ? "dropped" : "kept");
++	}
++	return sweet_csf_unmap_flag != 0;
++}
++static unsigned sweet_csf_unmap_kept;
++extern "C" {
++extern vm_map_t get_task_map(task_t);
++extern pmap_t get_task_pmap(task_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern kern_return_t mach_vm_region(vm_map_t map, mach_vm_offset_t *address, mach_vm_size_t *size,
++    vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *object_name);
++}
++/* 0 = the task has no VM entry left in the map's range, 1 = a resident page there is the BO's, 2 = cannot tell / other */
++static int
++sweet_csf_map_state(IOMemoryMap *map, IOMemoryDescriptor *md)
++{
++	task_t t = map->getAddressTask();
++	mach_vm_address_t va = map->getAddress();
++	mach_vm_size_t len = map->getLength();
++
++	if (t == NULL || va == 0 || len == 0) {
++		return 2;
++	}
++	vm_map_t vm = get_task_map(t);
++	pmap_t pm = get_task_pmap(t);
++	mach_vm_offset_t ra = va;
++	mach_vm_size_t rs = 0;
++	vm_region_basic_info_data_64_t info;
++	mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
++	mach_port_t obj = MACH_PORT_NULL;
++
++	if (vm == NULL || pm == NULL) {
++		return 2;
++	}
++	kern_return_t kr = mach_vm_region(vm, &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
++	if (kr != KERN_SUCCESS || ra >= va + len) {
++		return 0;
++	}
++	for (mach_vm_size_t o = 0; o < len && o < (512ull << PAGE_SHIFT); o += PAGE_SIZE) {
++		ppnum_t pn = pmap_find_phys(pm, (addr64_t)(va + o));
++		IOByteCount seg = 0;
++		addr64_t p;
++
++		if (pn == 0) {
++			continue;
++		}
++		p = md->getPhysicalSegment((IOByteCount)o, &seg, kIOMemoryMapperNone);
++		return (p != 0 && (ppnum_t)(p >> PAGE_SHIFT) == pn) ? 1 : 2;
++	}
++	return 2;
++}
++extern "C" unsigned sweet_csf_unmapped_total(void);
++extern "C" unsigned sweet_csf_unmap_kept_total(void);
++extern "C" unsigned
++sweet_csf_unmap_kept_total(void)
++{
++	return sweet_csf_unmap_kept;
++}
++extern "C" unsigned
++sweet_csf_unmapped_total(void)
++{
++	return sweet_csf_unmapped;
++}
++
++/* SWEET MEMPRESS (patch 0522): GPU buffer bytes of all user clients, own (boNew) and imported surfaces, for the CPUSTAT vm row */
++static volatile SInt64 sweet_csf_own_bytes, sweet_csf_import_bytes;
++extern "C" uint64_t sweet_csf_own_bytes_total(void);
++extern "C" uint64_t sweet_csf_import_bytes_total(void);
++extern "C" uint64_t
++sweet_csf_own_bytes_total(void)
++{
++	return (uint64_t)OSAddAtomic64(0, &sweet_csf_own_bytes);
++}
++extern "C" uint64_t
++sweet_csf_import_bytes_total(void)
++{
++	return (uint64_t)OSAddAtomic64(0, &sweet_csf_import_bytes);
++}
+ 
+ extern "C" uint32_t sweet_fb_panel_surface_id(void);   /* SweetFramebuffer.cpp, patch 0427: the panel surface id, 0 = none / not gs201 */
+ 
+@@ -245,6 +335,47 @@ SweetMaliCSFUserClient::boFree(unsigned slot)
+ 	struct csf_uc_bo *b = &fBo[slot];
+ 
+ 	fWired -= b->len;
++	OSAddAtomic64(-(SInt64)b->len, b->surf != NULL ? &sweet_csf_import_bytes : &sweet_csf_own_bytes);
++	/*
++	 * patch 0522: drop the client's CPU mappings of this BO with it. clientMemoryForType hands the descriptor to
++	 * IOUserClient, which keeps the IOMemoryMap in its `mappings` set until IOConnectUnmapMemory64 or client close.
++	 * PanVK unmaps with plain munmap (panvk_device_memory.c os_munmap) and the shim keeps its mapping, so every BO ever
++	 * mapped stayed wired until backboardd exited: run cycle-20261220T001423Z booked 920 MiB in 354 descriptors to this
++	 * user client while 300 MiB of BOs were open. Releasing the map unmaps its range; when the task already unmapped it
++	 * that is a deallocate over a hole and the task dies with EXC_GUARD (run cycle-20261220T003054Z, backboardd
++	 * at the BO's address on every respawn). So each map is checked first (sweet_csf_map_state):
++	 *   gone  - no VM entry left in its range: forget the address (taskDied, nothing to unmap), then release;
++	 *   ours  - a resident page of the range is this BO's page: release, which unmaps as IOConnectUnmapMemory64 would;
++	 *   other - something else lives there now (the range was reused) or nothing is resident: put the map back,
++	 *           the old behaviour (kept until the client closes).
++	 * Boot-arg sweetcsfunmap=1 (default off).
++	 */
++	if (sweet_csf_unmap_on_close() && b->md != NULL && !b->panel) {
++		for (unsigned i = 0; i < 8; i++) {
++			IOMemoryMap *map = removeMappingForDescriptor(b->md);
++
++			if (map == NULL) {
++				break;
++			}
++			int st = sweet_csf_map_state(map, b->md);
++
++			if (st == 0) {
++				map->taskDied();
++				map->release();
++				sweet_csf_unmapped++;
++			} else if (st == 1) {
++				map->release();
++				sweet_csf_unmapped++;
++			} else {
++				if (mappings != NULL) {
++					mappings->setObject(map);
++				}
++				map->release();
++				sweet_csf_unmap_kept++;
++				break;
++			}
++		}
++	}
+ 	b->md->complete();
+ 	b->md->release();
+ 	b->md = NULL;
+@@ -483,6 +614,7 @@ SweetMaliCSFUserClient::importSurface(uint32_t id, IOExternalMethodArguments *ar
+ 		IOLog("SWEET CSF uc: panel surface %u imported as bo %u (%#llx bytes, no cache operations)\n", id, slot + 1, len);
+ 	}
+ 	fWired += len;
++	OSAddAtomic64((SInt64)len, &sweet_csf_import_bytes);
+ 	CSF_UC_TRACE("SWEET CSF uc: importSurface %u -> bo %u len %#llx %ux%u bpr %u fmt %#x\n", id, slot + 1, len, s->width, s->height,
+ 	    s->bytesPerRow, s->pixelFormat);
+ 	args->scalarOutput[0] = slot + 1;
+@@ -583,6 +715,7 @@ SweetMaliCSFUserClient::externalMethod(uint32_t selector, IOExternalMethodArgume
+ 			fBo[slot].surf = NULL;
+ 			fBo[slot].panel = false;
+ 			fWired += len;
++			OSAddAtomic64((SInt64)len, &sweet_csf_own_bytes);
+ 			CSF_UC_TRACE("SWEET CSF uc: boNew %u len %#llx (wired %#llx)\n", slot + 1, len, fWired);
+ 			args->scalarOutput[0] = slot + 1;
+ 			args->scalarOutput[1] = len;
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 2d8839d..1f022eb 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -14,6 +14,7 @@
+ 
+ extern "C" void sweet_touch_tcm_start(void); /* bsd/dev/sweet_touch_tcm.c, no-op without ADT /sweet-tcm */
+ extern "C" void sweet_pwrkey_acpm_start(void); /* bsd/dev/sweet_pwrkey_acpm.c, no-op without ADT /sweet-pwrkey */
++extern "C" void sweet_mempress_start(void);   /* bsd/dev/sweet_mempress.c (patch 0522): earlier VM pressure warning */
+ extern "C" void sweet_gputherm_start(void); /* bsd/dev/sweet_gputherm.c (patch 0521), no-op without ADT /sweet-pwrkey */
+ extern "C" void sweet_restart_start(void);   /* bsd/dev/sweet_restart.c */
+ extern "C" void sweet_wdt_keepalive_start(void);   /* bsd/dev/sweet_wdt_keepalive.c (gs201: only with ADT /sweet-wdt-keepalive) */
+@@ -151,6 +152,7 @@ SweetPlatformExpert::start(IOService *provider)
+ 	sweet_touch_tcm_start();
+ 	sweet_pwrkey_acpm_start();
+ 	sweet_gputherm_start();
++	sweet_mempress_start();
+ 	registerService();
+ 	{
+ 		/*
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 234ebb4..f732f91 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -105,6 +105,12 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
++extern "C" uint64_t sweet_surface_wired_bytes(void);   /* patch 0522: read by sweet_cpustat.c */
++uint64_t
++sweet_surface_wired_bytes(void)
++{
++	return __atomic_load_n(&sweet_surface_wired, __ATOMIC_RELAXED);
++}
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 39561a0..9abd7d9 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -404,7 +404,7 @@ public:
+ 	static void scriptFired(OSObject *owner, IOTimerEventSource *sender);
+ 	IOTimerEventSource *fScript;
+ 	UInt32 fScriptIdx, fScriptStep, fScriptN;
+-	struct { UInt32 t; SInt32 x0, y0, x1, y1; bool swipe; } fScriptEnt[24];
++	struct { UInt32 t; SInt32 x0, y0, x1, y1; bool swipe; } fScriptEnt[32];   /* patch 0522: 24 -> 32 steps (longer App Library scroll scripts) */
+ 	/* patch 0243: boot-arg sweetnav=R runs a built-in human-paced navigation session R times (G-10b nav bench) */
+ 	static void navFired(OSObject *owner, IOTimerEventSource *sender);
+ 	IOTimerEventSource *fNav;
+@@ -765,12 +765,12 @@ SweetHIDTouch::start(IOService *provider)
+ 	}
+ 	/* Patch 0156: boot-arg sweetscript="T,x,y;T,x0,y0,x1,y1;..." (tap = 3 numbers, swipe = 5): a scripted touch sequence for UI tests (launch an
+ 	 * app, navigate a menu) without a person. PE_parse_boot_arg_str: PE_parse_boot_argn into a char[] is a trap (AP-71). */
+-	char script[256];
++	char script[768];   /* patch 0522: 256 -> 768 */
+ 	fScriptN = fScriptIdx = fScriptStep = 0;
+ 	script[0] = '\0';
+ 	if (PE_parse_boot_arg_str("sweetscript", script, sizeof(script)) && script[0]) {
+ 		const char *p = script;
+-		while (*p && fScriptN < 24) {
++		while (*p && fScriptN < 32) {
+ 			SInt32 v[5];
+ 			unsigned nv = 0;
+ 			while (*p && *p != ';' && nv < 5) {
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 7344652..8d56963 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -11116,10 +11116,17 @@ upl_ubc_alias_get(upl_t upl, uintptr_t * al, uintptr_t * al2)
+  * Upward trajectory.
+  */
+ extern boolean_t vm_compressor_low_on_space(void);
++/* SWEET MEMPRESS (patch 0522, bsd/dev/sweet_mempress.c): an earlier warning/critical on cheetah; all three answer "stock" when off */
++extern bool sweet_mempress_warn(void);
++extern bool sweet_mempress_crit(void);
++extern bool sweet_mempress_calm(void);
+ 
+ boolean_t
+ VM_PRESSURE_NORMAL_TO_WARNING(void)
+ {
++	if (sweet_mempress_warn()) {
++		return TRUE;
++	}
+ 	if (!VM_CONFIG_COMPRESSOR_IS_ACTIVE) {
+ 		/* Available pages below our threshold */
+ 		if (memorystatus_available_pages < memorystatus_available_pages_pressure) {
+@@ -11140,6 +11147,9 @@ VM_PRESSURE_NORMAL_TO_WARNING(void)
+ boolean_t
+ VM_PRESSURE_WARNING_TO_CRITICAL(void)
+ {
++	if (sweet_mempress_crit()) {
++		return TRUE;
++	}
+ 	if (!VM_CONFIG_COMPRESSOR_IS_ACTIVE) {
+ 		/* Available pages below our threshold */
+ 		if (memorystatus_available_pages < memorystatus_available_pages_critical) {
+@@ -11157,6 +11167,9 @@ VM_PRESSURE_WARNING_TO_CRITICAL(void)
+ boolean_t
+ VM_PRESSURE_WARNING_TO_NORMAL(void)
+ {
++	if (!sweet_mempress_calm()) {
++		return FALSE;
++	}
+ 	if (!VM_CONFIG_COMPRESSOR_IS_ACTIVE) {
+ 		/* Available pages above our threshold */
+ 		unsigned int target_threshold = (unsigned int) (memorystatus_available_pages_pressure + ((15 * memorystatus_available_pages_pressure) / 100));
+@@ -11172,6 +11185,9 @@ VM_PRESSURE_WARNING_TO_NORMAL(void)
+ boolean_t
+ VM_PRESSURE_CRITICAL_TO_WARNING(void)
+ {
++	if (sweet_mempress_crit()) {
++		return FALSE;
++	}
+ 	if (!VM_CONFIG_COMPRESSOR_IS_ACTIVE) {
+ 		/* Available pages above our threshold */
+ 		unsigned int target_threshold = (unsigned int)(memorystatus_available_pages_critical + ((15 * memorystatus_available_pages_critical) / 100));
+diff --git a/top/bsd/dev/sweet_mempress.c b/bsd/dev/sweet_mempress.c
+new file mode 100644
+index 0000000..f0f34bd
+--- /dev/null
++++ b/bsd/dev/sweet_mempress.c
+@@ -0,0 +1,159 @@
++/*
++ * SWEET MEMPRESS (patch 0522): an earlier memory-pressure warning for cheetah.
++ *
++ * This kernel has VM_PRESSURE_EVENTS but no CONFIG_JETSAM, so the pressure level comes from vm_pressure_response()
++ * (osfmk/vm/vm_pageout.c), whose compressor predicates only say "warning" once the uncompressed pages fall under half of
++ * (uncompressed + compressor pages) (VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD, divisor 20 on !XNU_TARGET_OS_OSX). Observed
++ * on cheetah (run cycle-20261219T195244Z, App Library scrolling): the level went to warning only with 2.2 GiB in the
++ * compressor, 10 s before the system thrashed (UI frozen); nothing had time to react, there is no jetsam to fall back on.
++ *
++ * This thread samples every SWEET_MP_PERIOD_MS: available = free + inactive + speculative pages (the iOS jetsam
++ * notion of available memory, memorystatus_available_pages, without the purgeable/file-backed refinements) as a share
++ * of max_mem, and the uncompressed size of what the compressor holds (c_segment_pages_compressed). It answers the
++ * predicate hooks vm_pageout.c calls (sweet_mempress_warn / _crit):
++ *   warning  : available < sweetmempress_warn % (default 15) of max_mem, or compressor >= sweetmempress_comp_mib (default 384)
++ *   critical : available < sweetmempress_crit % (default 5)
++ *   back to normal only when available >= warn % + 5 and compressor < 3/4 of the compressor mark (hysteresis).
++ * After each sample it calls vm_pressure_response() itself (the pageout scan calls it only while it runs), which moves
++ * memorystatus_vm_pressure_level and wakes vm_pressure_thread, which sends NOTE_MEMORYSTATUS_PRESSURE_* to the
++ * processes that listen (dispatch memory-pressure sources; CA's init_memory_warnings_ is one). Without CONFIG_JETSAM,
++ * memorystatus_update_vm_pressure also lets idle-exit processes go while the level is not normal (stock behaviour).
++ * Each level change is logged: `SWEET MEMPRESS: level L avail A MiB (P %) compressor C MiB`.
++ * Kill step (a stand-in for the missing jetsam): while critical or with sweetmempress_kill_mib (default 768, 0 = off) or
++ * more in the compressor, at most every 2 s one process below JETSAM_PRIORITY_UI_SUPPORT (80) is killed, lowest band
++ * first, biggest footprint (>= 16 MiB) in that band (sweet_memorystatus_kill_background, kern_memorystatus.c). Logged as
++ * `SWEET MEMPRESS: killed pid N name prio P footprint F MiB (...)`. SpringBoard, backboardd, launchd, the foreground app
++ * and the wallpaper posters (UI_SUPPORT, run ca109 killed CollectionsPoster in a respawn loop) are above that band and never
++ * chosen; the same name is not killed twice within 60 s (kern_memorystatus.c).
++ * Read-only towards hardware; changes only VM policy. Boot-arg sweetmempress=0 turns it off (stock predicates).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include <stdbool.h>
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern unsigned int vm_page_free_count, vm_page_inactive_count, vm_page_speculative_count;   /* osfmk/vm/vm_resident.c */
++extern uint32_t c_segment_pages_compressed;                                                    /* osfmk/vm/vm_compressor.c */
++extern uint64_t max_mem;
++extern void vm_pressure_response(void);
++extern unsigned int memorystatus_vm_pressure_level;
++extern int sweet_memorystatus_kill_background(int32_t max_prio, uint64_t min_bytes, char *name, size_t name_len, int32_t *prio_out,
++    uint64_t *bytes_out);   /* bsd/kern/kern_memorystatus.c (this patch) */
++#define SWEET_MP_KILL_BELOW 80   /* JETSAM_PRIORITY_UI_SUPPORT, bsd/sys/kern_memorystatus.h: wallpaper posters (80) respawn at once */    /* vm_pressure_level_t: 0 normal, 1 warning, 2 urgent, 3 critical */
++
++void sweet_mempress_start(void);
++bool sweet_mempress_warn(void);
++bool sweet_mempress_crit(void);
++bool sweet_mempress_calm(void);
++
++#define SWEET_MP_PERIOD_MS 250u
++
++static volatile int sweet_mp_on;
++static volatile bool sweet_mp_w, sweet_mp_c, sweet_mp_ok = true;
++static uint32_t sweet_mp_warn_pct = 15, sweet_mp_crit_pct = 5, sweet_mp_comp_mib = 384;
++static uint32_t sweet_mp_kill_mib = 768, sweet_mp_kills;   /* compressor size that also counts as critical for the kill step; kills so far */
++
++bool
++sweet_mempress_warn(void)
++{
++	return sweet_mp_on && sweet_mp_w;
++}
++
++bool
++sweet_mempress_crit(void)
++{
++	return sweet_mp_on && sweet_mp_c;
++}
++
++/* true = this source does not hold the level up (always true when off) */
++bool
++sweet_mempress_calm(void)
++{
++	return !sweet_mp_on || sweet_mp_ok;
++}
++
++static void
++sweet_mp_thread(void *arg, wait_result_t wr)
++{
++	unsigned int last = (unsigned int)-1;
++	uint64_t total = max_mem >> PAGE_SHIFT, last_kill = 0;
++
++	(void)arg;
++	(void)wr;
++	for (;;) {
++		uint64_t avail = (uint64_t)vm_page_free_count + vm_page_inactive_count + vm_page_speculative_count;
++		uint64_t comp_mib = ((uint64_t)c_segment_pages_compressed << PAGE_SHIFT) >> 20;
++		uint32_t pct = total ? (uint32_t)(avail * 100 / total) : 100;
++
++		sweet_mp_c = pct < sweet_mp_crit_pct;
++		sweet_mp_w = sweet_mp_c || pct < sweet_mp_warn_pct || comp_mib >= sweet_mp_comp_mib;
++		sweet_mp_ok = pct >= sweet_mp_warn_pct + 5 && comp_mib < (uint64_t)sweet_mp_comp_mib * 3 / 4;
++		vm_pressure_response();
++		if (sweet_mp_kill_mib != 0 && (sweet_mp_c || comp_mib >= sweet_mp_kill_mib)) {
++			uint64_t now = mach_absolute_time(), gap;
++
++			nanoseconds_to_absolutetime(2 * NSEC_PER_SEC, &gap);
++			if (last_kill == 0 || now - last_kill >= gap) {
++				char name[2 * MAXCOMLEN + 1] = "";
++				int32_t prio = 0;
++				uint64_t bytes = 0;
++				int pid = sweet_memorystatus_kill_background(SWEET_MP_KILL_BELOW, 16ull << 20, name, sizeof(name), &prio, &bytes);
++
++				last_kill = now;
++				if (pid != 0) {
++					sweet_mp_kills++;
++					printf("SWEET MEMPRESS: %s pid %d %s prio %d footprint %llu MiB (avail %u %%, compressor %llu MiB, kill %u)\n",
++					    pid > 0 ? "killed" : "kill failed", pid > 0 ? pid : -pid, name, prio, bytes >> 20, pct, comp_mib, sweet_mp_kills);
++				}
++			}
++		}
++		if (memorystatus_vm_pressure_level != last) {
++			last = memorystatus_vm_pressure_level;
++			printf("SWEET MEMPRESS: level %u avail %llu MiB (%u %%) compressor %llu MiB\n", last,
++			    (avail << PAGE_SHIFT) >> 20, pct, comp_mib);
++		}
++		assert_wait_timeout((event_t)&sweet_mp_on, THREAD_UNINT, SWEET_MP_PERIOD_MS, 1000 * NSEC_PER_USEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void
++sweet_mempress_start(void)
++{
++	thread_t thread;
++	int on = 1;
++
++	(void)PE_parse_boot_argn("sweetmempress", &on, sizeof(on));
++	if (!on) {
++		printf("SWEET MEMPRESS: sweetmempress=0, stock pressure predicates\n");
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetmempress_warn", &sweet_mp_warn_pct, sizeof(sweet_mp_warn_pct));
++	(void)PE_parse_boot_argn("sweetmempress_crit", &sweet_mp_crit_pct, sizeof(sweet_mp_crit_pct));
++	(void)PE_parse_boot_argn("sweetmempress_comp_mib", &sweet_mp_comp_mib, sizeof(sweet_mp_comp_mib));
++	(void)PE_parse_boot_argn("sweetmempress_kill_mib", &sweet_mp_kill_mib, sizeof(sweet_mp_kill_mib));   /* 0 = never kill */
++	if (sweet_mp_warn_pct < 2 || sweet_mp_warn_pct > 50) {
++		sweet_mp_warn_pct = 15;
++	}
++	if (sweet_mp_crit_pct < 1 || sweet_mp_crit_pct >= sweet_mp_warn_pct) {
++		sweet_mp_crit_pct = sweet_mp_warn_pct / 3 ? sweet_mp_warn_pct / 3 : 1;
++	}
++	if (sweet_mp_comp_mib < 64) {
++		sweet_mp_comp_mib = 384;
++	}
++	sweet_mp_on = 1;
++	if (kernel_thread_start(sweet_mp_thread, NULL, &thread) != KERN_SUCCESS) {
++		sweet_mp_on = 0;
++		printf("SWEET MEMPRESS GAP: no thread, stock pressure predicates\n");
++		return;
++	}
++	thread_deallocate(thread);
++	printf("SWEET MEMPRESS: warning under %u %% available or %u MiB in the compressor, critical under %u %%; background kill at critical or %u MiB compressed (max_mem %llu MiB)\n",
++	    sweet_mp_warn_pct, sweet_mp_comp_mib, sweet_mp_crit_pct, sweet_mp_kill_mib, max_mem >> 20);
++}
