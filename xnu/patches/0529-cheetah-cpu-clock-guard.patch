@@ -1,0 +1,183 @@
+Cheetah GPU thermal governor, stage C: CPU clock guard (boot-arg sweetcpuguard=1, default off). The shim raises the CPU clusters to the
+captured DT exynos-acme maxima (CPUCL0 1803000, CPUCL1 2348000, CPUCL2 2850000 kHz; user OK 2026-12-26); every second each raised
+cluster's own TMU zone is read and at sweetcpuguard_hot (default 85 C) one ACPM FREQ_REQ sets the earlier pin (CPUCL0 1197000,
+CPUCL1 1836000, CPUCL2 2048000; user OK 2026-11-27), at 10 C less and 10 s after the last change the high rate again. Only these two
+rates per cluster are ever sent. Built into kernel-0527 (runs ca169-ca180) as a work-tree edit; this patch records it (diffed against
+0521 applied). A kernel built without it reached BIG 106 C 22 s after the first temperature row and tripped the thermal reset
+(run cycle-20261226T234207Z, bootreason reboot,thermal,tj). WRITES HARDWARE (ACPM DVFS requests); not independently reviewed.
+
+--- a/bsd/dev/sweet_gputherm.c	2026-12-27 00:48:46.911030704 +0100
++++ b/bsd/dev/sweet_gputherm.c	2026-12-27 00:48:46.953321549 +0100
+@@ -38,6 +38,15 @@
+  * word 1 kHz, word 2 FREQ_REQ = 0, word 3 AP ms; shim/acpm.c dvfs_set) for G3DL2 before G3D when going up and G3D before G3DL2
+  * when going down; a FREQ_GET reads G3D back. Every rate is checked against the level table before it is sent. Logged every 10 s:
+  * `SWEET GPUGOV: level L cap C util U% changes N boosts B ms_at_level a/b/c/d/e/f`.
++ *
++ * Stage C (boot-arg sweetcpuguard=1, default off): a thermal guard for CPU clocks the shim raised at boot. User OK 2026-12-26 to run
++ * the CPU clusters at the captured DT exynos-acme maxima (CPUCL0 1803000 l. 2494-2503, CPUCL1 2348000 l. 2474-2483, CPUCL2 2850000
++ * l. 2514-2523) with a fall back to the earlier pins (CPUCL0 init row 1197000, CPUCL1 1836000, CPUCL2 2048000; user OK 2026-11-27)
++ * at 85 C. At start one FREQ_GET per cluster (domains 2/3/4, soc.json acpm.dvfs) tells which clusters run at their high rate; only
++ * those are guarded. Every second the cluster's own zone is read (CPUCL0 = LITTLE 2, CPUCL1 = MID 1, CPUCL2 = BIG 0): at HOT C
++ * (boot-arg sweetcpuguard_hot, 50..90, default 85) or more one FREQ_REQ sets the low rate, at HOT-10 C or less and 10 s after the
++ * last change the high rate again. Only the two rates of each cluster are ever sent. Logged: `SWEET CPUGUARD:` at start and at
++ * every change, plus counters every 60 s. The low rates are the clocks every run before 2026-12-26 used.
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -72,6 +81,22 @@
+ #define GOV_BOOT_LV     2       /* the shim's boot pin (CHEETAH_DVFS G3D 572000 / G3DL2 603000) */
+ #define GOV_TICK_MS     10u
+ 
++#define CG_NDOM         3
++/* stage C: { DVFS domain, TMU zone, low kHz (earlier pin), high kHz (DT maximum) }, see the header */
++static const struct {
++	uint32_t dom, tz, lo, hi;
++	char name[8];
++} cg_dom[CG_NDOM] = {
++	{ 2u, 2u, 1197000u, 1803000u, "CPUCL0" }, { 3u, 1u, 1836000u, 2348000u, "CPUCL1" }, { 4u, 0u, 2048000u, 2850000u, "CPUCL2" },
++};
++
++static struct {
++	int on, hot;
++	uint32_t boot_khz[CG_NDOM];
++	int guarded[CG_NDOM], at_lo[CG_NDOM], drops[CG_NDOM];
++	uint64_t last_move[CG_NDOM];
++} cg;
++
+ /* { G3D kHz, G3DL2 kHz }, top first: see the header for where each pair comes from */
+ static const uint32_t gov_lv[GOV_NLV][2] = {
+ 	{ 762000, 996000 }, { 701000, 885000 }, { 572000, 603000 }, { 471000, 603000 }, { 400000, 603000 }, { 302000, 470000 },
+@@ -246,6 +271,80 @@
+ 	return e;
+ }
+ 
++static int
++cg_req(int i, uint32_t khz)
++{
++	uint32_t w[4] = { cg_dom[i].dom, khz, DVFS_FREQ_REQ, (uint32_t)gt_ms() }, rep[4];
++
++	if (khz != cg_dom[i].lo && khz != cg_dom[i].hi) {
++		printf("SWEET CPUGUARD GAP: refused %u kHz for %s\n", khz, cg_dom[i].name);
++		return -1;
++	}
++	return gt_xfer(&gt.dvfs, "cpu freq req", w, rep);
++}
++
++static uint32_t
++cg_get(int i)
++{
++	uint32_t w[4] = { cg_dom[i].dom, 0, DVFS_FREQ_GET, (uint32_t)gt_ms() }, rep[4];
++
++	return gt_xfer(&gt.dvfs, "cpu freq get", w, rep) == 0 && rep[3] == 0 ? rep[1] : 0u;
++}
++
++static void gt_read_temps(int temp[GT_NTZ], uint32_t mask);
++
++/* stage C, once a second */
++static void
++cg_tick(uint64_t now)
++{
++	int temp[GT_NTZ];
++
++	for (int i = 0; i < (int)GT_NTZ; i++) {
++		temp[i] = -1;
++	}
++	gt_read_temps(temp, 7u);	/* BIG, MID, LITTLE */
++	for (int i = 0; i < CG_NDOM; i++) {
++		int t = temp[cg_dom[i].tz];
++
++		if (!cg.guarded[i] || t < 0) {
++			continue;
++		}
++		if (!cg.at_lo[i] && t >= cg.hot) {
++			if (cg_req(i, cg_dom[i].lo) == 0) {
++				cg.at_lo[i] = 1;
++				cg.drops[i]++;
++				cg.last_move[i] = now;
++				printf("SWEET CPUGUARD: %s zone %s %d C: down to %u MHz (got %u kHz)\n", cg_dom[i].name, gt_name[cg_dom[i].tz], t,
++				    cg_dom[i].lo / 1000u, cg_get(i));
++			}
++		} else if (cg.at_lo[i] && t <= cg.hot - 10 && now - cg.last_move[i] >= 10000u) {
++			if (cg_req(i, cg_dom[i].hi) == 0) {
++				cg.at_lo[i] = 0;
++				cg.last_move[i] = now;
++				printf("SWEET CPUGUARD: %s zone %s %d C: back up to %u MHz (got %u kHz)\n", cg_dom[i].name, gt_name[cg_dom[i].tz], t,
++				    cg_dom[i].hi / 1000u, cg_get(i));
++			}
++		}
++	}
++}
++
++static void
++cg_start(void)
++{
++	int n = 0;
++
++	for (int i = 0; i < CG_NDOM; i++) {
++		cg.boot_khz[i] = cg_get(i);
++		cg.guarded[i] = cg.boot_khz[i] == cg_dom[i].hi;
++		n += cg.guarded[i];
++	}
++	printf("SWEET CPUGUARD: on, %d C down / %d C up; boot clocks CPUCL0 %u CPUCL1 %u CPUCL2 %u kHz; guarded %d of %d clusters\n", cg.hot,
++	    cg.hot - 10, cg.boot_khz[0], cg.boot_khz[1], cg.boot_khz[2], n, CG_NDOM);
++	if (n == 0) {
++		cg.on = 0;
++	}
++}
++
+ /* read the zones in mask into temp[] (-1 = no value) */
+ static void
+ gt_read_temps(int temp[GT_NTZ], uint32_t mask)
+@@ -280,9 +379,13 @@
+ 	int boost = 0;
+ 	uint32_t khz = 0, busy = 0, samples = 0, lowrun = 0, ubusy = 0, usamples = 0;
+ 	uint64_t last_log = 0, last_full = 0, last_guard = 0, last_cap_move = 0, last_dec = 0, last_gov_log = 0, last_tick;
++	uint64_t last_cg = 0, last_cg_log = 0;
+ 
+ 	(void)arg;
+ 	(void)wr;
++	if (cg.on) {
++		cg_start();
++	}
+ 	for (int i = 0; i < GT_NTZ; i++) {
+ 		temp[i] = -1;
+ 	}
+@@ -290,6 +393,15 @@
+ 	for (;;) {
+ 		uint64_t now = gt_ms();
+ 
++		if (cg.on && !gt.dvfs.dead && now - last_cg >= 1000u) {
++			last_cg = now;
++			cg_tick(now);
++			if (now - last_cg_log >= 60000u) {
++				last_cg_log = now;
++				printf("SWEET CPUGUARD: low %d/%d/%d drops %d/%d/%d (CPUCL0/1/2)\n", cg.at_lo[0], cg.at_lo[1], cg.at_lo[2], cg.drops[0],
++				    cg.drops[1], cg.drops[2]);
++			}
++		}
+ 		if (gt.gov_on) {
+ 			uint64_t sub = 0, done = 0;
+ 
+@@ -394,7 +506,7 @@
+ 			printf("SWEET GTHERM: both channels stopped, thread ends\n");
+ 			return;
+ 		}
+-		gt_sleep_ms(gt.gov_on ? GOV_TICK_MS : gt.period_ms);
++		gt_sleep_ms(gt.gov_on ? GOV_TICK_MS : cg.on && gt.period_ms > 1000u ? 1000u : gt.period_ms);
+ 	}
+ }
+ 
+@@ -461,6 +573,13 @@
+ 	if (gt.hot < 50 || gt.hot > 90) {
+ 		gt.hot = 85;
+ 	}
++	(void)PE_parse_boot_argn("sweetcpuguard", &cg.on, sizeof(cg.on));
++	cg.on = cg.on == 1;
++	cg.hot = 85;
++	(void)PE_parse_boot_argn("sweetcpuguard_hot", &cg.hot, sizeof(cg.hot));
++	if (cg.hot < 50 || cg.hot > 90) {
++		cg.hot = 85;
++	}
+ 	gt.period_ms = 2000;
+ 	(void)PE_parse_boot_argn("sweetgputherm_ms", &gt.period_ms, sizeof(gt.period_ms));
+ 	if (gt.period_ms < 200 || gt.period_ms > 60000) {
