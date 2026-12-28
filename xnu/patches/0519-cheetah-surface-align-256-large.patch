@@ -1,0 +1,52 @@
+Cheetah (2026-12-18): round a large surface's pitch to 256 bytes (App Library backdrop under Metal).
+
+With SweetMetal, CoreAnimation's Metal renderer makes textures of IOSurfaces and refuses any whose row bytes
+are not a multiple of 256: backboardd logged "Failed to allocate MTLTexture from IOSurface 0x2c. Row bytes
+(4544) not 256 aligned" 347 times and "IOSurface 0x2c [1125 x 2436] doesn't have the proper data alignment!
+Expected 256 base address and 256 row byte alignment" while the App Library was open (run
+cycle-20261218T120812Z); its backdrop stayed black at rest. 4544 is 1125 * 4 rounded to 64 by 0467.
+
+Surfaces of 512 KiB or more (0467's large group, and 0463's single plane of that size) now get a 256-byte
+pitch; smaller ones keep 64 (0463) or their own pitch (0467), so the CPU-filled atlases are unchanged. 256 is a
+multiple of Mali's 64. Base addresses are page-aligned already. sweetsurf_rowalign=0 still disables all of it.
+
+Memory layout only; no register, no hardware access, no boot-arg.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -75,6 +75,11 @@
+ #define SWEET_SURFACE_MAX_ALLOC         (256u << 20)
+ #define SWEET_SURFACE_MAX_PROPS         (64u << 10)
+ #define SWEET_SURFACE_ROW_ALIGN         64
++/* Patch 0519: a large surface's pitch is rounded to 256 bytes: CoreAnimation's Metal renderer refuses to make a
++ * texture of an IOSurface whose row bytes are not 256-aligned ("Failed to allocate MTLTexture from IOSurface 0x2c.
++ * Row bytes (4544) not 256 aligned", "Expected 256 base address and 256 row byte alignment", backboardd, run
++ * cycle-20261218T120812Z), and the App Library's backdrop stayed black at rest. 256 is a multiple of Mali's 64. */
++#define SWEET_SURFACE_ROW_ALIGN_LARGE   256
+ #define SWEET_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
+ #define SWEET_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
+ #define kIOSurfaceLockReadOnly          0x1
+@@ -441,7 +446,8 @@
+ 	 */
+ 	if (rowalign != 0 && (planeProbe == NULL || planeProbe->getCount() == 0) &&
+ 	    (uint64_t)s->width * s->height * s->bytesPerElement >= (512u << 10)) {
+-		uint64_t ap = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++		uint64_t ap = ((uint64_t)s->bytesPerRow + SWEET_SURFACE_ROW_ALIGN_LARGE - 1) &
++		    ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN_LARGE - 1);	/* patch 0519 */
+ 		if (ap != s->bytesPerRow && ap <= 0x7fffffffULL) {
+ 			s->bytesPerRow = (uint32_t)ap;
+ 		}
+@@ -490,7 +496,10 @@
+ 		 */
+ 		if (rowalign != 0 && s->planeCount == 1) {
+ 			struct sweet_surface_plane *p = &s->planes[0];
+-			uint64_t ap = ((uint64_t)p->bytesPerRow + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1);
++			/* patch 0519: 256 bytes for a large plane (CoreAnimation's Metal textures), 64 otherwise */
++			uint64_t al = (uint64_t)p->bytesPerRow * sweet_div_up(p->height, p->elementHeight) >= (512u << 10) ?
++			    SWEET_SURFACE_ROW_ALIGN_LARGE : SWEET_SURFACE_ROW_ALIGN;
++			uint64_t ap = ((uint64_t)p->bytesPerRow + al - 1) & ~(al - 1);
+ 			if (ap != p->bytesPerRow && ap <= 0x7fffffffULL) {
+ 				uint64_t need = ap * sweet_div_up(p->height, p->elementHeight);
+ 				p->bytesPerRow = (uint32_t)ap;
