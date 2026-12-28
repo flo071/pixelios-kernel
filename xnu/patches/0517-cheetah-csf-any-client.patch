@@ -1,0 +1,28 @@
+Cheetah (2026-12-17): sweetcsfany=1 lets every unprivileged process open the CSF user client.
+
+For the Metal census (which processes use Metal once they get a device, and what fails): the client table of
+0461/0462 names four processes; with this boot-arg the table check is skipped for everyone. Off by default
+(absent or any other value: unchanged). It widens access to an existing GPU path, so it stays local wip with
+the other GPU writers (rule 8). No register, no memory.
+
+Host: the stack applies and the kernel builds.
+
+--- a/iokit/Kernel/arm/SweetMaliCSF.cpp
++++ b/iokit/Kernel/arm/SweetMaliCSF.cpp
+@@ -155,7 +155,15 @@
+ 		bool ok = false;
+ 
+ 		proc_selfname(pname, sizeof(pname));
+-		for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++		{
++			/* sweetcsfany=1: every unprivileged process may open (Metal census runs; off by default) */
++			uint32_t any = 0;
++
++			if (PE_parse_boot_argn("sweetcsfany", &any, sizeof(any)) && any == 1) {
++				ok = true;
++			}
++		}
++		for (unsigned i = 0; !ok && i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+ 			if (strcmp(pname, allowed[i]) == 0) {
+ 				ok = true;
+ 				break;
