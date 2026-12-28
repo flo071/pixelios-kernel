@@ -1,0 +1,58 @@
+From: flo071 <17823651+flo071@users.noreply.github.com>
+Subject: [PATCH] cheetah csf: 0516 - request CSG_STATUS_UPDATE before the stuck dump reads CS status
+
+The stuck dump (0425/0458 csf_dump_stuck) read the CS status_* words (cmd_ptr, wait, blocked reason, sync pointer and value)
+without asking the firmware to write them, so every dump printed zeros (FitnessWidget's Metal hang, group 1 cs 2 seq 10, kernel
+repo log rings5-20261217T075353Z). Before reading, toggle CSG_STATUS_UPDATE (Linux panthor_fw.h:144 BIT(5), master 2026-12-17)
+against the ack, ring the CSG doorbell and wait up to 10 ms, as panthor_sched.c does before cs_slot_sync_queue_state_locked.
+Also prints every CS slot of the group (extract, insert, cmd_ptr, wait, blocked, sync pointer and value), since a cross-queue
+wait cycle is visible only with all of them. Diagnostic only; runs on the stuck path. Writes a CSG request bit and the doorbell: hardware writer, unreviewed, local wip only
+(rule 8).
+
+--- a/bsd/dev/sweet_mali_csf.c
++++ b/bsd/dev/sweet_mali_csf.c
+@@ -1073,6 +1073,7 @@
+ #define CSG_OUT_EP_CURRENT	0x10u
+ #define CSG_OUT_EP_REQ		0x14u
+ #define CSG_OUT_RESOURCE_DEP	0x1Cu
++#define CSG_STATUS_UPDATE	(1u << 5)	/* P panthor_fw.h:144 (master 2026-12-17) */
+ static void
+ csf_dump_stuck(struct csf_group *g, unsigned c, vm_offset_t sync)
+ {
+@@ -1080,6 +1081,36 @@
+ 	struct csf_cs *cs = &g->cs[c];
+ 	uint32_t pos = (uint32_t)(sh_rd64(blk + G_IO_OUT + c * 0x40) & (CORE_RING_BYTES - 1));
+ 
++	/*
++	 * The CS status_* words (cmd_ptr, wait, blocked reason, sync pointer/value) and the CSG status words are only written
++	 * by the firmware on a CSG_STATUS_UPDATE request (P panthor_fw.h:144, master 2026-12-17; panthor_sched.c requests it
++	 * before cs_slot_sync_queue_state_locked reads them). Without it every stuck dump read zeros (FitnessWidget hang,
++	 * group 1 cs 2, log rings5-20261217T075353Z). Toggle the request against the ack, ring the CSG doorbell and wait up
++	 * to 10 ms; the dump below then reads current values.
++	 */
++	lck_mtx_lock(csf.lock);
++	{
++		uint32_t req = sh_rd(g->csg_in + CSG_IN_REQ), ack = sh_rd(g->csg_out + CSG_OUT_ACK);
++		uint32_t want = ~ack & CSG_STATUS_UPDATE;
++
++		sh_wr(g->csg_in + CSG_IN_REQ, (req & ~CSG_STATUS_UPDATE) | want);
++		csf_ring_csg(g->slot);
++		if (!wait_for(0, g->csg_out + CSG_OUT_ACK, CSG_STATUS_UPDATE, want, 10000)) {
++			printf("SWEET CSF: stuck group %u cs %u: CSG_STATUS_UPDATE not acked (csg ack %#x)\n", g->slot, c,
++			    sh_rd(g->csg_out + CSG_OUT_ACK));
++		}
++	}
++	lck_mtx_unlock(csf.lock);
++	for (unsigned o = 0; o < g->ncs; o++) {	/* the other CS slots: a cross-queue wait cycle shows up only with all of them */
++		struct csf_cs *x = &g->cs[o];
++
++		printf("SWEET CSF: stuck group %u cs %u (all-cs view): extract %#llx insert %#llx cmd_ptr %#llx wait %#x blocked %u sync_ptr %#llx "
++		    "sync_value %#x:%#x scoreboards %#x\n", g->slot, o, sh_rd64(blk + G_IO_OUT + o * 0x40), sh_rd64(blk + G_IO_IN + o * 0x40),
++		    sh_rd64(x->cs_out + CS_OUT_CMD_PTR), sh_rd(x->cs_out + CS_OUT_WAIT), sh_rd(x->cs_out + CS_OUT_BLOCKED),
++		    sh_rd64(x->cs_out + CS_OUT_SYNC_PTR), sh_rd(x->cs_out + CS_OUT_SYNC_VALUE_HI), sh_rd(x->cs_out + CS_OUT_SYNC_VALUE),
++		    sh_rd(x->cs_out + CS_OUT_SCOREBOARDS));
++	}
++
+ 	printf("SWEET CSF: stuck group %u cs %u CS: cmd_ptr %#llx wait %#x req_resource %#x sync_ptr %#llx sync_value %#x:%#x scoreboards %#x blocked %u "
+ 	    "req %#x ack %#x fault %#x fatal %#x heap %#llx..%#llx\n", g->slot, c, sh_rd64(cs->cs_out + CS_OUT_CMD_PTR), sh_rd(cs->cs_out + CS_OUT_WAIT),
+ 	    sh_rd(cs->cs_out + CS_OUT_REQ_RESOURCE), sh_rd64(cs->cs_out + CS_OUT_SYNC_PTR), sh_rd(cs->cs_out + CS_OUT_SYNC_VALUE_HI),
