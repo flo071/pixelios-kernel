@@ -445,12 +445,19 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 		/* IOSurface import (sweet_vk_tex_import): only when the driver has all three */
 		static const char *const want[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
 		    "VK_EXT_image_drm_format_modifier" };
+		static const char *names[4];
+		static VkPhysicalDeviceShaderTileImageFeaturesEXT tif;
+		const char *fte = getenv("SMTL_FETCH_TILE");
+		int want_tile = fte != NULL && *fte == '1', have_tile = 0;
 		PFN_vkEnumerateDeviceExtensionProperties enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)vk_get(vk->gipa,
 		    vk->instance, "vkEnumerateDeviceExtensionProperties");
 		VkExtensionProperties ext[256];
 		uint32_t n = 256, have = 0;
 
 		if (enum_ext != NULL && enum_ext(vk->phys, NULL, &n, ext) >= 0) {
+			for (uint32_t i = 0; i < n; i++) {
+				have_tile |= strcmp(ext[i].extensionName, "VK_EXT_shader_tile_image") == 0;
+			}
 			for (unsigned w = 0; w < 3; w++) {
 				for (uint32_t i = 0; i < n; i++) {
 					if (strcmp(ext[i].extensionName, want[w]) == 0) {
@@ -461,10 +468,31 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 			}
 		}
 		vk->can_import = have == 3;
+		device_info.enabledExtensionCount = 0;
 		if (vk->can_import) {
-			device_info.enabledExtensionCount = 3;
-			device_info.ppEnabledExtensionNames = want;
+			for (unsigned w = 0; w < 3; w++) {
+				names[device_info.enabledExtensionCount++] = want[w];
+			}
 		}
+		/*
+		 * SMTL_FETCH_TILE=1 (2026-12-27): CA's framebuffer fetch as a tile image read (gen-ca-tile.py), so a fetch
+		 * draw needs no copy of its target and does not end its merged pass (SMTL_PASS_DUMP, run
+		 * cycle-20261227T132246Z: the fetch groups cut the home screen target into 7 passes a frame, 2 of them full).
+		 */
+		if (want_tile && have_tile) {
+			names[device_info.enabledExtensionCount++] = "VK_EXT_shader_tile_image";
+			memset(&tif, 0, sizeof(tif));
+			tif.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT;
+			tif.shaderTileImageColorReadAccess = VK_TRUE;
+			tif.pNext = (void *)device_info.pNext;
+			device_info.pNext = &tif;
+			vk->tile_image = 1;
+		}
+		if (device_info.enabledExtensionCount) {
+			device_info.ppEnabledExtensionNames = names;
+		}
+		smtl_log("%s: tile image fetch %s (wanted %d, driver has it %d)", SWEET_VK_TAG, vk->tile_image ? "on" : "off",
+		    want_tile, have_tile);
 		smtl_log("%s: IOSurface import extensions %s (%u of 3)", SWEET_VK_TAG, vk->can_import ? "on" : "off", have);
 	}
 	result = create_device(vk->phys, &device_info, NULL, &vk->dev);
@@ -886,6 +914,39 @@ static VkCommandBuffer svk_ts_batch;	/* the command buffer the slots below belon
 static unsigned svk_ts_used;		/* queries written into it */
 static struct { uint32_t cookie; int copy; } svk_ts_slot[SVK_TS_MAX];	/* what each query ends; slot 0 = batch start */
 static unsigned long svk_ts_untimed;
+/*
+ * SMTL_PASS_TIME=1 (diagnostic, 2026-12-27): a timestamp after every merged render pass, the interval since the previous
+ * one (its barriers, copies and the pass) summed by render area: < 0.1 Mpx, < 0.5, < 1.5, < 2.5, >= 2.5 Mpx (a full
+ * 1125x2436 target). A tiler runs a pass tile by tile, so per-draw timestamps inside a merged pass say nothing; between
+ * passes they do. Cookie bit 31 marks a pass, bits 0..30 its area in units of 1024 px.
+ */
+#define SVK_PT_BUCKETS 5
+static unsigned long svk_pt_n[SVK_PT_BUCKETS];
+static unsigned long long svk_pt_ns[SVK_PT_BUCKETS], svk_pt_px[SVK_PT_BUCKETS];
+
+static int
+svk_pt_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_PASS_TIME");
+
+		on = e != NULL && *e == '1';
+	}
+	return on;
+}
+
+static void
+svk_pt_note(uint32_t cookie, uint64_t ns)
+{
+	uint64_t px = (uint64_t)(cookie & 0x7fffffffu) << 10;
+	unsigned b = px < 100000 ? 0 : px < 500000 ? 1 : px < 1500000 ? 2 : px < 2500000 ? 3 : 4;
+
+	svk_pt_n[b]++;
+	svk_pt_ns[b] += ns;
+	svk_pt_px[b] += px;
+}
 
 void
 sweet_vk_set_gpu_time_cb(void (*cb)(uint32_t cookie, uint64_t draw_ns, uint64_t copy_ns))
@@ -899,7 +960,7 @@ svk_ts_begin(struct sweet_vk *vk, VkCommandBuffer cb)
 {
 	svk_ts_batch = VK_NULL_HANDLE;
 	svk_ts_used = 0;
-	if (cb == VK_NULL_HANDLE || svk_ts_cb == NULL || vk->CmdWriteTimestamp == NULL || vk->CmdResetQueryPool == NULL ||
+	if (cb == VK_NULL_HANDLE || (svk_ts_cb == NULL && !svk_pt_on()) || vk->CmdWriteTimestamp == NULL || vk->CmdResetQueryPool == NULL ||
 	    vk->GetQueryPoolResults == NULL) {
 		return;
 	}
@@ -952,7 +1013,7 @@ svk_ts_collect(struct sweet_vk *vk, VkCommandBuffer cb)
 	static double tick_ns;
 	uint64_t copy_ns = 0;
 
-	if (svk_ts_batch != cb || svk_ts_used < 2 || svk_ts_cb == NULL) {
+	if (svk_ts_batch != cb || svk_ts_used < 2 || (svk_ts_cb == NULL && !svk_pt_on())) {
 		svk_ts_batch = VK_NULL_HANDLE;
 		return;
 	}
@@ -972,6 +1033,14 @@ svk_ts_collect(struct sweet_vk *vk, VkCommandBuffer cb)
 				continue;
 			}
 			d = (uint64_t)((r[i][0] - r[i - 1][0]) * tick_ns);
+			if (svk_ts_slot[i].cookie & 0x80000000u) {
+				svk_pt_note(svk_ts_slot[i].cookie, d + copy_ns);
+				copy_ns = 0;
+				continue;
+			}
+			if (svk_ts_cb == NULL) {
+				continue;
+			}
 			if (svk_ts_slot[i].copy) {
 				copy_ns += d;	/* charged to the draw whose fetch copy it was, with that draw */
 				continue;
@@ -1243,6 +1312,8 @@ static int svk_last_slot = -1;	/* slot of the last deferred batch */
 
 static void svk_pend_close(void);
 
+static int svk_dump_on(void);
+static int svk_dump_left;
 static int
 svk_batch_flush_unlocked_why(unsigned why)
 {
@@ -1254,6 +1325,10 @@ svk_batch_flush_unlocked_why(unsigned why)
 	cb = svk_batch_cb;
 	if (cb == VK_NULL_HANDLE) {
 		return 0;
+	}
+	if (svk_dump_on()) {
+		smtl_log("PASS %u batch end (why %u, %u draws)", ++sweet_vk_dump_seq, why, n);
+		svk_dump_left--;
 	}
 	svk_batch_cb = VK_NULL_HANDLE;
 	svk_batch_draws = 0;
@@ -3500,6 +3575,38 @@ svk_merge_on(void)
 static void svk_barriers2(struct sweet_vk *vk, VkCommandBuffer cb, struct sweet_vk_tex *a, int la, uint32_t afirst,
     uint32_t acount, struct sweet_vk_tex *b, int lb, uint32_t bfirst, uint32_t bcount);
 
+/*
+ * SMTL_PASS_DUMP="TxN" (diagnostic, default off): T seconds after the first CA draw, log every render pass of the next N batches
+ * ("PASS m" merged, "PASS s" a single draw's own pass) with its target, render area and draws, and "PASS batch end" per batch.
+ * Shows which full-target passes a frame has (each loads and stores its whole area).
+ */
+static int svk_dump_left = -1;
+static uint64_t svk_dump_t;
+/* each dump line carries a sequence number (smtl_log never limits "PASS " lines) */
+unsigned sweet_vk_dump_seq;
+
+static int
+svk_dump_on(void)
+{
+	if (svk_dump_left < 0) {
+		const char *e = getenv("SMTL_PASS_DUMP");
+		unsigned t = 0, n = 0;
+
+		svk_dump_left = 0;
+		if (e != NULL && sscanf(e, "%ux%u", &t, &n) == 2 && n > 0) {
+			svk_dump_left = (int)n;
+			svk_dump_t = clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)t * 1000000000ull;
+		}
+	}
+	return svk_dump_left > 0 && clock_gettime_nsec_np(CLOCK_MONOTONIC) >= svk_dump_t;
+}
+
+int
+sweet_vk_dump_active(void)
+{
+	return svk_dump_on();
+}
+
 /* draws [from, to) of the open merged pass as one render pass over the union of their scissors */
 static void
 svk_pend_emit(unsigned from, unsigned to)
@@ -3560,8 +3667,23 @@ svk_pend_emit(unsigned from, unsigned to)
 		}
 	}
 	vk->CmdEndRenderPass(svk_pend.cb);
+	if (svk_pt_on()) {
+		uint64_t a = ((uint64_t)(x1 - x0) * (uint64_t)(y1 - y0)) >> 10;
+
+		(void)svk_ts_write(vk, svk_pend.cb, 0x80000000u | (uint32_t)(a > 0x7fffffff ? 0x7fffffff : a), 0);
+	}
 	svk_pend_passes++;
 	svk_pend_draws += to - from;
+	if (svk_dump_on()) {
+		double px = 0;
+
+		for (unsigned i = from; i < to; i++) {
+			px += (double)svk_pend.d[i].sc.extent.width * svk_pend.d[i].sc.extent.height;
+		}
+		smtl_log("PASS %u m target %ux%u fmt %d area %d,%d %ux%u (%.2f Mpx) draws %u (%.2f Mpx drawn)", ++sweet_vk_dump_seq, svk_pend.target->width,
+		    svk_pend.target->height, svk_pend.target->vk_format, x0, y0, (unsigned)(x1 - x0), (unsigned)(y1 - y0),
+		    (double)(x1 - x0) * (y1 - y0) / 1e6, to - from, px / 1e6);
+	}
 }
 
 static void
@@ -4302,6 +4424,12 @@ sweet_vk_ca_draw_unlocked(struct sweet_vk *vk, const struct ca_draw *d)
 		p->sc = sc;
 	} else {
 		vk->CmdBeginRenderPass(cb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+		if (svk_dump_on()) {
+			smtl_log("PASS %u s target %ux%u fmt %d lvl %u area %d,%d %ux%u (%.2f Mpx) clear %d fetch %d", ++sweet_vk_dump_seq, d->target->width,
+			    d->target->height, d->target->vk_format, (unsigned)lvl, rpbi.renderArea.offset.x, rpbi.renderArea.offset.y,
+			    rpbi.renderArea.extent.width, rpbi.renderArea.extent.height,
+			    (double)rpbi.renderArea.extent.width * rpbi.renderArea.extent.height / 1e6, d->clear, d->var && d->fetch);
+		}
 		smtl_log("%s: ca_draw recording (pipeline %p layout %p)", SWEET_VK_TAG, d->pipeline, d->layout);
 		vk->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, d->pipeline);
 		vk->CmdSetViewport(cb, 0, 1, &vp);
@@ -5313,6 +5441,15 @@ void sweet_vk_perf_take(struct sweet_vk_perf *out)
 	svk_lock_keep();
 	svk_perf.tile_bytes = svk_tile_bytes;
 	svk_tile_bytes = 0;
+	for (unsigned b = 0; b < SVK_PT_BUCKETS; b++) {
+		svk_perf.pt_n[b] = svk_pt_n[b];
+		svk_perf.pt_ns[b] = svk_pt_ns[b];
+		svk_perf.pt_px[b] = svk_pt_px[b];
+		svk_pt_n[b] = 0;
+		svk_pt_ns[b] = 0;
+		svk_pt_px[b] = 0;
+	}
+
 	svk_perf.rpasses = svk_pend_passes;
 	svk_perf.rdraws = svk_pend_draws;
 	svk_pend_passes = svk_pend_draws = 0;

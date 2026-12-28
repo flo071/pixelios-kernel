@@ -32,6 +32,7 @@ struct sweet_vk {
 	int runtime_arrays;		/* M5: runtimeDescriptorArray supported (CA's set 1 image/sampler arrays) */
 	int f12_checked;
 	int can_import;			/* IOSurface import extensions enabled (sweet_vk_tex_import) */
+	int tile_image;			/* VK_EXT_shader_tile_image colour reads enabled (SMTL_FETCH_TILE=1) */
 	uint32_t max_wg[3];		/* VkPhysicalDeviceLimits maxComputeWorkGroupSize (Metal maxThreadsPerThreadgroup) */
 	uint32_t max_dim2d;		/* VkPhysicalDeviceLimits maxImageDimension2D (Metal maxTextureWidth2D/Height2D) */
 	uint32_t max_color_att;		/* VkPhysicalDeviceLimits maxColorAttachments (Metal maxColorAttachments) */
@@ -218,6 +219,8 @@ struct sweet_vk_perf {
 	unsigned long long tile_bytes;	/* copied between tiled images and their surfaces (sweet_vk_tex_tile_xfer) */
 	unsigned long rwhy[11];	/* why a draw ended an open merged pass (sweet_vk.c svk_pend_why); [9] fetch draws grouped, [10] side passes */
 	unsigned long rpasses, rdraws;	/* render passes begun for CA draws and the draws in them (merged passes, SMTL_VK_MERGE) */
+	unsigned long pt_n[5];		/* SMTL_PASS_TIME: merged passes by render area bucket, their GPU time and area */
+	unsigned long long pt_ns[5], pt_px[5];
 	/* submits by the entry point that caused them (a batch flushed by svk_lock counts for the entry point taking
 	 * the lock); names are static strings, NULL = unused slot */
 	const char *by_fn[12];
@@ -238,6 +241,9 @@ int sweet_vk_tex_imported(const struct sweet_vk_tex *t);
 extern char sweet_vk_pipe_tag[96];
 int sweet_vk_tex_blit_scaled(struct sweet_vk *vk, struct sweet_vk_tex *src, struct sweet_vk_tex *dst);
 int sweet_vk_flush(struct sweet_vk *vk);
+/* SMTL_PASS_DUMP is logging this batch (diagnostic) */
+int sweet_vk_dump_active(void);
+extern unsigned sweet_vk_dump_seq;
 /* one level-0 texel as stored (bpp bytes) into out (SMTL_CA_WATCH diagnostic) */
 int sweet_vk_tex_read_texel(struct sweet_vk *vk, struct sweet_vk_tex *t, uint32_t x, uint32_t y, uint8_t *out);
 int sweet_vk_tex_create(struct sweet_vk *vk, int vk_format, unsigned bpp, uint32_t w, uint32_t h,

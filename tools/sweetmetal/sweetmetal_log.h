@@ -88,7 +88,9 @@ smtl_log(const char *fmt, ...)
 		smtl_log(fmt, msg);
 		return;
 	}
-	if (strncmp(fmt, "FCV", 3) != 0 && strncmp(fmt, "%s @", 4) != 0 && strstr(fmt, "no variant") == NULL &&
+	/* "PASS " lines (SMTL_PASS_DUMP, a bounded diagnostic window) are never limited */
+	if (strncmp(fmt, "FCV", 3) != 0 && strncmp(fmt, "%s @", 4) != 0 && strncmp(fmt, "PASS ", 5) != 0 &&
+	    strstr(fmt, "no variant") == NULL &&
 	    strcmp(fmt, "%s") != 0) {
 		count = smtl_log_count(fmt);
 		if (count > SMTL_LOG_FIRST && count % SMTL_LOG_EVERY != 0) {

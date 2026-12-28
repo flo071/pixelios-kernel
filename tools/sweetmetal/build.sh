@@ -101,6 +101,17 @@ else
 		'static const unsigned ca_var_count = 0;' > "$O/ca_var.h"
 fi
 
+# Tile image fetch (SMTL_FETCH_TILE): the variants' fetch modules rewritten as tile image reads (gen-ca-tile.py, needs
+# spirv-val); CA_TILE_H reuses a header from an earlier run.
+if [ -n "${CA_TILE_H:-}" ] && [ -s "$CA_TILE_H" ]; then
+	cp "$CA_TILE_H" "$O/ca_var_tile.h"
+elif grep -q 'ca_var_fields' "$O/ca_var.h" && command -v spirv-val >/dev/null; then
+	python3 -I "$here/gen-ca-tile.py" "$O/ca_var.h" "$O/ca_var_tile.h" | tail -1
+else
+	printf '%s\n' 'struct ca_var_tile { const uint32_t *orig; const uint32_t *tw; unsigned tsz; };' \
+		'static const struct ca_var_tile ca_var_tile[] = { { 0, 0, 0 } };' > "$O/ca_var_tile.h"
+fi
+
 # M6: SPIR-V of app/framework libraries whose binary pipeline archives (.pipelinelib) the plugin reads.
 # APP_METALLIBS="TAG=PATH ..." (TAG = the framework directory, e.g. ActivityRingsUI.framework); needs the crates.io
 # metal2vulkan 0.1.0 CLI (METAL2VULKAN_APP, default metal2vulkan) and llvm-dis 21 (LLVM_DIS, default llvm-dis-21).

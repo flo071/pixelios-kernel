@@ -58,6 +58,7 @@ static void smtl_redscan(const uint8_t *pixels, size_t bpr, unsigned w, unsigned
 #include "ca_function_names.h"	/* M5 probe: CA's QuartzCore function names, empty unless CA_METALLIB was set */
 #include "ca_spv.h"		/* M5: CA's translated pipelines, empty unless CA_METALLIB/METAL2VULKAN were set */
 #include "ca_var.h"		/* M7: CA's specialised uber-shader pairs (gen-ca-variants.py), empty unless CA_VAR_H was set */
+#include "ca_var_tile.h"	/* their fetch modules as tile image reads (gen-ca-tile.py), empty without ca_var.h */
 #include "app_spv.h"		/* M6: app/framework libraries (gen-app-spv.py), empty unless APP_METALLIBS was set */
 
 extern int sweet_drm_csf_heap_small;	/* sweet_drm_csf.c (Mesa CSF shim, linked into this bundle) */
@@ -634,6 +635,7 @@ static int smtl_buffer_quiet;	/* M6: no log line for the per-draw setBytes buffe
 	unsigned vb_count;
 	int vk_format, blend, src_factor, dst_factor;
 	int base_topology;		/* the VkPrimitiveTopology vk_pipeline was built with */
+	int tile_fetch;			/* built with the tile image form of its fetch module (SMTL_FETCH_TILE) */
 	VkPipeline vk_var[6];		/* variants per VkPrimitiveTopology 0..5, built on first use */
 	/* M6: an app pipeline (from a .pipelinelib): buffer-argument layout, its own SPIR-V, alpha factors */
 	int app, src_alpha, dst_alpha;
@@ -801,6 +803,9 @@ static unsigned long smtl_purge_calls[5], smtl_purged, smtl_purged_mib;
 static unsigned smtl_resident_n;	/* own-memory textures with a GPU image, see smtl_evict */
 static unsigned long smtl_evicted, smtl_evicted_mib, smtl_evict_readbacks;
 static uint64_t smtl_perf_now(void);
+static int smtl_abl_skip(const char *fname, unsigned long long fhash, int clear, uint64_t px);
+static int smtl_fstat_on(void);
+static void smtl_fstat_note(const char *fname, unsigned long long fhash, uint64_t px);
 static int smtl_perf_draws_on(void);
 static int smtl_perf_gpu_on(void);
 static void smtl_twin_note(id target);
@@ -1006,6 +1011,28 @@ smtl_vdump(SweetMTLRenderPipeline *p, const struct smtl_draw *dr)
 		}
 		smtl_log("%s", line);
 	}
+}
+
+/*
+ * SMTL_FETCH_TILE=1: the fragment module a variant pipeline is built with. A fetch variant (FetchedColor push field)
+ * takes its tile image form (ca_var_tile.h) when the device enabled VK_EXT_shader_tile_image; its draws then skip the
+ * fetch copy (cd.fetch 0).
+ */
+static const uint32_t *
+smtl_var_frag(struct sweet_vk *vk, const struct ca_var_entry *var, unsigned *size, int *tile)
+{
+	*size = var->fsz;
+	*tile = 0;
+	if (vk != NULL && vk->tile_image) {
+		for (unsigned i = 0; i < sizeof(ca_var_tile) / sizeof(ca_var_tile[0]); i++) {
+			if (ca_var_tile[i].orig == var->fw && ca_var_tile[i].tw != NULL) {
+				*size = ca_var_tile[i].tsz;
+				*tile = 1;
+				return ca_var_tile[i].tw;
+			}
+		}
+	}
+	return var->fw;
 }
 
 /*
@@ -1629,7 +1656,7 @@ smtl_draws_put(struct smtl_draw *d)
 		if (dr->var) {
 			/* M7: textures keep their slot (element 1 + slot); a missing one stays NULL (the filler) */
 			cd.var = 1;
-			cd.fetch = dr->fetch;
+			cd.fetch = dr->fetch && !p->tile_fetch;
 			int have_bounds = smtl_fetch_bounds(p, dr, &cd);
 
 			if (dr->fetch && !have_bounds) {
@@ -1761,6 +1788,28 @@ smtl_draws_put(struct smtl_draw *d)
 			    (cd.scissor_h ? cd.scissor_h : cd.target->height >> cd.target_level), &cd);
 		}
 
+		{
+			const char *fn = p->fragment_name != nil ? [p->fragment_name UTF8String] : NULL;
+			unsigned long long fh = p->var != NULL ? (unsigned long long)p->var->fhash : 0ull;
+			uint64_t px = (uint64_t)(cd.scissor_w ? cd.scissor_w : cd.target->width >> cd.target_level) *
+			    (cd.scissor_h ? cd.scissor_h : cd.target->height >> cd.target_level);
+
+			if (smtl_fstat_on()) {
+				smtl_fstat_note(fn, fh, px);
+			}
+			if (smtl_abl_skip(fn, fh, cd.clear, px)) {
+				continue;
+			}
+		}
+		if (sweet_vk_dump_active()) {
+			smtl_log("PASS %u draw %s %016llx -> %ux%u L%u scis %u,%u %ux%u blend %d %d/%d tex0 %ux%u ntex %u clear %d fetch %d tgt %p t0 %p",
+			    ++sweet_vk_dump_seq,
+			    p->fragment_name != nil ? [p->fragment_name UTF8String] : "?",
+			    p->var != NULL ? (unsigned long long)p->var->fhash : 0ull, cd.target->width, cd.target->height, cd.target_level,
+			    cd.scissor_x, cd.scissor_y, cd.scissor_w, cd.scissor_h, p->blend, p->src_factor, p->dst_factor,
+			    cd.tex_count && cd.tex[0] ? cd.tex[0]->width : 0, cd.tex_count && cd.tex[0] ? cd.tex[0]->height : 0,
+			    cd.tex_count, cd.clear, cd.fetch, (void *)cd.target, cd.tex_count ? (void *)cd.tex[0] : NULL);
+		}
 		if (sweet_vk_ca_draw(vk, &cd) != 0) {
 			error = [[NSError alloc] initWithDomain:@"SweetMetal" code:5 userInfo:nil];
 			smtl_log("M5: CA draw %u failed (%s + %s)", i,
@@ -2294,6 +2343,174 @@ smtl_perf_now(void)
 }
 
 /*
+ * Ablation and fragment statistics (diagnostic, 2026-12-27). A tiler runs a merged pass tile by tile, so GPU timestamps
+ * cannot split one pass into its draws; instead, leave a group of fragment variants out and compare the commit fence
+ * time. SMTL_SKIP_FRAG=g1/g2/...: groups of members joined by ':', each a leading part of the 16-digit fragment hash (ca_var.h fhash)
+ * or a substring of the fragment function name. SMTL_SKIP_PERIOD=N (default 6 s) cycles the state each N s: 0 = nothing left
+ * out, k = group k. Draws that clear their target are never left out. The perf row "ablation" names the state of the
+ * window (mixed when it changed inside it). SMTL_FRAG_STATS=1 adds the twelve fragment variants with the most scissor
+ * area of each window.
+ */
+#define SMTL_ABL_GROUPS 6
+#define SMTL_ABL_MEMBERS 8
+static struct {
+	int init, ngroups;
+	unsigned period_s;
+	unsigned nmem[SMTL_ABL_GROUPS];
+	char mem[SMTL_ABL_GROUPS][SMTL_ABL_MEMBERS][48];
+	int win_state;	/* state seen in this window, -2 = none yet, -1 = mixed */
+	unsigned long skipped;
+	unsigned long long skipped_px;
+} smtl_abl = { .win_state = -2 };
+#define SMTL_FSTAT_N 64
+static struct {
+	unsigned long long fhash, px;
+	unsigned long n;
+	char name[40];
+} smtl_fstat[SMTL_FSTAT_N];
+static unsigned smtl_fstat_used;
+
+static void
+smtl_abl_init(void)
+{
+	const char *e = getenv("SMTL_SKIP_FRAG"), *q;
+	const char *per = getenv("SMTL_SKIP_PERIOD");
+
+	smtl_abl.init = 1;
+	smtl_abl.period_s = per != NULL && atoi(per) > 0 ? (unsigned)atoi(per) : 6;
+	if (e == NULL || *e == 0) {
+		return;
+	}
+	smtl_abl.ngroups = 1;
+	for (q = e; *q && smtl_abl.ngroups <= SMTL_ABL_GROUPS; ) {
+		unsigned g = (unsigned)smtl_abl.ngroups - 1, m = smtl_abl.nmem[g];
+		size_t len = strcspn(q, ":/");
+
+		if (len > 0 && len < sizeof(smtl_abl.mem[0][0]) && m < SMTL_ABL_MEMBERS) {
+			memcpy(smtl_abl.mem[g][m], q, len);
+			smtl_abl.mem[g][m][len] = 0;
+			smtl_abl.nmem[g]++;
+		}
+		q += len;
+		if (*q == '/') {
+			if (smtl_abl.ngroups == SMTL_ABL_GROUPS) {
+				break;
+			}
+			smtl_abl.ngroups++;
+		}
+		if (*q) {
+			q++;
+		}
+	}
+	for (int g = 0; g < smtl_abl.ngroups; g++) {
+		smtl_log("ablation group %d: %u members, first %s", g + 1, smtl_abl.nmem[g], smtl_abl.nmem[g] ? smtl_abl.mem[g][0] : "-");
+	}
+}
+
+/* 1 when this draw is left out in the current ablation state */
+static int
+smtl_abl_skip(const char *fname, unsigned long long fhash, int clear, uint64_t px)
+{
+	char hx[20];
+	int state;
+
+	if (!smtl_abl.init) {
+		smtl_abl_init();
+	}
+	if (smtl_abl.ngroups == 0) {
+		return 0;
+	}
+	state = (int)((smtl_perf_now() / 1000000000ull / smtl_abl.period_s) % (unsigned)(smtl_abl.ngroups + 1));
+	smtl_abl.win_state = smtl_abl.win_state == -2 || smtl_abl.win_state == state ? state : -1;
+	if (state == 0 || clear) {
+		return 0;
+	}
+	snprintf(hx, sizeof(hx), "%016llx", fhash);
+	for (unsigned m = 0; m < smtl_abl.nmem[state - 1]; m++) {
+		const char *w = smtl_abl.mem[state - 1][m];
+
+		if (strncmp(hx, w, strlen(w)) == 0 || (fname != NULL && strstr(fname, w) != NULL)) {
+			smtl_abl.skipped++;
+			smtl_abl.skipped_px += px;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+smtl_fstat_on(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_FRAG_STATS");
+
+		on = e != NULL && *e == '1';
+	}
+	return on;
+}
+
+static void
+smtl_fstat_note(const char *fname, unsigned long long fhash, uint64_t px)
+{
+	unsigned i;
+
+	for (i = 0; i < smtl_fstat_used && smtl_fstat[i].fhash != fhash; i++) {
+	}
+	if (i == smtl_fstat_used) {
+		if (smtl_fstat_used == SMTL_FSTAT_N) {
+			return;
+		}
+		smtl_fstat_used++;
+		smtl_fstat[i].fhash = fhash;
+		smtl_fstat[i].px = 0;
+		smtl_fstat[i].n = 0;
+		snprintf(smtl_fstat[i].name, sizeof(smtl_fstat[i].name), "%s", fname != NULL ? fname : "?");
+	}
+	smtl_fstat[i].n++;
+	smtl_fstat[i].px += px;
+}
+
+/* the ablation state and fragment statistics of the window just ended (perf dump) */
+static void
+smtl_abl_report(void)
+{
+	if (smtl_abl.ngroups > 0) {
+		smtl_log("perf ablation: state %d (%s), left out %lu draws %.1f Mpx", smtl_abl.win_state,
+		    smtl_abl.win_state == -1 ? "mixed" : smtl_abl.win_state == -2 ? "no draws" : smtl_abl.win_state == 0 ? "all drawn" : "group out",
+		    smtl_abl.skipped, smtl_abl.skipped_px / 1e6);
+	}
+	smtl_abl.win_state = -2;
+	smtl_abl.skipped = 0;
+	smtl_abl.skipped_px = 0;
+	if (smtl_fstat_on() && smtl_fstat_used) {
+		char line[1400];
+		size_t o = 0;
+		unsigned char done[SMTL_FSTAT_N] = { 0 };
+
+		line[0] = 0;
+		for (unsigned k = 0; k < 12 && o < sizeof(line) - 120; k++) {
+			unsigned best = SMTL_FSTAT_N;
+
+			for (unsigned i = 0; i < smtl_fstat_used; i++) {
+				if (!done[i] && (best == SMTL_FSTAT_N || smtl_fstat[i].px > smtl_fstat[best].px)) {
+					best = i;
+				}
+			}
+			if (best == SMTL_FSTAT_N) {
+				break;
+			}
+			done[best] = 1;
+			o += (size_t)snprintf(line + o, sizeof(line) - o, "%s%s %016llx %lu %.1f", k ? "; " : "", smtl_fstat[best].name,
+			    smtl_fstat[best].fhash, smtl_fstat[best].n, smtl_fstat[best].px / 1e6);
+		}
+		smtl_log("perf frags (name hash draws Mpx): %s", line);
+		smtl_fstat_used = 0;
+	}
+}
+
+/*
  * SMTL_PERF stall witness: backboardd's render thread stopped for good with the GPU idle (run
  * cycle-20261218T193523Z, after evictions began). A thread checks once a second; when no commit came for 5 s
  * after commits had come, it logs every thread's frame-pointer chain (16 frames, image+offset), once per quiet
@@ -2519,6 +2736,19 @@ smtl_perf_commit(uint64_t ns)
 	    v.rwhy[1], v.rwhy[2], v.rwhy[3], v.rwhy[4], v.rwhy[5], v.rwhy[6], v.rwhy[7], v.rwhy[8], v.rwhy[9], v.rwhy[10],
 	    v.tile_bytes / 1e6, smtl_tile_lazy_skips, smtl_tile_lazy_late);
 	smtl_tile_lazy_skips = smtl_tile_lazy_late = 0;
+	smtl_abl_report();
+	if (v.pt_n[0] + v.pt_n[1] + v.pt_n[2] + v.pt_n[3] + v.pt_n[4]) {
+		static const char *nm[5] = { "<0.1", "<0.5", "<1.5", "<2.5", ">=2.5" };
+		char line[400];
+		size_t o = 0;
+
+		line[0] = 0;
+		for (unsigned b = 0; b < 5; b++) {
+			o += (size_t)snprintf(line + o, sizeof(line) - o, "%s%s Mpx: %lu passes %.1f ms (%.0f Mpx)", b ? "; " : "", nm[b],
+			    v.pt_n[b], v.pt_ns[b] / 1e6, v.pt_px[b] / 1e6);
+		}
+		smtl_log("perf pass time: %s", line);
+	}
 	{
 		char by[640];
 		size_t o = 0;
@@ -4828,8 +5058,12 @@ smtl_trim(struct sweet_vk *vk)
 	}
 	snprintf(sweet_vk_pipe_tag, sizeof(sweet_vk_pipe_tag), "%s %016llx topo %d", [fragment_name UTF8String],
 	    var != NULL ? (unsigned long long)var->fhash : 0ull, topology);
+	unsigned tfsz = 0;
+	int ttile = 0;
+	const uint32_t *tfw = var != NULL ? smtl_var_frag(vk, var, &tfsz, &ttile) : NULL;
+
 	if (var != NULL ? sweet_vk_ca_pipeline3(vk, vk_format, blend, src_factor, dst_factor, src_alpha, dst_alpha, 0,
-	    var->vw, var->vsz, var->fw, var->fsz, attr, attr_count, vb, vb_count, topology, slot, &vk_layout,
+	    var->vw, var->vsz, tfw, tfsz, attr, attr_count, vb, vb_count, topology, slot, &vk_layout,
 	    &vk_pass) != 0 :
 	    app ? sweet_vk_ca_pipeline3(vk, vk_format, blend, src_factor, dst_factor, src_alpha, dst_alpha, 1,
 	    app_v, app_vsz, app_f, app_fsz, NULL, 0, NULL, 0, topology, slot, &vk_layout, &vk_pass) != 0 :
@@ -7011,8 +7245,11 @@ smtl_ycbcr420_to_bgra(const uint8_t *y_plane, size_t y_row, const uint8_t *c_pla
 	ret->src_alpha = ca_vk_blend([att sourceAlphaBlendFactor]);
 	ret->dst_alpha = ca_vk_blend([att destinationAlphaBlendFactor]);
 	snprintf(sweet_vk_pipe_tag, sizeof(sweet_vk_pipe_tag), "%s %016llx", var->fname, (unsigned long long)var->fhash);
+	unsigned tfsz = 0;
+	const uint32_t *tfw = smtl_var_frag(vk, var, &tfsz, &ret->tile_fetch);
+
 	if (sweet_vk_ca_pipeline3(vk, vfmt, ret->blend, ret->src_factor, ret->dst_factor, ret->src_alpha, ret->dst_alpha,
-	    0, var->vw, var->vsz, var->fw, var->fsz, ret->attr, ret->attr_count, ret->vb, ret->vb_count,
+	    0, var->vw, var->vsz, tfw, tfsz, ret->attr, ret->attr_count, ret->vb, ret->vb_count,
 	    4 /* TRIANGLE_STRIP: CA's quads */, &p, &l, &rp) != 0) {
 		smtl_log("M7: pipeline %s %016llx + %s %016llx failed", var->vname, (unsigned long long)var->vhash,
 		    var->fname, (unsigned long long)var->fhash);
