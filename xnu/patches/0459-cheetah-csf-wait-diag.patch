@@ -1,4 +1,6 @@
-Cheetah (2026-12-06, TEMPORARY DIAGNOSTICS - drop before review): per-wait timing, per-CS state, BO map and VM bind identity.
+Cheetah (2026-12-06, diagnostics, off by default): per-wait timing, per-CS state, BO map and VM bind identity.
+(Review 2026-12-28: first written as temporary; kept because 0520 and 0530 apply on lines it adds, so dropping it would
+mean regenerating two GPU patches. Read-only logging; the per-wait lines need sweetcsfloud=1.)
 
 The M4d run (cycle-20261206T123233Z) showed the render job fences: group 1 cs 2 seq 6 got one 20 ms kick and
 then the userspace process died, with no kernel timeout dump, so it is unclear whether the CS finished. Under

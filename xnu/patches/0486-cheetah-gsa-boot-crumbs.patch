@@ -14,6 +14,11 @@ sweetgsas2=1, while GSA holds its wakelock:
 - put the old entries back.
 These are S2MPU writes (user OK 2026-12-16 "mach weiter bis es klappt").
 
+Review 2026-12-28 (B1), accepted risk (user decision): st_s2mpu_open sets the L1 attributes of VID 0-7 to 1 GiB RW
+(L1ENTRY_ATTR_1G(MPT_PROT_RW)) for the GSA command 90 run on the default boot, and restores them only on the normal return
+path. The width is not narrowed to what the AoC load needs. Open: limit the window to the carveout/header pages and restore
+on every path.
+
 --- a/bsd/dev/sweet_trusty.c
 +++ b/bsd/dev/sweet_trusty.c
 @@ -468,6 +468,124 @@

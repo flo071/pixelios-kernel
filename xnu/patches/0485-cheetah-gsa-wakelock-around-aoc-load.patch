@@ -8,6 +8,11 @@ Run tr20: refused for all three (the kernel image is above 4 GiB as well). First
 in a gap between reserved-memory regions (a guess).
 Run tr21: the low page 0xc1000000 is refused too. Also waits for and logs the AoC power-up ack (aoc_req + 0x40, aoc_v1.c:93-105).
 
+Review 2026-12-28 (B1), accepted risk (user decision): the default boot (sweettrusty=5, sweetaocsrc=1, sweetgsas2=1) still
+copies the AoC header page to PA 0xc1000000, a gap between reserved-memory regions picked as a guess; who owns that page is not
+established from a source. It has run on every cheetah boot since 2026-12-16 without a seen fault. Open: find a documented
+buffer (or the Linux coherent pool's address) and use that instead.
+
 --- a/bsd/dev/sweet_trusty.c
 +++ b/bsd/dev/sweet_trusty.c
 @@ -431,6 +431,43 @@
