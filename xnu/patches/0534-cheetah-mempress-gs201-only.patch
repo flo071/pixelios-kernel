@@ -1,0 +1,31 @@
+Cheetah memory pressure (patch 0534): sweet_mempress_start() runs on gs201 only.
+
+Review of the publish branch (2026-12-28, B3): 0522 starts sweet_mempress from SweetPlatformExpert::start() on every board, and
+its kill step is on by default (sweetmempress=1, sweetmempress_kill_mib 768), so bluejay and sweet would get the earlier VM
+pressure answers and the background kill step too. Every cheetah path a shared board also runs must be gated on the gs201 boot
+flag (0369, xnu/AGENTS.md). Now sweet_mempress_start returns at once unless sweet_is_gs201(): other boards keep the stock
+pressure predicates (sweet_mempress_warn/crit/calm in the vm_pageout.c hooks answer stock while sweet_mp_on stays
+false) and no kill thread starts.
+Cheetah is unchanged. No register, no memory write.
+
+--- a/bsd/dev/sweet_mempress.c
++++ b/bsd/dev/sweet_mempress.c
+@@ -36,6 +36,8 @@
+ #include <pexpert/pexpert.h>
+ #include <stdbool.h>
+ 
++extern int sweet_is_gs201(void);	/* osfmk/arm64/sweet_early.c: the gs201 (cheetah) gate (patch 0435) */
++
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ extern unsigned int vm_page_free_count, vm_page_inactive_count, vm_page_speculative_count;   /* osfmk/vm/vm_resident.c */
+@@ -129,6 +131,9 @@
+ 	thread_t thread;
+ 	int on = 1;
+ 
++	if (!sweet_is_gs201()) {
++		return;	/* patch 0534: cheetah only; bluejay and sweet keep the stock pressure predicates and no kill step */
++	}
+ 	(void)PE_parse_boot_argn("sweetmempress", &on, sizeof(on));
+ 	if (!on) {
+ 		printf("SWEET MEMPRESS: sweetmempress=0, stock pressure predicates\n");
