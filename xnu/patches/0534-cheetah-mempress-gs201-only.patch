@@ -14,7 +14,7 @@ Cheetah is unchanged. No register, no memory write.
  #include <pexpert/pexpert.h>
  #include <stdbool.h>
  
-+extern int sweet_is_gs201(void);	/* osfmk/arm64/sweet_early.c: the gs201 (cheetah) gate (patch 0435) */
++extern int sweet_is_gs201(void);	/* osfmk/arm64/sweet_early.c: the gs201 (cheetah) gate (patch 0369) */
 +
  extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
  extern void thread_deallocate(thread_t);
