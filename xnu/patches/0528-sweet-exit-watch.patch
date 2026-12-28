@@ -1,0 +1,87 @@
+Exit witness: every exit of a watched process is logged (SWEET EXIT row of patch 0362), whatever its exec count.
+SpringBoard restarted in run cycle-20261226T232509Z with no CRASH row and no SWEET EXIT row: the 0362 table logs only names exec'd more than
+10 times, so how a once-launched daemon ends was never printed. Boot-arg sweetexitwatch = comma-separated process names (default
+SpringBoard,backboardd,mediaserverd,runningboardd,locationd; "-" = none; at most 8, whole-name match). Read-only: printf only, no state change,
+no hardware access.
+
+--- a/bsd/dev/sweet_exitlog.c	2026-12-27 00:33:45.726487385 +0100
++++ b/bsd/dev/sweet_exitlog.c	2026-12-27 00:33:45.745745105 +0100
+@@ -17,6 +17,7 @@
+ #include <sys/resourcevar.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
++#include <pexpert/pexpert.h>
+ 
+ #define SEL_NAMES       768     /* a boot execs ~317 distinct names (k15 boot resident-233035-b4); 48 filled at boot and lskdd never got a slot */
+ #define SEL_MIN_EXECS   10      /* a name exec'd MORE than this many times is logged */
+@@ -86,6 +87,54 @@
+ static LCK_SPIN_DECLARE(sel_lock, &sel_grp);
+ static struct sel_tab sel_t;
+ 
++/*
++ * Patch 0528 (2026-12-27): every exit of a watched process is logged too, whatever its exec count. SpringBoard restarted in run
++ * cycle-20261226T232509Z with no CRASH row and no exit row (a process exec'd once never reached the table's threshold), so how it ended
++ * is unknown. Boot-arg sweetexitwatch = comma-separated names (default below; "-" = none); at most SEL_WATCH names, whole-name match.
++ */
++#define SEL_WATCH       8
++static char sel_watch[SEL_WATCH][2 * MAXCOMLEN + 1];
++static int sel_nwatch = -1;     /* -1 = boot-arg not parsed yet */
++
++static void
++sel_watch_parse(void)
++{
++	char buf[256] = "SpringBoard,backboardd,mediaserverd,runningboardd,locationd";
++	char *s = buf;
++
++	(void)PE_parse_boot_argn("sweetexitwatch", buf, sizeof(buf));
++	sel_nwatch = 0;
++	if (buf[0] == '-') {
++		return;
++	}
++	while (*s != '\0' && sel_nwatch < SEL_WATCH) {
++		char *e = s;
++		size_t n;
++
++		while (*e != '\0' && *e != ',') {
++			e++;
++		}
++		n = (size_t)(e - s);
++		if (n > 0 && n < sizeof(sel_watch[0])) {
++			memcpy(sel_watch[sel_nwatch], s, n);
++			sel_watch[sel_nwatch][n] = '\0';
++			sel_nwatch++;
++		}
++		s = *e == ',' ? e + 1 : e;
++	}
++}
++
++static bool
++sel_watched(const char *name)
++{
++	for (int i = 0; i < sel_nwatch; i++) {
++		if (strncmp(sel_watch[i], name, sizeof(sel_watch[i])) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void sweet_exitlog_exec(const char *name);
+ void sweet_exitlog_exit(proc_t p, int rv, int jetsam_flags);
+ 
+@@ -109,9 +158,15 @@
+ {
+ 	uint32_t execs = 0, exits = 0;
+ 
++	if (sel_nwatch < 0) {
++		sel_watch_parse();      /* first exit: early in boot, before any watched daemon can end; a race parses twice to the same result */
++	}
+ 	lck_spin_lock(&sel_lock);
+ 	bool show = sel_exit(&sel_t, p->p_name, &execs, &exits);
+ 	lck_spin_unlock(&sel_lock);
++	if (!show && sel_watched(p->p_name)) {
++		show = true;            /* patch 0528 */
++	}
+ 	if (!show) {
+ 		return;
+ 	}
