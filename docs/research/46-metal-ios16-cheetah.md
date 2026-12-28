@@ -693,6 +693,220 @@ The missing app-drawer/folder blur was **not** a Metal problem at all: it was th
   band is inside CA's GLES composite, and the panel-twin refusals ("surface created by pid 26, not by
   the caller", patch 0443) are the next candidate.
 
+### 4n. M6: Apple's binary pipeline archives, and the first Metal pixels from a system client (2026-12-17 night)
+
+FitnessWidget's rings come from `ActivityRingsUI.framework/ARUIPrecompiledPipeline.pipelinelib`, and
+`newPipelineLibraryWithFilePath:` returned nil, so every pipeline was nil (4k). Five hardware runs
+(`cycle-20261216T223845Z` .. `cycle-20261216T235210Z`, all `--no-flash`) took it to drawn pixels:
+
+* **The archive format is readable** [obs: ARUI and PencilKit archives, 20H392]. A `.pipelinelib` is a
+  directory: `pipelines.desc` plus per-GPU binaries (`pipelines.g13p`, ...) we cannot use. `pipelines.desc`
+  is `u32 n` + `n` section offsets; a section is `u32 count` + relative offsets. Section 0 names the source
+  library (`default.metallib` next to the archive), section 3 the render pipeline names, section 7 the render
+  pipeline records (sections 1/5: specialized functions, 6: compute pipelines; not read). A record is a
+  property list (`u8 count`, then `{u8 key, u8 size, value}`): key 0 name, 1 vertex function, 2 fragment
+  function, 8 color attachments; an attachment's keys 1-4/6/7 are pixel format, blending, RGB and alpha blend
+  factors as Metal enum values (meanings inferred from the ARUI states [guess]). PencilKit's archive uses
+  specialized functions (function constants) and is not served yet.
+* **Translation per function** (`tools/sweetmetal/gen-app-spv.py`): the AIR of each function is cut out of
+  the MTLB container (bitcode section offset at header 0x48, function tags NAME/TYPE/OFFT/MDSZ) and translated
+  alone by the crates.io metal2vulkan 0.1.0 CLI with `METAL2VULKAN_LLVM_DIS=llvm-dis-21`: all 10 ARUI
+  functions pass `spirv-val` (Vulkan 1.3). That CLI's convention differs from the master build used for CA
+  (push constants, set 1): buffer arguments are storage buffers in set 0 at binding = index, texture/sampler 0
+  at 32/33; fragment buffer bindings are moved up by 16 so vertex and fragment buffer 0 can coexist. The
+  plugin's second pipeline layout (`app_pipeline_layout` in `vk/sweet_vk.c`) matches it; `setVertexBytes`/
+  `setFragmentBytes` of such pipelines become small buffers bound at their index.
+* **`SweetMTLPipelineLibrary`** serves `newRenderPipelineStateWithName:options:reflection:error:` from the
+  archive and the generated SPIR-V. Archives without generated SPIR-V (QuartzCore's own) still get nil, so CA
+  keeps compiling from descriptors as before. Run `223845Z`: 7 pipelines read, the 5 used ones become
+  VkPipelines, every draw binds vertex buffers 0/1 and fragment buffer 0 (mask `0x10003`).
+* **Three plugin bugs found on the way** (all in code that predates M6):
+  1. `MTLPrimitiveType` -> `VkPrimitiveTopology` was off by one (triangle list -> 4 = TRIANGLE_STRIP), so lists
+     were drawn as strips; the 3-vertex self-test could not tell. Variants are now cached per topology.
+  2. `sweet_vk_ca_draw` began its render pass with `fci.renderPass`, which is only set when the framebuffer is
+     created: the second draw into a cached framebuffer began a NULL pass (FitnessWidget SIGSEGV, far 0x48).
+  3. A pass that clears instead of loading never set `gpu_clean`, so `syncFromGpu` skipped the read-back and
+     the app saw an empty texture (an opaque red test clear read back as 0 non-zero pixels, run `233758Z`).
+* **Result, run `cycle-20261216T235210Z`:** FitnessWidget commits 3 ring draws per pass into its 386x386
+  target; 77181 of 148996 pixels (52 %) are covered, centre row `0x26262626` (the translucent grey track of
+  empty activity rings). 0 CS fatal. The widget processes end with SIGKILL after their snapshot (as before);
+  AegirPoster's SIGABRT loop is unchanged from 2026-12-07 and not related.
+
+Not verified: that the widget's pixels reach the screen (a person looking at the lock-screen/Today widget),
+the attachment keys 5/8/9 (blend operations, write mask; logged, not applied), and the final bundle without
+the red test clear (only the diagnostic was removed after the last run).
+
+### 4o. M6: the rings on screen - one GPU hang and four memory bugs (2026-12-17 day)
+
+After 4n the widget stayed white: it died at its 30 MB jetsam limit, then hung the GPU, then died at the limit
+again. About fifteen `--no-flash` runs took it to rings a person saw on the Today view (run
+`cycle-20261217T135126Z`; user: "ringe sehen gut aus" after `cycle-20261217T140434Z`).
+
+* **GPU hang (CSF shim, `tools/mesa-csf/sweet_drm_csf.c`).** The 10th group submit stalled for good, all three
+  PanVK subqueues blocked in `SYNC_WAIT64` on each other (with `CSG_STATUS_UPDATE`, local patch 0516: fragment
+  waited for compute > 8 with compute at 7). Cause: the shim kept one pending (group, queue, seqno) per syncobj.
+  PanVK signals the queue syncobj from all three subqueues per submit and waits for its last point, so
+  `vkQueueWaitIdle` returned when the last-signalled subqueue was done while another still ran; `sweet_vk` reset
+  its command pool and PanVK rewrote a stream the GPU was executing. The shim now keeps the earlier pending
+  signals of other queues and reports the point only when all have landed (a DRM timeline point waits for its
+  fence chain). Neither the 2-chunk tiler heap cap nor a lock around the Vulkan entry points was the cause
+  (both tried, runs `rings5-20261217T075353Z`, `cycle-20261217T102156Z`); the earlier commit e5ebb14 blamed the
+  cap wrongly.
+* **Jetsam (30 MB, FitnessWidget):**
+  1. The tiler heap's 5 x 2 MiB initial chunks stay CPU-mapped (iokit_mapped 12192 KB): capped at 2 again
+     (`sweet_drm_csf_heap_small`; the shim still has no heap growth path).
+  2. `SweetMTLCommandBuffer` never released its render target and pipelines: every 386x386 target stayed alive
+     with its CPU mirror, VkImage and staging buffer. Released after the commit and in `dealloc`.
+  3. Every `newLibraryWithFile:`/`newLibraryWithURL:`/`newDefaultLibraryWithBundle:` read the whole file into an
+     autoreleased NSData; the widget's render thread never drains its pool, so each pass kept another 3104 KB
+     copy of ActivityRingsUI's `default.metallib` (`MTLB` magic in the in-use malloc blocks). Files are mapped
+     now and released at once.
+  4. Result: ~0.8 MB growth per pass instead of ~5 MB; footprint 12-20 MB in `140434Z`.
+* **SIGSEGV in `objc_release` under an autorelease pool pop** (libobjc + 0x3aa4, called from CoreFoundation /
+  Foundation / libxpc; symbolized with `tools/symbolicate-cache.py` and the 20H392 cache): `newSamplerState`,
+  `newHeap` and `newDepthStencilState` returned autoreleased objects, and ARC callers released them once more.
+  The sprite pass (one sampled texture) crashed every time. `new*` now returns +1; 0 widget crashes in `140434Z`.
+* **Diagnostics left in, off by default:** `SWEETMTL_MEMDIAG=1` (footprint, malloc zones, large in-use blocks at
+  commit points), `SWEET_MQ_TRACE=1` in the shim (per-submit streams and syncobj values; it slows submission
+  enough to hide timing bugs). The shim's stall dump of all subqueue syncobjs stays on: it costs nothing until
+  a job is pending for 3 s.
+
+Open: the home indicator (likely a CA layer CA renders only with Metal), PencilKit's specialized functions, a
+heap growth path in the shim, and `activityawardsd` crashing three times in `140434Z` (not looked at).
+
+### 4p. Metal census: who uses Metal once everyone may (2026-12-17 afternoon)
+
+Census images: kernel patch 0517 (`sweetcsfany=1`, local, off by default) lets every process open the CSF user client,
+and a `*` line in `/usr/local/etc/sweetmetal-clients` gives every process a device except backboardd, SpringBoard,
+chronod and `com.apple.MapKit.SnapshotService` (each must be named on its own line). Runs `cycle-20261217T142921Z`,
+`144651Z`, `152100Z` (no flash, 0 CS fatal):
+
+* Without interaction only widget/poster processes ask: chronod, PosterBoard, CollectionsPoster, PridePosterExtension,
+  AegirPoster, FitnessWidget; opening Maps adds Maps and the MapKit snapshot service.
+* **A process with its own untranslated shaders turns black with a device.** chronod (widget host) renders the widgets
+  through CA's Metal pipelines (`mask__vertex`, `plane__vertex`, ... with no SPIR-V: draws stay stubs), every widget
+  went black (user, `144651Z`); in `142921Z` chronod failed at depth format 260 and fell back, widgets looked normal
+  (the user found the weather gradient smoother there; not explained). MapKit's snapshot service and Maps draw with
+  VectorKit's shaders: the Maps widget went black (user, census3). Hence the exclusions above; the standard list stays
+  `sweetmetaltest`, `AegirPoster`, `FitnessWidget`.
+* Filled from the census: depth/stencil formats 250/253/260-262 (MTLPixelFormat.h), texture `storageMode`/
+  `cpuCacheMode`/`hazardTrackingMode`/`setPurgeableState:`, command buffer `waitUntilScheduled`,
+  `commitAndWaitUntilSubmitted`, `GPUStartTime`/`GPUEndTime` (0), `commandBufferWithDescriptor:`, render encoder
+  `setVertexBufferOffset:`/`setFragmentBufferOffset:`, compute encoder debug markers, device
+  `iosurfaceTextureAlignmentBytes` (64, the pitch of xnu 0159/0467), `supportsExtendedXR10Formats` (NO),
+  `maxThreadsPerThreadgroup` (PanVK's maxComputeWorkGroupSize), `newFence`, and the private
+  `newFunctionWithName:constantValues:pipelineLibrary:error:`.
+* Still missing: PosterBoard's private `newTextureLayoutWithDescriptor:isHeapOrBufferBacked:` (hundreds of calls per
+  boot, no crash), compute for PridePoster, and much of the render encoder for Maps (depth bias, fill mode,
+  `setFragmentBuffers:offsets:withRange:`, reflection pipelines). AegirPoster aborts 17-50 times per boot,
+  activityawardsd crashes 1-4 times; neither looked at yet.
+
+### 4q. The home indicator: a CA filter the GLES renderer does not draw (2026-12-17 evening)
+
+The pill at the bottom was invisible in apps (shown on the lock screen). Not a Metal client problem:
+
+* `homeAffordanceBase` is a CAFilter type in QuartzCore (it sits in the filter-name table next to `luminanceToAlpha`,
+  `gaussianBlur`, `colorMatrix` [obs: 20H392 shared cache strings, QuartzCore + 0x2f939d]); CA's Metal library has the
+  matching `home_affordance_base_lph`.
+* A SpringBoard probe dylib (`CALayer setFilters:` hook) shows the pill is `MTLumaDodgePillView`: a `CABackdropLayer`
+  with no background colour, no contents and no sublayers, filter `homeAffordanceBase`, 134x5 pt (run
+  `cycle-20261217T154043Z`). Its whole look is that filter; CA's GLES renderer skips it, and with the filter removed the
+  layer shows the unchanged backdrop (still invisible, user).
+* Fix (stand-in): userland `tools/pixhome` (SpringBoard dylib via `sweetenv`) disables the backdrop and gives the layer a
+  mid-grey rounded background. Checked without a person with kernel patch 0518 (read-only pill probe) and a
+  `sweetscript` that unlocks and opens Safari: pill band 180 vs 224 around it, 217/310 mid-grey samples
+  (`cycle-20261217T170203Z`, `173501Z`); without pixhome the band equals its surroundings (`172029Z`). The lock-screen
+  pill keeps its own look. The real luma dodge (dark pill on light content, light on dark) would need the filter in CA's
+  GLES path or CA's Metal compositor.
+
+### 4r. CA's own Metal compositor: where it stops (2026-12-17 night)
+
+Goal (user decision): draw CoreAnimation's materials (home indicator `home_affordance_base`, backdrop blurs, the
+App Library platters/search field, the black band behind the status bar in folders) with CA's own Metal
+compositor instead of the GLES path. Runs with `backboardd` + `SpringBoard` in `sweetmetal-clients`
+(`cycle-20261217T191133Z`, `192149Z`, `195124Z`); the display stays on the boot logo (CA presents surface 3, all
+black: 0518 pill probe reads luminance 0).
+
+* **The IOMFB selectors are not the blocker** (corrects 4l): backboardd calls 5 (SwapEnd, 1132 bytes), 17/27
+  (gamma table, 3084 bytes), 79 (GetBlock 77, 1580 bytes) and 84 identically on the GLES path
+  (`cycle-20261217T183844Z`).
+* CA builds its full Metal pipeline set, including `home_affordance_base_lph`, `luma_boost_lph`, `harmony_lph`,
+  `p3_clamp_lph`, `display_overdrive_*` and all blur stages, for formats 80, 550 (private, not in the SDK header),
+  552 and 554 (BGRA10_XR / BGR10_XR: the display formats).
+* **A call trace of every method of our Metal classes** (SweetMetal, `/usr/local/etc/sweetmetal-trace` names the
+  process; first 3 calls per selector) shows the whole conversation: device setup, 2 queues, **one** command
+  buffer with three render passes that end without a draw (CA's start-up clears), blit uploads, ~40 pipelines,
+  LUT textures - and then nothing. **`commit` is never called and `newTextureWithDescriptor:iosurface:plane:` is
+  never called**: CA never wraps a display surface as a Metal texture, so it never reaches a frame. No forwarded
+  (unsupported) call and no `respondsToSelector:` NO in backboardd (run `192149Z`); its threads sit idle in
+  mach_msg/run loops (sampler, `191133Z`).
+* So CA's Metal display path waits for something outside our Metal objects before its first frame - most likely
+  the display/frame trigger (IOMFB notification port, selector 72, or the IOSurface/IOGPU side of the display
+  surfaces). Next: symbolicate CA's render-server thread in the Metal run against the GLES run, and see which
+  object CA asks for the display surfaces.
+
+**Found (same night, with CA's symbols).** The shared cache's `.symbols` file is LZBITMAP-compressed (7-Zip could not
+extract it); decoded with apfs-fuse's `DecompressLZBITMAP` (user-approved local build, scratch only) it gives 8.7 M
+local symbols. With them: in the GLES run CA's frames come from `CA::WindowServer::IOMFBServer::vsync_callback ->
+Server::render_for_time -> IOMFBDisplay::finish_update -> kern_SwapEnd`, and in the Metal run the same loop swaps
+surfaces 2/3 - so the frame clock was never the problem. `CA::OGL::MetalContext::get_surface` rejects a display
+surface whose width or height exceeds the device's 2D texture limit (`MetalContext+0xa20`) and logs "Ignoring [%d x
+%d] invalid surface dimensions"; `sweetoslog`'s backboardd filter (brightness bring-up) had hidden that line. With the
+filter widened, run `cycle-20261217T203924Z` logs it 29 times: **our `maxTextureWidth2D`/`maxTextureHeight2D` returned
+0** (an M0 placeholder). They now return PanVK's `maxImageDimension2D` (65536 on the G710, logged at device open).
+
+Run `cycle-20261217T205559Z`: CA's Metal compositor runs - `newTextureWithDescriptor:iosurface:plane:` for the display
+surfaces, render encoders with viewport 1125x2436, ~1900 draws, `commit`/`waitUntilCompleted` - and the display is still
+black, because **every draw is a stub**: CA composites with one uber-shader pair, `fixed_vert_lph_spc` +
+`fixed_frag_lph_cph`, specialised by Metal function constants, and we have SPIR-V only for the 11 blur/clear/home pairs
+of `gen-ca-spv.py`. Three surfaces (client IOSurfaces) also fail "Failed to allocate MTLTexture from IOSurface".
+Next: capture the function-constant values CA passes for `fixed_*` and translate those specialisations (or the
+generic module with specialisation constants), then the client-surface textures.
+Build note: `tools/sweetmetal/build.sh` needs `CA_SPV_H`, `CA_NAMES_H` and `APP_METALLIBS` (see 4n/4o); without them it
+builds empty SPIR-V tables (no rings, no CA shaders) - the evening's test bundles were built that way.
+
+### 4s. M7: CA's uber shaders on the GPU (2026-12-17/18)
+
+CA composites with `fixed_vert_lph_spc` + `fixed_frag_lph_cph`, specialised by ~60 named function constants
+(`fc_has_image_0A`, `fc_blend_function`, `fc_framebuffer_fetch`, ...); the first log of their values had to be
+reassembled from 200-character pieces and crashed backboardd (an autoreleased set in the MRC build). Translated
+without constants the fragment module has no texture access (the translator folds the undefined constants), so
+every set CA uses is translated on its own: SweetMetal logs each new set as an `FCV` line keyed by an FNV-1a hash,
+`tools/sweetmetal/gen-ca-variants.py` collects them from cycle logs and translates every vertex x fragment pair
+with the metal2vulkan master CLI (rebuilt at 9e3ded3 in `~/pixelios-artifacts/m2v-master`; the fragment's push
+fields start where the vertex's end, hence pairs). 4 vertex x 27 fragment sets = 108 pairs, all `spirv-val` PASS.
+
+The modules use metal2vulkan's identity domains (its `docs/API.md` section 5, `docs/RESOURCE-ID.md`): buffer slots
+are pushed as device address - 2^31, textures/samplers as indices into set 1's arrays plus their resource words,
+constexpr samplers and framebuffer fetch as element indices. SweetMetal fills that push block from the encoder
+state; `newBufferWithBytesNoCopy:` (CA's vertex arena, unsupported until now - no draw had geometry) and linear
+textures over buffers (`newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`, CA's layer images)
+were added. Sampler address modes were passed to Vulkan raw (Metal's clamp-to-edge is Vulkan's repeat): fixed.
+
+Run `cycle-20261218T001235Z` [obs]: backboardd stable, ~3700 CA draws on the GPU. The first eleven passes target
+the display surfaces 2 and 3 (13-14k of 43k sampled pixels coloured, opaque); later passes each target a fresh
+1125x2436 IOSurface (38, 40, 54, ...: snapshots or detached layers, not yet identified), and the panel gets about
+one present per 10 s - the screen is not yet CA-on-Metal. Next: why CA stops presenting after the first frames
+(the remaining "Failed to allocate MTLTexture from IOSurface" lines are a lead), what those fresh surfaces are,
+and a look at the panel by the user.
+
+### 4t. M7: iOS's own UI composited by CA on Metal (2026-12-18)
+
+Runs `cycle-20261218T061058Z` .. `064111Z` [obs, photos by the user]: after the fixes in kernel commits e2b798a and
+f68ede4 the panel shows CA's own Metal compositing - lock screen with clock and date, SpringBoard with widgets
+(Weather, Calendar, Fitness), the App Library with its category platters, Settings (About page readable), the
+original home indicator; text renders, backboardd stays up (0 crashes, 0 allocation failures). What it took:
+setVertexBytes data bound as a vertex buffer by slot (fans from CA's origin before), the M4 test triangle kept to
+sweetmetaltest, small buffers suballocated (the Mali client allows 1024 buffer objects per process), A8Unorm held as
+R8_UNORM with an alpha-from-red sampled view (metal2vulkan's `FormatEmulation::AlphaInRed`; an identity view made
+every label a solid rectangle), log lines limited per call site (the flood ended the USB capture).
+
+Open: the blur and material passes (`downsample_blur_vert_lph` + `downsample_*`/`narrow_blur_*`/`variable_blur_*`,
+`std_vert1_lph` + `luma_boost_lph`/`inplace_copy_lph`/`home_affordance_base_lph`, `shadowGenVert`) still run as
+stubs: Control Center modules and App Library platters lack their blurred backgrounds. Next: translate those pairs
+through the same identity-domain path (gen-ca-variants.py PAIRS), then the remaining fixed_* variants (20 missing
+in the last run).
+
 ## 5. Safety and defaults
 
 * `sweetmetal=0` (absent) is byte-identical to today: no properties, no bundle load, GLES path.
