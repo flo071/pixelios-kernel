@@ -810,6 +810,7 @@ static int smtl_perf_draws_on(void);
 static int smtl_perf_gpu_on(void);
 static void smtl_twin_note(id target);
 static void smtl_twin_flush(struct sweet_vk *vk);
+static void smtl_pixprobe(void);
 static void smtl_tile_note(id tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 static void smtl_tile_push(struct sweet_vk *vk, id tex);
 static void smtl_tile_flush(struct sweet_vk *vk);
@@ -2831,6 +2832,7 @@ smtl_perf_commit(uint64_t ns)
 	smtl_log("perf memory: textures alive %d (%d of 1 Mpx or more), command buffers alive %d; panel twin blits %lu "
 	    "%.1f ms", smtl_tex_live, smtl_tex_big_live, smtl_cb_live, smtl_twin_blits, smtl_twin_blit_ns / 1e6);
 	smtl_twin_blits = smtl_twin_blit_ns = 0;
+	smtl_pixprobe();
 	{
 		/* big textures by idle time and retain count: CA's idle cache entries should be held once */
 		uint64_t tnow = clock_gettime_nsec_np(CLOCK_MONOTONIC);
@@ -4670,6 +4672,62 @@ static uint32_t smtl_twin_conn, smtl_twin_sw, smtl_twin_sh, smtl_twin_lw, smtl_t
 static unsigned smtl_twin_next, smtl_twin_refused[64], smtl_twin_nref;	/* refused: a ring */
 static SweetMTLTexture *smtl_twin_pending[SMTL_TWINS];
 static unsigned smtl_twin_npending;
+
+/*
+ * Pixel probe (2026-12-28, SMTL_PIXPROBE=0 turns it off): the speed benches saw no colours, so a tile-fetch bug that turned
+ * the whole screen red/black (ca191, ca192) passed them. Each perf row samples a 32 x 64 grid of every panel twin (the
+ * scaled picture the kernel copies to the panel, CPU-visible IOSurface memory; read only, no lock, a frame being written
+ * just mixes two frames) and logs the mean colour and the share of red, black and white samples. A run's rows can then be
+ * compared with a known good run; it does not replace looking at the screen.
+ */
+static void
+smtl_pixprobe(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		const char *e = getenv("SMTL_PIXPROBE");
+
+		on = e == NULL || *e != '0';
+	}
+	if (!on || smtl_twin_state != 1) {
+		return;
+	}
+	for (unsigned i = 0; i < SMTL_TWINS; i++) {
+		const uint8_t *base;
+		size_t bpr, w, h;
+		unsigned long sb = 0, sg = 0, sr = 0, n = 0, red = 0, black = 0, white = 0;
+
+		if (smtl_twin[i].disp == 0 || smtl_twin[i].surf == NULL) {
+			continue;
+		}
+		base = IOSurfaceGetBaseAddress(smtl_twin[i].surf);
+		bpr = IOSurfaceGetBytesPerRow(smtl_twin[i].surf);
+		w = IOSurfaceGetWidth(smtl_twin[i].surf);
+		h = IOSurfaceGetHeight(smtl_twin[i].surf);
+		if (base == NULL || w < 32 || h < 64) {
+			continue;
+		}
+		for (size_t gy = 0; gy < 64; gy++) {
+			const uint8_t *row = base + (gy * h / 64 + h / 128) * bpr;
+
+			for (size_t gx = 0; gx < 32; gx++) {
+				const uint8_t *px = row + (gx * w / 32 + w / 64) * 4;	/* BGRA8 */
+				unsigned b = px[0], g = px[1], r = px[2];
+
+				sb += b;
+				sg += g;
+				sr += r;
+				n++;
+				red += r >= 128 && g < 64 && b < 64;
+				black += r < 16 && g < 16 && b < 16;
+				white += r > 240 && g > 240 && b > 240;
+			}
+		}
+		smtl_log("perf pixels: twin of surface %u %zux%zu mean rgb %lu/%lu/%lu red %lu%% black %lu%% white %lu%%",
+		    smtl_twin[i].disp, w, h, sr / n, sg / n, sb / n, red * 100 / n, black * 100 / n, white * 100 / n);
+	}
+}
 
 /* a display surface whose panel twin is registered with the kernel: the panel shows the twin, not the surface */
 static int

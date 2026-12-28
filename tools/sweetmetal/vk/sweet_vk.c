@@ -448,7 +448,7 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 		static const char *names[4];
 		static VkPhysicalDeviceShaderTileImageFeaturesEXT tif;
 		const char *fte = getenv("SMTL_FETCH_TILE");
-		int want_tile = fte != NULL && *fte == '1', have_tile = 0;
+		int want_tile = fte == NULL || *fte != '0', have_tile = 0;
 		PFN_vkEnumerateDeviceExtensionProperties enum_ext = (PFN_vkEnumerateDeviceExtensionProperties)vk_get(vk->gipa,
 		    vk->instance, "vkEnumerateDeviceExtensionProperties");
 		VkExtensionProperties ext[256];
@@ -475,9 +475,11 @@ sweet_vk_open_unlocked(struct sweet_vk *vk, const char *icd_path)
 			}
 		}
 		/*
-		 * SMTL_FETCH_TILE=1 (2026-12-27): CA's framebuffer fetch as a tile image read (gen-ca-tile.py), so a fetch
-		 * draw needs no copy of its target and does not end its merged pass (SMTL_PASS_DUMP, run
-		 * cycle-20261227T132246Z: the fetch groups cut the home screen target into 7 passes a frame, 2 of them full).
+		 * Tile image fetch (2026-12-27, on by default since 2026-12-28, SMTL_FETCH_TILE=0 off): CA's framebuffer fetch as
+		 * a tile image read (gen-ca-tile.py), so a fetch draw needs no copy of its target and does not end its merged pass
+		 * (SMTL_PASS_DUMP, run cycle-20261227T132246Z: the fetch groups cut the home screen target into 7 passes a frame,
+		 * 2 of them full). Run cycle-20261227T230444Z (with svk_sub_color): swipe swaps 28.5 -> 30.8 per s; ca194 colours
+		 * checked by the user.
 		 */
 		if (want_tile && have_tile) {
 			names[device_info.enabledExtensionCount++] = "VK_EXT_shader_tile_image";
@@ -2350,9 +2352,16 @@ ca_pipeline_layout(struct sweet_vk *vk, VkPipelineLayout *out)
 static void
 svk_sub_color(struct sweet_vk *vk, VkSubpassDescription *sub, VkAttachmentReference *ref)
 {
+	static int ia = -1;
+
+	if (ia < 0) {
+		const char *e = getenv("SMTL_TILE_IA");	/* 0: leave the input attachment out (the broken state, a negative control for the pixel probe) */
+
+		ia = e == NULL || *e != '0';
+	}
 	sub->colorAttachmentCount = 1;
 	sub->pColorAttachments = ref;
-	if (vk->tile_image) {
+	if (vk->tile_image && ia) {
 		ref->layout = VK_IMAGE_LAYOUT_GENERAL;
 		sub->inputAttachmentCount = 1;
 		sub->pInputAttachments = ref;
